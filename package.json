@@ -1,0 +1,17 @@
+{
+  "name": "codemate-ai",
+  "version": "1.0.0",
+  "description": "CodeMate AI – Personal Multi-Language AI Coding Assistant (English, Tamil, Tanglish) powered by local Ollama",
+  "private": true,
+  "scripts": {
+    "install:all": "npm install && npm --prefix backend install && npm --prefix frontend install",
+    "dev": "concurrently -n \"BACKEND,FRONTEND\" -c \"indigo,violet\" \"npm run dev:backend\" \"npm run dev:frontend\"",
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build": "npm --prefix frontend run build",
+    "start": "npm --prefix backend start"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}
