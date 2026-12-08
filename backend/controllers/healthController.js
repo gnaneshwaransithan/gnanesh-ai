@@ -1,15 +1,38 @@
 import { getAllSettings } from '../database/db.js';
+import { getActiveProvider } from '../services/aiService.js';
+import { checkGeminiHealth } from '../services/geminiService.js';
 import { checkOllamaHealth } from '../services/ollamaService.js';
+import { GEMINI_MODEL } from '../config/constants.js';
 
 export async function getHealth(_req, res, next) {
   try {
+    const provider = getActiveProvider();
     const settings = getAllSettings();
+
+    if (provider === 'gemini') {
+      const gemini = checkGeminiHealth();
+      return res.json({
+        status: 'ok',
+        backend: true,
+        provider: 'gemini',
+        aiConnected: gemini.connected,
+        activeModel: process.env.GEMINI_MODEL || GEMINI_MODEL,
+        gemini,
+        ollama: {
+          connected: false,
+          models: [{ name: process.env.GEMINI_MODEL || GEMINI_MODEL }],
+        },
+      });
+    }
+
     const ollama = await checkOllamaHealth(settings.ollamaUrl, settings.defaultModel);
-    res.json({
+    return res.json({
       status: 'ok',
       backend: true,
-      ollama,
+      provider: 'ollama',
+      aiConnected: ollama.connected,
       activeModel: settings.defaultModel,
+      ollama,
     });
   } catch (err) {
     next(err);

@@ -141,6 +141,12 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    if (health?.provider === 'gemini' && health?.activeModel) {
+      setSelectedModel(health.activeModel);
+    }
+  }, [health?.provider, health?.activeModel]);
+
   const availableModels = health?.ollama?.models || [];
   const modelChoices =
     availableModels.length > 0
@@ -209,7 +215,7 @@ export default function App() {
             selectedModel={selectedModel}
             responseLanguage={responseLanguage}
             onConversationCreated={handleConversationCreated}
-            ollamaConnected={health?.ollama?.connected ?? true}
+            ollamaConnected={health?.aiConnected ?? health?.ollama?.connected ?? true}
           />
         )}
 

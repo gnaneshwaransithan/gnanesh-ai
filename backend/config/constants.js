@@ -1,6 +1,9 @@
 export const PORT = Number(process.env.PORT) || 3001;
+export const AI_PROVIDER = (process.env.AI_PROVIDER || 'ollama').toLowerCase();
 export const DEFAULT_OLLAMA_URL = process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
 export const DEFAULT_MODEL = process.env.DEFAULT_MODEL || 'qwen2.5-coder:3b';
+export const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
+export const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 export const CORS_ORIGIN = process.env.CORS_ORIGIN || 'http://localhost:5173';
 
 export const MAX_FILE_SIZE_BYTES = 512 * 1024; // 512 KB per source file

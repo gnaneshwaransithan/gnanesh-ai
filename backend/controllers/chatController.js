@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import db, { getAllSettings } from '../database/db.js';
 import { buildSystemPrompt, detectLatestMessageLanguage } from '../utils/systemPrompt.js';
-import { completeOllamaChat, streamOllamaChat } from '../services/ollamaService.js';
+import { completeAIChat, resolveModelForProvider, streamAIChat } from '../services/aiService.js';
 import { buildImagePromptFromContext } from '../utils/imageIntent.js';
 import { GENERATED_IMAGES_DIR, generateImage } from '../services/imageService.js';
 import { routeTask } from '../utils/taskRouter.js';
@@ -81,9 +81,10 @@ export async function sendChatMessage(req, res, next) {
       conversationId,
       message,
       attachments = [],
-      model = settings.defaultModel,
+      model: requestedModel,
       stream = settings.streamResponses,
     } = req.body || {};
+    const model = resolveModelForProvider(requestedModel, settings.defaultModel);
 
     const userText = String(message || '').trim();
     if (!userText && (!Array.isArray(attachments) || attachments.length === 0)) {
@@ -273,7 +274,7 @@ export async function sendChatMessage(req, res, next) {
 
       let assistantText = buildImageCaption(imgResult, detectedLang);
       if (imageIntent.isBoth) {
-        const codeReply = await completeOllamaChat({
+        const codeReply = await completeAIChat({
           ollamaUrl: settings.ollamaUrl,
           model,
           messages: ollamaMessages,
@@ -301,7 +302,7 @@ export async function sendChatMessage(req, res, next) {
     }
 
     if (!stream) {
-      const assistantText = await completeOllamaChat({
+      const assistantText = await completeAIChat({
         ollamaUrl: settings.ollamaUrl,
         model,
         messages: ollamaMessages,
@@ -396,7 +397,7 @@ export async function sendChatMessage(req, res, next) {
 
         if (imageIntent.isBoth) {
           sendEvent('token', { token: '\n\n' });
-          const codeReply = await streamOllamaChat({
+          const codeReply = await streamAIChat({
             ollamaUrl: settings.ollamaUrl,
             model,
             messages: ollamaMessages,
@@ -421,7 +422,7 @@ export async function sendChatMessage(req, res, next) {
         return;
       }
 
-      const assistantText = await streamOllamaChat({
+      const assistantText = await streamAIChat({
         ollamaUrl: settings.ollamaUrl,
         model,
         messages: ollamaMessages,

@@ -134,18 +134,27 @@ export default function Sidebar({
       <div className="sidebar-footer">
         <div className="status-pill">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-            <span className={`status-dot ${health?.ollama?.connected ? 'online' : 'offline'}`} />
+            <span
+              className={`status-dot ${
+                health?.aiConnected ?? health?.ollama?.connected ? 'online' : 'offline'
+              }`}
+            />
             <span
               style={{
                 overflow: 'hidden',
                 textOverflow: 'ellipsis',
                 whiteSpace: 'nowrap',
-                color: health?.ollama?.connected ? 'var(--text-primary)' : '#FCA5A5',
+                color:
+                  health?.aiConnected ?? health?.ollama?.connected
+                    ? 'var(--text-primary)'
+                    : '#FCA5A5',
               }}
             >
-              {health?.ollama?.connected
-                ? `Ollama: ${health.activeModel || 'Connected'}`
-                : 'Ollama Offline'}
+              {health?.aiConnected ?? health?.ollama?.connected
+                ? `${health?.provider === 'gemini' ? 'Gemini' : 'Ollama'}: ${
+                    health.activeModel || 'Connected'
+                  }`
+                : `${health?.provider === 'gemini' ? 'Gemini' : 'Ollama'} Offline`}
             </span>
           </div>
           <button

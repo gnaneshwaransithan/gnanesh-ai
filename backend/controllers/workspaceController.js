@@ -1,7 +1,7 @@
 import { getAllSettings } from '../database/db.js';
 import { validateUploadedFile } from '../utils/fileValidator.js';
 import { buildSystemPrompt } from '../utils/systemPrompt.js';
-import { completeOllamaChat, streamOllamaChat } from '../services/ollamaService.js';
+import { completeAIChat, resolveModelForProvider, streamAIChat } from '../services/aiService.js';
 
 const ACTION_PROMPTS = {
   analyze:
@@ -90,9 +90,10 @@ export async function analyzeWorkspace(req, res, next) {
       activeFileName = '',
       action = 'analyze',
       prompt = '',
-      model = settings.defaultModel,
+      model: requestedModel,
       stream = settings.streamResponses,
     } = req.body || {};
+    const model = resolveModelForProvider(requestedModel, settings.defaultModel);
 
     if (!Array.isArray(files) || files.length === 0) {
       return res.status(400).json({ error: 'At least one workspace file is required.' });
@@ -132,7 +133,7 @@ export async function analyzeWorkspace(req, res, next) {
     ];
 
     if (!stream) {
-      const responseText = await completeOllamaChat({
+      const responseText = await completeAIChat({
         ollamaUrl: settings.ollamaUrl,
         model,
         messages,
@@ -162,7 +163,7 @@ export async function analyzeWorkspace(req, res, next) {
     };
 
     try {
-      const fullText = await streamOllamaChat({
+      const fullText = await streamAIChat({
         ollamaUrl: settings.ollamaUrl,
         model,
         messages,

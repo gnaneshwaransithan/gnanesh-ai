@@ -1,4 +1,4 @@
-import { completeOllamaChat } from '../services/ollamaService.js';
+import { completeAIChat } from '../services/aiService.js';
 
 const CODING_TERMS_RE =
   /\b(css|html|javascript|js|jsx|ts|tsx|php|python|sql|react|wordpress|elementor|shortcode|flexbox|grid|code|snippet|function|script|api|error|bug|query|style|stylesheet|tag|img\s+tag|src=|alt=)\b/i;
@@ -85,7 +85,7 @@ Rules:
 - Output ONLY the final English image prompt text, with no quotes, labels, or explanation.`;
 
   try {
-    const prompt = await completeOllamaChat({
+    const prompt = await completeAIChat({
       ollamaUrl,
       model,
       temperature: 0.2,

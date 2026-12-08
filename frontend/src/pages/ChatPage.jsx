@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import MarkdownRenderer from '../components/MarkdownRenderer.jsx';
 import { AbstractAiOrb } from '../components/BrandLogo.jsx';
-import { api, streamPost } from '../services/api.js';
+import { api, resolveApiUrl, streamPost } from '../services/api.js';
 import { ACCEPTED_FILE_EXTENSIONS } from '../utils/languageUtils.js';
 
 export default function ChatPage({
@@ -281,7 +281,7 @@ export default function ChatPage({
                         .map((img, idx) => (
                           <div key={img.id || idx} className="generated-image-card">
                             <img
-                              src={img.url}
+                              src={resolveApiUrl(img.url)}
                               alt={img.prompt || 'Generated AI image'}
                               className="generated-image-preview"
                             />
@@ -291,7 +291,7 @@ export default function ChatPage({
                                 {img.width}×{img.height}
                               </span>
                               <a
-                                href={img.url}
+                                href={resolveApiUrl(img.url)}
                                 download={img.name || 'gnanesh-ai-image.jpg'}
                                 className="btn-ghost"
                                 style={{ textDecoration: 'none' }}
@@ -309,7 +309,7 @@ export default function ChatPage({
                             <span key={file.id || idx} className="attachment-chip">
                               {file.type === 'uploaded-image' ? (
                                 <img
-                                  src={file.url}
+                                  src={resolveApiUrl(file.url)}
                                   alt={file.name}
                                   className="uploaded-image-thumb"
                                 />
@@ -403,7 +403,7 @@ export default function ChatPage({
               {attachments.map((file) => (
                 <span key={file.id} className="attachment-chip">
                   {file.type === 'uploaded-image' ? (
-                    <img src={file.url} alt={file.name} className="uploaded-image-thumb" />
+                    <img src={resolveApiUrl(file.url)} alt={file.name} className="uploaded-image-thumb" />
                   ) : (
                     <FileCode2 size={13} />
                   )}
