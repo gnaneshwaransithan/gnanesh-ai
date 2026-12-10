@@ -3,11 +3,12 @@ import { GEMINI_API_KEY, GEMINI_MODEL } from '../config/constants.js';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 
 export function checkGeminiHealth() {
-  const configured = Boolean(GEMINI_API_KEY && GEMINI_API_KEY.trim());
+  const key = (process.env.GEMINI_API_KEY || GEMINI_API_KEY || '').trim();
+  const configured = Boolean(key);
   return {
     connected: configured,
     configured,
-    model: GEMINI_MODEL,
+    model: process.env.GEMINI_MODEL || GEMINI_MODEL,
     error: configured ? null : 'GEMINI_API_KEY is not set in backend environment variables.',
   };
 }
@@ -52,6 +53,55 @@ function getApiKeyOrThrow() {
 }
 
 /**
+ * Parse retry seconds from Retry-After header or Google error payload.
+ * Never retries automatically in a loop.
+ */
+export function buildGeminiError(res, errBody, targetModel) {
+  const rawMsg = errBody?.error?.message || res.statusText || 'Gemini API error';
+
+  if (res.status === 429) {
+    let retrySeconds = null;
+
+    const retryAfterHeader = res.headers?.get?.('retry-after');
+    if (retryAfterHeader && /^\d+$/.test(retryAfterHeader.trim())) {
+      retrySeconds = Number(retryAfterHeader.trim());
+    }
+
+    if (retrySeconds === null && Array.isArray(errBody?.error?.details)) {
+      const retryInfo = errBody.error.details.find(
+        (d) => typeof d?.retryDelay === 'string' && /\d+/.test(d.retryDelay)
+      );
+      if (retryInfo) {
+        retrySeconds = Math.ceil(parseFloat(retryInfo.retryDelay));
+      }
+    }
+
+    if (retrySeconds === null) {
+      const msgMatch = rawMsg.match(/retry\s+in\s+([\d.]+)\s*s/i);
+      if (msgMatch) {
+        retrySeconds = Math.ceil(parseFloat(msgMatch[1]));
+      }
+    }
+
+    const waitText =
+      retrySeconds && Number.isFinite(retrySeconds) && retrySeconds > 0
+        ? `Please wait ${retrySeconds} second${retrySeconds === 1 ? '' : 's'} and try again.`
+        : 'Please wait a moment and try again.';
+
+    const err = new Error(
+      `Free-tier AI request limit reached (${targetModel}). ${waitText}`
+    );
+    err.status = 429;
+    err.retryAfterSeconds = retrySeconds;
+    return err;
+  }
+
+  const err = new Error(`Gemini error (${res.status}): ${rawMsg}`);
+  err.status = res.status >= 400 && res.status < 500 ? 400 : 502;
+  return err;
+}
+
+/**
  * Stream chat completion from Google Gemini API (SSE).
  */
 export async function streamGeminiChat({
@@ -86,10 +136,7 @@ export async function streamGeminiChat({
 
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
-    const msg = errBody?.error?.message || res.statusText || 'Gemini API error';
-    const err = new Error(`Gemini error (${res.status}): ${msg}`);
-    err.status = res.status >= 400 && res.status < 500 ? 400 : 502;
-    throw err;
+    throw buildGeminiError(res, errBody, targetModel);
   }
 
   if (!res.body) {
@@ -173,10 +220,7 @@ export async function completeGeminiChat({
 
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
-    const msg = errBody?.error?.message || res.statusText || 'Gemini API error';
-    const err = new Error(`Gemini error (${res.status}): ${msg}`);
-    err.status = res.status >= 400 && res.status < 500 ? 400 : 502;
-    throw err;
+    throw buildGeminiError(res, errBody, targetModel);
   }
 
   const data = await res.json();

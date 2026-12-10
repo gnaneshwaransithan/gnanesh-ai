@@ -17,9 +17,13 @@ import {
 import MarkdownRenderer from '../components/MarkdownRenderer.jsx';
 import { AbstractAiOrb } from '../components/BrandLogo.jsx';
 import { api, resolveApiUrl, streamPost } from '../services/api.js';
-import { ACCEPTED_FILE_EXTENSIONS } from '../utils/languageUtils.js';
+import { ACCEPTED_FILE_EXTENSIONS, downloadTextFile } from '../utils/languageUtils.js';
 
 export default function ChatPage({
+  isGuest = false,
+  guestQuota = null,
+  onGuestQuotaUpdate,
+  onRequireAuth,
   conversationId,
   messages,
   setMessages,
@@ -164,6 +168,9 @@ export default function ChatPage({
         {
           signal: controller.signal,
           onMeta: (meta) => {
+            if (meta.guest) {
+              onGuestQuotaUpdate?.(meta.guest);
+            }
             if (meta.isNewConversation && meta.conversationId) {
               onConversationCreated(meta.conversationId);
             }
@@ -179,6 +186,9 @@ export default function ChatPage({
             if (!rafIdRef.current) {
               rafIdRef.current = requestAnimationFrame(flushTokens);
             }
+          },
+          onStatus: (status) => {
+            setImageStatus(status?.message || 'Reading website...');
           },
           onImageStatus: (status) => {
             setImageStatus(status?.message || 'Generating image...');
@@ -196,6 +206,9 @@ export default function ChatPage({
           },
           onDone: (doneData) => {
             setImageStatus('');
+            if (doneData?.guest) {
+              onGuestQuotaUpdate?.(doneData.guest);
+            }
             if (rafIdRef.current) {
               cancelAnimationFrame(rafIdRef.current);
               rafIdRef.current = null;
@@ -226,6 +239,12 @@ export default function ChatPage({
         }
       );
     } catch (err) {
+      if (err.guest) {
+        onGuestQuotaUpdate?.(err.guest);
+      }
+      if (err.code === 'AUTH_REQUIRED' || err.code === 'GUEST_LIMIT_REACHED') {
+        onRequireAuth?.(err.message);
+      }
       if (err.name !== 'AbortError') {
         setError(err.message || 'Failed to communicate with Gnanesh AI backend.');
       }
@@ -304,7 +323,9 @@ export default function ChatPage({
                         ))}
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                         {msg.attachments
-                          .filter((f) => f.type !== 'generated-image')
+                          .filter(
+                            (f) => f.type !== 'generated-image' && f.type !== 'url-analysis'
+                          )
                           .map((file, idx) => (
                             <span key={file.id || idx} className="attachment-chip">
                               {file.type === 'uploaded-image' ? (
@@ -340,6 +361,32 @@ export default function ChatPage({
                                 <Copy size={13} />
                               )}
                               <span>{copiedMsgId === msg.id ? 'Copied' : 'Copy'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              onClick={() =>
+                                downloadTextFile(`gnanesh-ai-report-${Date.now()}.md`, msg.content)
+                              }
+                              title="Download as Markdown (.md)"
+                            >
+                              <Download size={13} />
+                              <span>.md</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              onClick={() => {
+                                const plain = msg.content
+                                  .replace(/^#{1,6}\s+/gm, '')
+                                  .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1 ($2)')
+                                  .replace(/\*\*([^*]+)\*\*/g, '$1');
+                                downloadTextFile(`gnanesh-ai-report-${Date.now()}.txt`, plain);
+                              }}
+                              title="Download as Plain Text (.txt)"
+                            >
+                              <Download size={13} />
+                              <span>.txt</span>
                             </button>
                             {msgIndex === messages.length - 1 && (
                               <button
@@ -443,16 +490,29 @@ export default function ChatPage({
               <button
                 type="button"
                 className="btn-secondary"
-                onClick={() => fileInputRef.current?.click()}
-                title="Attach source code files"
+                onClick={() => {
+                  if (isGuest) {
+                    onRequireAuth?.(
+                      'Sign in or create a free account to attach files or images.'
+                    );
+                    return;
+                  }
+                  fileInputRef.current?.click();
+                }}
+                title="Attach source code or image files"
               >
                 <Paperclip size={14} />
                 <span>Attach</span>
               </button>
-              <span className="model-indicator" title="Active AI model">
+              <span className="model-indicator" title="Active AI assistant">
                 <Cpu size={12} />
-                <span>{selectedModel}</span>
+                <span>{selectedModel?.startsWith('gemini') ? 'Gnanesh AI' : selectedModel}</span>
               </span>
+              {isGuest && guestQuota && (
+                <span className="model-indicator" title="Remaining free guest messages today">
+                  {guestQuota.remainingToday} free left
+                </span>
+              )}
             </div>
 
             {isStreaming ? (

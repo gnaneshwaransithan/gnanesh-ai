@@ -2,35 +2,20 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import { CORS_ORIGIN, PORT } from './config/constants.js';
+import cookieParser from 'cookie-parser';
+import { PORT } from './config/constants.js';
 import apiRoutes from './routes/api.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { getAllSettings } from './database/db.js';
 import { warmupOllamaModel } from './services/ollamaService.js';
 import { getActiveProvider } from './services/aiService.js';
 import { getHealth } from './controllers/healthController.js';
+import { apiRateLimiter } from './middleware/auth.js';
+import { isOriginAllowed, requireCsrf } from './middleware/csrf.js';
 
 const app = express();
 
-const allowedOrigins = CORS_ORIGIN.split(',')
-  .map((o) => o.trim().replace(/\/+$/, ''))
-  .filter(Boolean);
-
-function isOriginAllowed(origin) {
-  if (!origin) return true; // allow curl / server-to-server / health checks
-  const normalized = origin.replace(/\/+$/, '');
-  if (allowedOrigins.includes('*') || allowedOrigins.includes(normalized)) {
-    return true;
-  }
-  // Support wildcard patterns like https://*.pages.dev
-  return allowedOrigins.some((pattern) => {
-    if (!pattern.includes('*')) return false;
-    const regex = new RegExp(
-      '^' + pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]+') + '$'
-    );
-    return regex.test(normalized);
-  });
-}
+app.set('trust proxy', 1);
 
 app.use(
   helmet({
@@ -48,20 +33,33 @@ app.use(
       err.status = 403;
       return callback(err);
     },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'X-CSRF-Token'],
     credentials: true,
   })
 );
-app.use(express.json({ limit: '5mb' }));
+app.use(cookieParser());
+const defaultJsonParser = express.json({ limit: '2mb' });
+const largeDocJsonParser = express.json({ limit: '12mb' });
+app.use((req, res, next) => {
+  if (
+    req.path === '/api/documents/generate/export' ||
+    req.path === '/api/documents/advanced/regenerate-section'
+  ) {
+    return largeDocJsonParser(req, res, next);
+  }
+  return defaultJsonParser(req, res, next);
+});
 
 app.get('/health', getHealth);
-app.use('/api', apiRoutes);
+app.use('/api', apiRateLimiter, requireCsrf, apiRoutes);
 app.use(errorHandler);
 
-app.listen(PORT, '0.0.0.0', () => {
+app.listen(PORT, '0.0.0.0', async () => {
   const provider = getActiveProvider();
   console.log(`Gnanesh AI backend listening on http://0.0.0.0:${PORT} (provider=${provider})`);
   if (provider === 'ollama') {
-    const settings = getAllSettings();
+    const settings = await getAllSettings();
     warmupOllamaModel(settings.ollamaUrl, settings.defaultModel);
   }
 });

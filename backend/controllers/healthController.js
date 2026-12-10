@@ -7,7 +7,7 @@ import { GEMINI_MODEL } from '../config/constants.js';
 export async function getHealth(_req, res, next) {
   try {
     const provider = getActiveProvider();
-    const settings = getAllSettings();
+    const settings = await getAllSettings();
 
     if (provider === 'gemini') {
       const gemini = checkGeminiHealth();

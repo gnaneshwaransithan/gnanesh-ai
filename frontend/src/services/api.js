@@ -1,24 +1,90 @@
 const API_ORIGIN = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
 const API_BASE = API_ORIGIN ? `${API_ORIGIN}/api` : '/api';
 
+let csrfToken = '';
+
+export function setCsrfToken(token) {
+  if (typeof token === 'string' && token) {
+    csrfToken = token;
+  }
+}
+
 export function resolveApiUrl(path = '') {
   if (!path) return '';
   if (/^https?:\/\//i.test(path)) return path;
   return API_ORIGIN ? `${API_ORIGIN}${path}` : path;
 }
 
+async function ensureCsrfToken() {
+  if (csrfToken) return csrfToken;
+  try {
+    const res = await fetch(`${API_BASE}/auth/csrf`, { credentials: 'include' });
+    const data = await res.json().catch(() => null);
+    if (data?.csrfToken) csrfToken = data.csrfToken;
+  } catch {
+    // ignore
+  }
+  return csrfToken;
+}
+
 async function request(path, options = {}) {
-  const res = await fetch(`${API_BASE}${path}`, options);
+  const method = (options.method || 'GET').toUpperCase();
+  const headers = { ...(options.headers || {}) };
+
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    const token = await ensureCsrfToken();
+    if (token) headers['X-CSRF-Token'] = token;
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers,
+    credentials: 'include',
+  });
   const contentType = res.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await res.json() : null;
 
+  if (data?.csrfToken) {
+    csrfToken = data.csrfToken;
+  }
+
   if (!res.ok) {
-    throw new Error(data?.error || `Request failed (${res.status})`);
+    const err = new Error(data?.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    err.code = data?.code;
+    err.guest = data?.guest;
+    throw err;
   }
   return data;
 }
 
 export const api = {
+  auth: {
+    session: () => request('/auth/session'),
+    getCsrf: () => request('/auth/csrf'),
+    me: () => request('/auth/me'),
+    claimGuest: () =>
+      request('/auth/claim-guest', {
+        method: 'POST',
+      }),
+    login: (payload) =>
+      request('/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    register: (payload) =>
+      request('/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    logout: () =>
+      request('/auth/logout', {
+        method: 'POST',
+      }),
+  },
+
   getHealth: () => request('/health'),
 
   listConversations: () => request('/conversations'),
@@ -79,6 +145,42 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+
+  documents: {
+    upload: (file) => {
+      const formData = new FormData();
+      formData.append('document', file);
+      return request('/documents/upload', {
+        method: 'POST',
+        body: formData,
+      });
+    },
+    list: () => request('/documents'),
+    get: (id) => request(`/documents/${id}`),
+    remove: (id) => request(`/documents/${id}`, { method: 'DELETE' }),
+    plan: (payload) =>
+      request('/documents/generate/plan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    exportFile: (payload) =>
+      request('/documents/generate/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    listGenerated: () => request('/documents/generated'),
+    removeGenerated: (id) => request(`/documents/generated/${id}`, { method: 'DELETE' }),
+    advancedGenerate: (payload, callbacks) =>
+      streamPost('/documents/advanced/generate', payload, callbacks),
+    regenerateSection: (payload) =>
+      request('/documents/advanced/regenerate-section', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+  },
 };
 
 /**
@@ -87,18 +189,27 @@ export const api = {
 export async function streamPost(
   path,
   payload,
-  { onMeta, onToken, onImageStatus, onImage, onDone, onError, signal }
+  { onMeta, onToken, onStatus, onProgress, onImageStatus, onImage, onDone, onError, signal }
 ) {
+  const token = await ensureCsrfToken();
   const res = await fetch(`${API_BASE}${path}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { 'X-CSRF-Token': token } : {}),
+    },
+    credentials: 'include',
     body: JSON.stringify({ ...payload, stream: true }),
     signal,
   });
 
   if (!res.ok) {
     const errData = await res.json().catch(() => ({}));
-    throw new Error(errData.error || `Streaming request failed (${res.status})`);
+    const err = new Error(errData.error || `Streaming request failed (${res.status})`);
+    err.status = res.status;
+    err.code = errData.code;
+    err.guest = errData.guest;
+    throw err;
   }
 
   const contentType = res.headers.get('content-type') || '';
@@ -141,6 +252,8 @@ export async function streamPost(
 
       if (eventType === 'meta') onMeta?.(data);
       else if (eventType === 'token') onToken?.(data.token);
+      else if (eventType === 'status') onStatus?.(data);
+      else if (eventType === 'progress') onProgress?.(data);
       else if (eventType === 'image_status') onImageStatus?.(data);
       else if (eventType === 'image') onImage?.(data.image);
       else if (eventType === 'done') {
