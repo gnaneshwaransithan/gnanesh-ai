@@ -3,10 +3,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import db, { getAllSettings } from '../database/db.js';
 import { buildSystemPrompt, detectLatestMessageLanguage } from '../utils/systemPrompt.js';
-import { completeAIChat, resolveModelForProvider, streamAIChat } from '../services/aiService.js';
+import {
+  completeAIChat,
+  getActiveProvider,
+  isQuotaError,
+  resolveModelForProvider,
+  resolveOllamaFallbackModel,
+  streamAIChat,
+} from '../services/aiService.js';
+import { completeOllamaChat, streamOllamaChat } from '../services/ollamaService.js';
 import { buildImagePromptFromContext } from '../utils/imageIntent.js';
 import { GENERATED_IMAGES_DIR, generateImage } from '../services/imageService.js';
 import { routeTask } from '../utils/taskRouter.js';
+import { MAX_CHAT_MESSAGE_CHARS } from '../config/constants.js';
+import { consumeGuestQuota } from '../middleware/auth.js';
+import { buildLocalWebsiteFallbackReport, fetchAndAnalyzeUrl } from '../services/webFetchService.js';
 
 function buildTitleFromMessage(text) {
   const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
@@ -14,69 +25,117 @@ function buildTitleFromMessage(text) {
   return cleaned.length > 52 ? `${cleaned.slice(0, 52)}...` : cleaned;
 }
 
-export function listConversations(_req, res) {
-  const rows = db
-    .prepare(
-      `SELECT id, title, mode, language_hint, model, created_at, updated_at
-       FROM conversations
-       ORDER BY datetime(updated_at) DESC
-       LIMIT 50`
-    )
-    .all();
-  res.json({ conversations: rows });
+export async function listConversations(req, res, next) {
+  try {
+    const rows = req.isGuest
+      ? await db.query(
+          `SELECT id, title, mode, language_hint, model, created_at, updated_at
+           FROM conversations
+           WHERE guest_id = ? AND user_id IS NULL
+           ORDER BY updated_at DESC
+           LIMIT 50`,
+          [req.guest.id]
+        )
+      : await db.query(
+          `SELECT id, title, mode, language_hint, model, created_at, updated_at
+           FROM conversations
+           WHERE user_id = ?
+           ORDER BY updated_at DESC
+           LIMIT 50`,
+          [req.user.id]
+        );
+    res.json({ conversations: rows });
+  } catch (err) {
+    next(err);
+  }
 }
 
-export function getConversation(req, res) {
-  const { id } = req.params;
-  const conversation = db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
-  if (!conversation) {
-    return res.status(404).json({ error: 'Conversation not found.' });
-  }
+export async function getConversation(req, res, next) {
+  try {
+    const { id } = req.params;
+    const conversation = req.isGuest
+      ? await db.queryOne(
+          'SELECT * FROM conversations WHERE id = ? AND guest_id = ? AND user_id IS NULL',
+          [id, req.guest.id]
+        )
+      : await db.queryOne('SELECT * FROM conversations WHERE id = ? AND user_id = ?', [
+          id,
+          req.user.id,
+        ]);
+    if (!conversation) {
+      return res.status(404).json({ error: 'Conversation not found.' });
+    }
 
-  const messages = db
-    .prepare(
+    const rawMessages = await db.query(
       `SELECT id, conversation_id, role, content, attachments_json, created_at
        FROM messages
        WHERE conversation_id = ?
-       ORDER BY datetime(created_at) ASC, rowid ASC`
-    )
-    .all(id)
-    .map((m) => ({
+       ORDER BY created_at ASC`,
+      [id]
+    );
+
+    const messages = rawMessages.map((m) => ({
       ...m,
       attachments: m.attachments_json ? JSON.parse(m.attachments_json) : [],
     }));
 
-  return res.json({ conversation, messages });
+    return res.json({ conversation, messages });
+  } catch (err) {
+    return next(err);
+  }
 }
 
-export function renameConversation(req, res) {
-  const { id } = req.params;
-  const title = String(req.body?.title || '').trim();
-  if (!title) {
-    return res.status(400).json({ error: 'Title is required.' });
-  }
-  const result = db
-    .prepare("UPDATE conversations SET title = ?, updated_at = datetime('now') WHERE id = ?")
-    .run(title.slice(0, 120), id);
+export async function renameConversation(req, res, next) {
+  try {
+    const { id } = req.params;
+    const title = String(req.body?.title || '').trim();
+    if (!title) {
+      return res.status(400).json({ error: 'Title is required.' });
+    }
+    const now = new Date().toISOString();
+    const result = req.isGuest
+      ? await db.execute(
+          'UPDATE conversations SET title = ?, updated_at = ? WHERE id = ? AND guest_id = ? AND user_id IS NULL',
+          [title.slice(0, 120), now, id, req.guest.id]
+        )
+      : await db.execute(
+          'UPDATE conversations SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+          [title.slice(0, 120), now, id, req.user.id]
+        );
 
-  if (result.changes === 0) {
-    return res.status(404).json({ error: 'Conversation not found.' });
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Conversation not found.' });
+    }
+    return res.json({ id, title: title.slice(0, 120) });
+  } catch (err) {
+    return next(err);
   }
-  return res.json({ id, title: title.slice(0, 120) });
 }
 
-export function deleteConversation(req, res) {
-  const { id } = req.params;
-  const result = db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
-  if (result.changes === 0) {
-    return res.status(404).json({ error: 'Conversation not found.' });
+export async function deleteConversation(req, res, next) {
+  try {
+    const { id } = req.params;
+    const result = req.isGuest
+      ? await db.execute(
+          'DELETE FROM conversations WHERE id = ? AND guest_id = ? AND user_id IS NULL',
+          [id, req.guest.id]
+        )
+      : await db.execute('DELETE FROM conversations WHERE id = ? AND user_id = ?', [
+          id,
+          req.user.id,
+        ]);
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Conversation not found.' });
+    }
+    return res.json({ deleted: true, id });
+  } catch (err) {
+    return next(err);
   }
-  return res.json({ deleted: true, id });
 }
 
 export async function sendChatMessage(req, res, next) {
   try {
-    const settings = getAllSettings();
+    const settings = await getAllSettings(req.user?.id || null);
     const {
       conversationId,
       message,
@@ -90,12 +149,45 @@ export async function sendChatMessage(req, res, next) {
     if (!userText && (!Array.isArray(attachments) || attachments.length === 0)) {
       return res.status(400).json({ error: 'Message or code attachment is required.' });
     }
+    if (userText.length > MAX_CHAT_MESSAGE_CHARS) {
+      return res.status(400).json({
+        error: `Message exceeds the ${MAX_CHAT_MESSAGE_CHARS.toLocaleString()} character limit.`,
+      });
+    }
 
+    if (req.isGuest && Array.isArray(attachments) && attachments.length > 0) {
+      return res.status(401).json({
+        error: 'Sign in or create a free account to attach files or images.',
+        code: 'AUTH_REQUIRED',
+      });
+    }
+
+    let guestQuota = null;
+    if (req.isGuest) {
+      guestQuota = await consumeGuestQuota(req.guest.id);
+      if (!guestQuota.allowed) {
+        return res.status(429).json({
+          error: `Daily free guest limit reached (${guestQuota.dailyLimit}/${guestQuota.dailyLimit}). Sign in or create a free account to continue.`,
+          code: 'GUEST_LIMIT_REACHED',
+          guest: guestQuota,
+        });
+      }
+    }
+
+    const now = new Date().toISOString();
     let convId = conversationId;
     let isNewConversation = false;
 
     if (convId) {
-      const existing = db.prepare('SELECT id FROM conversations WHERE id = ?').get(convId);
+      const existing = req.isGuest
+        ? await db.queryOne(
+            'SELECT id FROM conversations WHERE id = ? AND guest_id = ? AND user_id IS NULL',
+            [convId, req.guest.id]
+          )
+        : await db.queryOne('SELECT id FROM conversations WHERE id = ? AND user_id = ?', [
+            convId,
+            req.user.id,
+          ]);
       if (!existing) {
         return res.status(404).json({ error: 'Conversation not found.' });
       }
@@ -103,13 +195,13 @@ export async function sendChatMessage(req, res, next) {
       convId = crypto.randomUUID();
       isNewConversation = true;
       const title = buildTitleFromMessage(userText || attachments[0]?.name || 'Code Review');
-      db.prepare(
-        `INSERT INTO conversations (id, title, mode, language_hint, model)
-         VALUES (?, ?, 'chat', 'auto', ?)`
-      ).run(convId, title, model);
+      await db.execute(
+        `INSERT INTO conversations (id, user_id, guest_id, title, mode, language_hint, model, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'chat', 'auto', ?, ?, ?)`,
+        [convId, req.user?.id || null, req.isGuest ? req.guest.id : null, title, model, now, now]
+      );
     }
 
-    // Format attachments cleanly (keep lightweight references for images)
     const safeAttachments = Array.isArray(attachments)
       ? attachments.slice(0, 15).map((a) => {
           if (a.type === 'uploaded-image' || a.type === 'generated-image') {
@@ -124,38 +216,40 @@ export async function sendChatMessage(req, res, next) {
           return {
             name: String(a.name || 'snippet.txt'),
             language: String(a.language || 'plaintext'),
-            content: String(a.content || ''),
+            content: String(a.content || '').slice(0, 100000),
           };
         })
       : [];
 
     const userMessageId = crypto.randomUUID();
-    db.prepare(
-      `INSERT INTO messages (id, conversation_id, role, content, attachments_json)
-       VALUES (?, ?, 'user', ?, ?)`
-    ).run(
-      userMessageId,
-      convId,
-      userText,
-      safeAttachments.length > 0 ? JSON.stringify(safeAttachments) : null
+    await db.execute(
+      `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
+       VALUES (?, ?, 'user', ?, ?, ?)`,
+      [
+        userMessageId,
+        convId,
+        userText,
+        safeAttachments.length > 0 ? JSON.stringify(safeAttachments) : null,
+        now,
+      ]
     );
 
-    db.prepare("UPDATE conversations SET updated_at = datetime('now'), model = ? WHERE id = ?").run(
-      model,
-      convId
+    await db.execute(
+      req.isGuest
+        ? 'UPDATE conversations SET updated_at = ?, model = ? WHERE id = ? AND guest_id = ? AND user_id IS NULL'
+        : 'UPDATE conversations SET updated_at = ?, model = ? WHERE id = ? AND user_id = ?',
+      [now, model, convId, req.isGuest ? req.guest.id : req.user.id]
     );
 
-    // Load recent conversation history (last 10 messages = 5 turns) to keep prompt_eval fast
-    const historyRows = db
-      .prepare(
-        `SELECT id, role, content, attachments_json
-         FROM messages
-         WHERE conversation_id = ?
-         ORDER BY datetime(created_at) DESC, rowid DESC
-         LIMIT 10`
-      )
-      .all(convId)
-      .reverse();
+    const historyRowsDesc = await db.query(
+      `SELECT id, role, content, attachments_json
+       FROM messages
+       WHERE conversation_id = ?
+       ORDER BY created_at DESC
+       LIMIT 10`,
+      [convId]
+    );
+    const historyRows = [...historyRowsDesc].reverse();
 
     const taskRoute = routeTask({
       message: userText,
@@ -163,6 +257,13 @@ export async function sendChatMessage(req, res, next) {
       historyRows,
     });
     const imageIntent = taskRoute.imageIntent;
+
+    if (req.isGuest && imageIntent.isImageRequest) {
+      return res.status(401).json({
+        error: 'Sign in or create a free account to generate or edit images.',
+        code: 'AUTH_REQUIRED',
+      });
+    }
 
     const buildImageCaption = (imgResult, lang) => {
       const baseNote = imgResult.note ? `\n\n_${imgResult.note}_` : '';
@@ -199,6 +300,30 @@ export async function sendChatMessage(req, res, next) {
       return rawText;
     };
 
+    const buildUrlContextText = (results) =>
+      results
+        .map((r) => {
+          if (r.error) {
+            return `\n\n--- WEBSITE FETCH ERROR (${r.url}) ---\n${r.error}`;
+          }
+          const warnLine = r.warning ? `\nNote: ${r.warning}` : '';
+          return `\n\n--- BEGIN UNTRUSTED WEBPAGE CONTENT (${r.url}) ---${warnLine}\n${r.extractedText}\n--- END UNTRUSTED WEBPAGE CONTENT ---`;
+        })
+        .join('');
+
+    const fetchAllUrls = async (urls, signal) => {
+      const results = [];
+      for (const u of urls) {
+        try {
+          const data = await fetchAndAnalyzeUrl(u, signal);
+          results.push({ ...data, error: null });
+        } catch (err) {
+          results.push({ url: u, title: u, error: err.message });
+        }
+      }
+      return results;
+    };
+
     const ollamaMessages = [
       {
         role: 'system',
@@ -223,6 +348,9 @@ export async function sendChatMessage(req, res, next) {
               if (f.type === 'uploaded-image') {
                 return `\n[Uploaded image: ${f.name}]`;
               }
+              if (f.type === 'url-analysis') {
+                return `\n[Analyzed webpage: ${f.title || f.url} (${f.url})]`;
+              }
               if (
                 taskRoute.taskType === 'elementor_analysis' &&
                 f.content?.length > 2000 &&
@@ -240,6 +368,16 @@ export async function sendChatMessage(req, res, next) {
         return { role: row.role, content };
       }),
     ];
+
+    const recordGeneratedImageOwner = async (filename) => {
+      const mimeType = filename.endsWith('.png') ? 'image/png' : 'image/jpeg';
+      await db.execute(
+        `INSERT INTO generated_images (filename, user_id, mime_type, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (filename) DO NOTHING`,
+        [filename, req.user.id, mimeType, new Date().toISOString()]
+      );
+    };
 
     if (imageIntent.isImageRequest && !stream) {
       const detectedLang = detectLatestMessageLanguage(userText);
@@ -259,6 +397,8 @@ export async function sendChatMessage(req, res, next) {
         imageProvider: settings.imageProvider,
         localSdUrl: settings.localSdUrl,
       });
+
+      await recordGeneratedImageOwner(imgResult.filename);
 
       const imageAttachment = {
         id: crypto.randomUUID(),
@@ -284,10 +424,17 @@ export async function sendChatMessage(req, res, next) {
       }
 
       const assistantMessageId = crypto.randomUUID();
-      db.prepare(
-        `INSERT INTO messages (id, conversation_id, role, content, attachments_json)
-         VALUES (?, ?, 'assistant', ?, ?)`
-      ).run(assistantMessageId, convId, assistantText, JSON.stringify([imageAttachment]));
+      await db.execute(
+        `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
+         VALUES (?, ?, 'assistant', ?, ?, ?)`,
+        [
+          assistantMessageId,
+          convId,
+          assistantText,
+          JSON.stringify([imageAttachment]),
+          new Date().toISOString(),
+        ]
+      );
 
       return res.json({
         conversationId: convId,
@@ -301,27 +448,88 @@ export async function sendChatMessage(req, res, next) {
       });
     }
 
+    const QUOTA_UNAVAILABLE_MSG =
+      "Gemini's free-tier usage limit has been reached. Local AI is currently unavailable. Please try again after the quota reset.";
+
     if (!stream) {
-      const assistantText = await completeAIChat({
-        ollamaUrl: settings.ollamaUrl,
-        model,
-        messages: ollamaMessages,
-        temperature: settings.temperature,
-      });
+      let urlResults = [];
+      let urlAttachments = [];
+      if (taskRoute.taskType === 'url_analysis' && taskRoute.urls?.length) {
+        urlResults = await fetchAllUrls(taskRoute.urls);
+        const allFailed = urlResults.every((r) => r.error);
+        if (allFailed) {
+          return res.status(422).json({ error: urlResults.map((r) => r.error).join(' | ') });
+        }
+        const lastMsg = ollamaMessages[ollamaMessages.length - 1];
+        lastMsg.content += buildUrlContextText(urlResults);
+        urlAttachments = urlResults.map((r) => ({
+          id: crypto.randomUUID(),
+          type: 'url-analysis',
+          url: r.url,
+          title: r.title,
+          error: r.error,
+        }));
+      }
+
+      let assistantText;
+      try {
+        assistantText = await completeAIChat({
+          ollamaUrl: settings.ollamaUrl,
+          model,
+          messages: ollamaMessages,
+          temperature: settings.temperature,
+        });
+      } catch (aiErr) {
+        if (isQuotaError(aiErr)) {
+          if (taskRoute.taskType === 'url_analysis' && urlResults.length > 0) {
+            assistantText = buildLocalWebsiteFallbackReport(urlResults);
+          } else if (getActiveProvider() === 'gemini') {
+            const fallbackModel = await resolveOllamaFallbackModel(
+              settings.ollamaUrl,
+              settings.defaultModel
+            );
+            if (fallbackModel) {
+              assistantText = await completeOllamaChat({
+                ollamaUrl: settings.ollamaUrl,
+                model: fallbackModel,
+                messages: ollamaMessages,
+                temperature: settings.temperature,
+              });
+            } else {
+              const quotaErr = new Error(QUOTA_UNAVAILABLE_MSG);
+              quotaErr.status = 429;
+              throw quotaErr;
+            }
+          } else {
+            throw aiErr;
+          }
+        } else {
+          throw aiErr;
+        }
+      }
 
       const assistantMessageId = crypto.randomUUID();
-      db.prepare(
-        `INSERT INTO messages (id, conversation_id, role, content)
-         VALUES (?, ?, 'assistant', ?)`
-      ).run(assistantMessageId, convId, assistantText);
+      await db.execute(
+        `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
+         VALUES (?, ?, 'assistant', ?, ?, ?)`,
+        [
+          assistantMessageId,
+          convId,
+          assistantText,
+          urlAttachments.length ? JSON.stringify(urlAttachments) : null,
+          new Date().toISOString(),
+        ]
+      );
 
       return res.json({
         conversationId: convId,
         isNewConversation,
+        guest: guestQuota,
         message: {
           id: assistantMessageId,
           role: 'assistant',
           content: assistantText,
+          ...(urlAttachments.length ? { attachments: urlAttachments } : {}),
         },
       });
     }
@@ -345,7 +553,7 @@ export async function sendChatMessage(req, res, next) {
       res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
     };
 
-    sendEvent('meta', { conversationId: convId, isNewConversation, model });
+    sendEvent('meta', { conversationId: convId, isNewConversation, model, guest: guestQuota });
 
     try {
       if (imageIntent.isImageRequest) {
@@ -378,6 +586,8 @@ export async function sendChatMessage(req, res, next) {
           signal: abortController.signal,
         });
 
+        await recordGeneratedImageOwner(imgResult.filename);
+
         const imageAttachment = {
           id: crypto.randomUUID(),
           type: 'generated-image',
@@ -409,10 +619,17 @@ export async function sendChatMessage(req, res, next) {
         }
 
         const assistantMessageId = crypto.randomUUID();
-        db.prepare(
-          `INSERT INTO messages (id, conversation_id, role, content, attachments_json)
-           VALUES (?, ?, 'assistant', ?, ?)`
-        ).run(assistantMessageId, convId, assistantText, JSON.stringify([imageAttachment]));
+        await db.execute(
+          `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
+           VALUES (?, ?, 'assistant', ?, ?, ?)`,
+          [
+            assistantMessageId,
+            convId,
+            assistantText,
+            JSON.stringify([imageAttachment]),
+            new Date().toISOString(),
+          ]
+        );
 
         sendEvent('done', {
           conversationId: convId,
@@ -422,20 +639,94 @@ export async function sendChatMessage(req, res, next) {
         return;
       }
 
-      const assistantText = await streamAIChat({
-        ollamaUrl: settings.ollamaUrl,
-        model,
-        messages: ollamaMessages,
-        temperature: settings.temperature,
-        signal: abortController.signal,
-        onToken: (token) => sendEvent('token', { token }),
-      });
+      let urlResults = [];
+      let urlAttachments = [];
+      if (taskRoute.taskType === 'url_analysis' && taskRoute.urls?.length) {
+        sendEvent('status', { message: 'Reading website...' });
+        urlResults = await fetchAllUrls(taskRoute.urls, abortController.signal);
+        const allFailed = urlResults.every((r) => r.error);
+        if (allFailed) {
+          sendEvent('error', { error: urlResults.map((r) => r.error).join(' | ') });
+          res.end();
+          return;
+        }
+        sendEvent('status', { message: 'Analysing content...' });
+        const lastMsg = ollamaMessages[ollamaMessages.length - 1];
+        lastMsg.content += buildUrlContextText(urlResults);
+        urlAttachments = urlResults.map((r) => ({
+          id: crypto.randomUUID(),
+          type: 'url-analysis',
+          url: r.url,
+          title: r.title,
+          error: r.error,
+        }));
+      }
+
+      let assistantText;
+      let streamedTokensCount = 0;
+      try {
+        assistantText = await streamAIChat({
+          ollamaUrl: settings.ollamaUrl,
+          model,
+          messages: ollamaMessages,
+          temperature: settings.temperature,
+          signal: abortController.signal,
+          onToken: (token) => {
+            streamedTokensCount += 1;
+            sendEvent('token', { token });
+          },
+        });
+      } catch (aiErr) {
+        if (
+          !abortController.signal.aborted &&
+          streamedTokensCount === 0 &&
+          isQuotaError(aiErr)
+        ) {
+          if (taskRoute.taskType === 'url_analysis' && urlResults.length > 0) {
+            assistantText = buildLocalWebsiteFallbackReport(urlResults);
+            sendEvent('token', { token: assistantText });
+          } else if (getActiveProvider() === 'gemini') {
+            const fallbackModel = await resolveOllamaFallbackModel(
+              settings.ollamaUrl,
+              settings.defaultModel
+            );
+            if (fallbackModel) {
+              assistantText = await streamOllamaChat({
+                ollamaUrl: settings.ollamaUrl,
+                model: fallbackModel,
+                messages: ollamaMessages,
+                temperature: settings.temperature,
+                signal: abortController.signal,
+                onToken: (token) => {
+                  streamedTokensCount += 1;
+                  sendEvent('token', { token });
+                },
+              });
+            } else {
+              sendEvent('error', { error: QUOTA_UNAVAILABLE_MSG });
+              res.end();
+              return;
+            }
+          } else {
+            throw aiErr;
+          }
+        } else {
+          throw aiErr;
+        }
+      }
 
       const assistantMessageId = crypto.randomUUID();
-      db.prepare(
-        `INSERT INTO messages (id, conversation_id, role, content)
-         VALUES (?, ?, 'assistant', ?)`
-      ).run(assistantMessageId, convId, assistantText);
+      await db.execute(
+        `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
+         VALUES (?, ?, 'assistant', ?, ?, ?)`,
+        [
+          assistantMessageId,
+          convId,
+          assistantText,
+          urlAttachments.length ? JSON.stringify(urlAttachments) : null,
+          new Date().toISOString(),
+        ]
+      );
 
       sendEvent('done', {
         conversationId: convId,

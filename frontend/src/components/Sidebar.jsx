@@ -1,16 +1,25 @@
 import React from 'react';
 import {
   Code2,
+  FileText,
   FolderGit2,
+  Lock,
+  LogIn,
+  LogOut,
   MessageSquare,
   Plus,
   RefreshCw,
   Settings,
   Trash2,
+  User,
 } from 'lucide-react';
 import { GnaneshLogo } from './BrandLogo.jsx';
 
 export default function Sidebar({
+  user,
+  guestQuota,
+  onOpenAuth,
+  onLogout,
   activePage,
   onNavigate,
   onNewChat,
@@ -68,25 +77,49 @@ export default function Sidebar({
           type="button"
           className={`nav-item ${activePage === 'workspace' ? 'active' : ''}`}
           onClick={() => handleNav('workspace')}
+          style={{ justifyContent: 'space-between' }}
         >
-          <Code2 size={16} />
-          <span>Coding Workspace</span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Code2 size={16} />
+            <span>Coding Workspace</span>
+          </span>
+          {!user && <Lock size={13} color="var(--text-muted)" />}
+        </button>
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'documents' ? 'active' : ''}`}
+          onClick={() => handleNav('documents')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <FileText size={16} />
+            <span>Document Studio</span>
+          </span>
+          {!user && <Lock size={13} color="var(--text-muted)" />}
         </button>
         <button
           type="button"
           className={`nav-item ${activePage === 'projects' ? 'active' : ''}`}
           onClick={() => handleNav('projects')}
+          style={{ justifyContent: 'space-between' }}
         >
-          <FolderGit2 size={16} />
-          <span>Saved Projects</span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <FolderGit2 size={16} />
+            <span>Saved Projects</span>
+          </span>
+          {!user && <Lock size={13} color="var(--text-muted)" />}
         </button>
         <button
           type="button"
           className={`nav-item ${activePage === 'settings' ? 'active' : ''}`}
           onClick={() => handleNav('settings')}
+          style={{ justifyContent: 'space-between' }}
         >
-          <Settings size={16} />
-          <span>Settings</span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Settings size={16} />
+            <span>Settings</span>
+          </span>
+          {!user && <Lock size={13} color="var(--text-muted)" />}
         </button>
       </nav>
 
@@ -132,6 +165,72 @@ export default function Sidebar({
       </div>
 
       <div className="sidebar-footer">
+        {user ? (
+          <div className="status-pill" style={{ justifyContent: 'space-between' }}>
+            <div style={{ minWidth: 0 }}>
+              <div
+                style={{
+                  fontSize: 12,
+                  fontWeight: 600,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {user.name}
+              </div>
+              <div
+                style={{
+                  fontSize: 11,
+                  color: 'var(--text-muted)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {user.email}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={onLogout}
+              title="Sign out"
+              style={{ padding: 5 }}
+            >
+              <LogOut size={14} />
+            </button>
+          </div>
+        ) : (
+          <div
+            className="status-pill"
+            style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 500 }}>
+                <User size={14} color="var(--text-secondary)" />
+                <span>Guest User</span>
+              </span>
+              {guestQuota && (
+                <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                  {guestQuota.remainingToday}/{guestQuota.dailyLimit} free
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="btn-primary"
+              style={{ width: '100%', padding: '6px 10px', fontSize: 12.5 }}
+              onClick={() => {
+                onOpenAuth?.();
+                onCloseMobile?.();
+              }}
+            >
+              <LogIn size={13} />
+              <span>Log in / Sign up</span>
+            </button>
+          </div>
+        )}
         <div className="status-pill">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <span
@@ -151,10 +250,12 @@ export default function Sidebar({
               }}
             >
               {health?.aiConnected ?? health?.ollama?.connected
-                ? `${health?.provider === 'gemini' ? 'Gemini' : 'Ollama'}: ${
-                    health.activeModel || 'Connected'
-                  }`
-                : `${health?.provider === 'gemini' ? 'Gemini' : 'Ollama'} Offline`}
+                ? health?.provider === 'gemini'
+                  ? 'Gnanesh AI: Online'
+                  : `Ollama: ${health.activeModel || 'Connected'}`
+                : health?.provider === 'gemini'
+                  ? 'Gnanesh AI Offline'
+                  : 'Ollama Offline'}
             </span>
           </div>
           <button

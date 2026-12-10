@@ -1,5 +1,6 @@
 import { detectImageIntent } from './imageIntent.js';
 import { findElementorInHistory, parseElementorFromInput } from './elementorParser.js';
+import { extractUrlsFromMessage } from '../services/webFetchService.js';
 
 /**
  * Classify the user's request into a specific task type and extract deterministic Elementor context.
@@ -39,6 +40,18 @@ export function routeTask({ message = '', attachments = [], historyRows = [] }) 
       imageIntent,
       elementor,
       fromHistory: Boolean(historyElementor && !currentElementor.isElementor),
+    };
+  }
+
+  // 3b. Website URL Analysis (outside code/JSON blocks)
+  const urls = extractUrlsFromMessage(text);
+  if (urls.length > 0) {
+    return {
+      taskType: 'url_analysis',
+      urls,
+      imageIntent,
+      elementor: null,
+      fromHistory: false,
     };
   }
 

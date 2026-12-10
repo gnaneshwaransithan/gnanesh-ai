@@ -1,0 +1,53 @@
+name: Docker Backend Verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - test/docker-verify
+
+jobs:
+  verify-backend-docker:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+
+      - name: Build backend Docker image
+        run: docker build -t gnanesh-backend-verify -f backend/Dockerfile backend
+
+      - name: Verify Chromium inside container
+        run: docker run --rm gnanesh-backend-verify /usr/bin/chromium --version
+
+      - name: Verify Node.js dependencies and better-sqlite3
+        run: |
+          docker run --rm gnanesh-backend-verify node --input-type=module -e "
+          import Database from 'better-sqlite3';
+          import express from 'express';
+          import { PDFDocument } from 'pdf-lib';
+          console.log('Dependencies loaded:', typeof Database, typeof express, typeof PDFDocument);
+          "
+
+      - name: Verify backend startup and /health inside container
+        run: |
+          docker run -d --name gnanesh-verify-container \
+            -e PORT=3199 \
+            -e NODE_ENV=test \
+            -e JWT_SECRET=ci-verify-only-not-prod \
+            -e AI_PROVIDER=gemini \
+            gnanesh-backend-verify
+          trap 'docker logs gnanesh-verify-container || true; docker rm -f gnanesh-verify-container || true' EXIT
+          sleep 3
+          docker exec gnanesh-verify-container node -e "
+          fetch('http://127.0.0.1:3199/health')
+            .then(async (r) => {
+              const body = await r.json();
+              console.log('Health status:', r.status, body);
+              if (r.status !== 200 || !body.backend) process.exit(1);
+            })
+            .catch((e) => {
+              console.error(e);
+              process.exit(1);
+            });
+          "

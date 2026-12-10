@@ -2,6 +2,7 @@ import { getAllSettings } from '../database/db.js';
 import { validateUploadedFile } from '../utils/fileValidator.js';
 import { buildSystemPrompt } from '../utils/systemPrompt.js';
 import { completeAIChat, resolveModelForProvider, streamAIChat } from '../services/aiService.js';
+import { MAX_WORKSPACE_TOTAL_CHARS } from '../config/constants.js';
 
 const ACTION_PROMPTS = {
   analyze:
@@ -84,7 +85,7 @@ export function uploadWorkspaceFiles(req, res) {
 
 export async function analyzeWorkspace(req, res, next) {
   try {
-    const settings = getAllSettings();
+    const settings = await getAllSettings(req.user.id);
     const {
       files = [],
       activeFileName = '',
@@ -97,6 +98,15 @@ export async function analyzeWorkspace(req, res, next) {
 
     if (!Array.isArray(files) || files.length === 0) {
       return res.status(400).json({ error: 'At least one workspace file is required.' });
+    }
+
+    const totalChars =
+      files.slice(0, 15).reduce((sum, f) => sum + String(f.content || '').length, 0) +
+      String(prompt || '').length;
+    if (totalChars > MAX_WORKSPACE_TOTAL_CHARS) {
+      return res.status(400).json({
+        error: `Workspace payload exceeds the ${MAX_WORKSPACE_TOTAL_CHARS.toLocaleString()} character limit.`,
+      });
     }
 
     const actionGuide = ACTION_PROMPTS[action] || ACTION_PROMPTS.analyze;

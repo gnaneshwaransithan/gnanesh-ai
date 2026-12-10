@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Menu } from 'lucide-react';
+import { Loader2, Menu } from 'lucide-react';
 import Sidebar from './components/Sidebar.jsx';
 import ChatPage from './pages/ChatPage.jsx';
 import WorkspacePage from './pages/WorkspacePage.jsx';
 import ProjectsPage from './pages/ProjectsPage.jsx';
 import SettingsPage from './pages/SettingsPage.jsx';
+import DocumentStudioPage from './pages/DocumentStudioPage.jsx';
+import AuthModal from './components/AuthModal.jsx';
 import { api } from './services/api.js';
 
 const INITIAL_WORKSPACE_FILES = [
@@ -25,6 +27,14 @@ function calculateTotal(items) {
 ];
 
 export default function App() {
+  const [user, setUser] = useState(null);
+  const [guestQuota, setGuestQuota] = useState(null);
+  const [googleEnabled, setGoogleEnabled] = useState(false);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalReason, setAuthModalReason] = useState('');
+  const [pendingGuestClaim, setPendingGuestClaim] = useState(0);
+  const [authBannerError, setAuthBannerError] = useState('');
   const [activePage, setActivePage] = useState('chat');
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -81,12 +91,89 @@ export default function App() {
     }
   }, []);
 
+  const refreshSession = useCallback(async () => {
+    try {
+      const data = await api.auth.session();
+      setGoogleEnabled(Boolean(data?.googleEnabled));
+      if (data?.authenticated && data?.user) {
+        setUser(data.user);
+        setGuestQuota(null);
+        setPendingGuestClaim(data.guestChatCount || 0);
+      } else {
+        setUser(null);
+        setGuestQuota(data?.guest || null);
+      }
+    } catch {
+      setUser(null);
+    } finally {
+      setAuthChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const authErr = params.get('auth_error');
+    if (authErr) {
+      setAuthBannerError(authErr);
+    }
+    if (params.has('auth') || params.has('auth_error')) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+    refreshSession();
+  }, [refreshSession]);
+
   useEffect(() => {
     loadHealth();
-    loadSettings();
     loadConversations();
-    loadProjects();
-  }, [loadHealth, loadSettings, loadConversations, loadProjects]);
+    if (user) {
+      loadSettings();
+      loadProjects();
+    }
+  }, [user, loadHealth, loadSettings, loadConversations, loadProjects]);
+
+  const handleLogout = async () => {
+    try {
+      await api.auth.logout();
+    } catch {
+      // ignore
+    } finally {
+      setUser(null);
+      setProjects([]);
+      setMessages([]);
+      setActiveConversationId(null);
+      setPendingGuestClaim(0);
+      setActivePage('chat');
+      refreshSession();
+    }
+  };
+
+  const handleAuthenticated = (authedUser, guestChatCount = 0) => {
+    setUser(authedUser);
+    setGuestQuota(null);
+    setPendingGuestClaim(guestChatCount);
+    setAuthBannerError('');
+  };
+
+  const handleClaimGuestChats = async () => {
+    try {
+      await api.auth.claimGuest();
+      setPendingGuestClaim(0);
+      loadConversations();
+    } catch (err) {
+      setAuthBannerError(err.message);
+    }
+  };
+
+  const handleNavigate = (page) => {
+    if (!user && page !== 'chat') {
+      setAuthModalReason(
+        'Sign in or create a free account to unlock Coding Workspace, Document Studio, Saved Projects, and Settings.'
+      );
+      setAuthModalOpen(true);
+      return;
+    }
+    setActivePage(page);
+  };
 
   const handleNewChat = () => {
     setActiveConversationId(null);
@@ -156,15 +243,42 @@ export default function App() {
   const pageTitles = {
     chat: 'AI Chat Assistant',
     workspace: 'Advanced Coding Workspace',
+    documents: 'Document Studio',
     projects: 'Saved Projects',
     settings: 'Settings',
   };
 
+  if (authChecking) {
+    return (
+      <div
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 10,
+          color: 'var(--text-secondary)',
+          background: 'var(--bg-root)',
+        }}
+      >
+        <Loader2 size={18} className="spin" />
+        <span>Loading Gnanesh AI...</span>
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell">
       <Sidebar
+        user={user}
+        guestQuota={guestQuota}
+        onOpenAuth={() => {
+          setAuthModalReason('');
+          setAuthModalOpen(true);
+        }}
+        onLogout={handleLogout}
         activePage={activePage}
-        onNavigate={setActivePage}
+        onNavigate={handleNavigate}
         onNewChat={handleNewChat}
         conversations={conversations}
         activeConversationId={activeConversationId}
@@ -200,15 +314,60 @@ export default function App() {
             >
               {modelChoices.map((m) => (
                 <option key={m} value={m}>
-                  {m}
+                  {m.startsWith('gemini') ? 'Gnanesh AI' : m}
                 </option>
               ))}
             </select>
           </div>
         </header>
 
+        {authBannerError && (
+          <div style={{ padding: '8px 18px 0' }}>
+            <div className="alert alert-error" style={{ justifyContent: 'space-between' }}>
+              <span>{authBannerError}</span>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setAuthBannerError('')}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        {user && pendingGuestClaim > 0 && (
+          <div style={{ padding: '8px 18px 0' }}>
+            <div className="alert alert-success" style={{ justifyContent: 'space-between' }}>
+              <span>
+                You have {pendingGuestClaim} guest conversation(s) from before signing in. Transfer
+                them to your account?
+              </span>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="btn-primary" onClick={handleClaimGuestChats}>
+                  Transfer Chats
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setPendingGuestClaim(0)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {activePage === 'chat' && (
           <ChatPage
+            isGuest={!user}
+            guestQuota={guestQuota}
+            onGuestQuotaUpdate={(q) => setGuestQuota(q)}
+            onRequireAuth={(reason) => {
+              setAuthModalReason(reason || '');
+              setAuthModalOpen(true);
+            }}
             conversationId={activeConversationId}
             messages={messages}
             setMessages={setMessages}
@@ -239,6 +398,10 @@ export default function App() {
           />
         )}
 
+        {activePage === 'documents' && (
+          <DocumentStudioPage selectedModel={selectedModel} />
+        )}
+
         {activePage === 'settings' && (
           <SettingsPage
             settings={settings}
@@ -252,6 +415,14 @@ export default function App() {
           />
         )}
       </main>
+
+      <AuthModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthenticated={handleAuthenticated}
+        googleEnabled={googleEnabled}
+        reason={authModalReason}
+      />
     </div>
   );
 }

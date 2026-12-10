@@ -1,62 +1,134 @@
 import Database from 'better-sqlite3';
+import pg from 'pg';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_MODEL, DEFAULT_OLLAMA_URL } from '../config/constants.js';
+import { DATABASE_URL, DEFAULT_MODEL, DEFAULT_OLLAMA_URL } from '../config/constants.js';
 
+const { Pool } = pg;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DATA_DIR = path.resolve(__dirname, '../data');
-const DB_PATH = path.join(DATA_DIR, 'codemate.db');
+export const DATA_DIR = path.resolve(__dirname, '../data');
+export const SQLITE_DB_PATH = path.join(DATA_DIR, 'codemate.db');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+const usePostgres = Boolean(DATABASE_URL && DATABASE_URL.trim());
 
-const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+/**
+ * Convert `?` placeholders to PostgreSQL `$1, $2, ...` outside single-quoted literals.
+ */
+export function toPgSql(sql) {
+  let index = 0;
+  let inSingleQuote = false;
+  let out = '';
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS conversations (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    mode TEXT NOT NULL DEFAULT 'chat',
-    language_hint TEXT NOT NULL DEFAULT 'auto',
-    model TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    if (ch === "'" && sql[i - 1] !== '\\') {
+      inSingleQuote = !inSingleQuote;
+      out += ch;
+    } else if (ch === '?' && !inSingleQuote) {
+      index += 1;
+      out += `$${index}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
 
-  CREATE TABLE IF NOT EXISTS messages (
-    id TEXT PRIMARY KEY,
-    conversation_id TEXT NOT NULL,
-    role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system')),
-    content TEXT NOT NULL,
-    attachments_json TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
-  );
+let sqliteInstance = null;
+let pgPool = null;
 
-  CREATE INDEX IF NOT EXISTS idx_messages_conversation
-    ON messages(conversation_id, created_at);
+if (usePostgres) {
+  pgPool = new Pool({
+    connectionString: DATABASE_URL,
+    ssl: process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false },
+    max: 10,
+  });
+} else {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  sqliteInstance = new Database(SQLITE_DB_PATH);
+  sqliteInstance.pragma('journal_mode = WAL');
+  sqliteInstance.pragma('foreign_keys = ON');
+}
 
-  CREATE TABLE IF NOT EXISTS projects (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    active_file TEXT,
-    files_json TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
+function makeExecutor(client) {
+  if (usePostgres) {
+    return {
+      async query(sql, params = []) {
+        const res = await client.query(toPgSql(sql), params);
+        return res.rows;
+      },
+      async queryOne(sql, params = []) {
+        const res = await client.query(toPgSql(sql), params);
+        return res.rows[0] || null;
+      },
+      async execute(sql, params = []) {
+        const res = await client.query(toPgSql(sql), params);
+        return { changes: res.rowCount ?? 0 };
+      },
+    };
+  }
 
-  CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-`);
+  return {
+    async query(sql, params = []) {
+      return client.prepare(sql).all(...params);
+    },
+    async queryOne(sql, params = []) {
+      return client.prepare(sql).get(...params) || null;
+    },
+    async execute(sql, params = []) {
+      const info = client.prepare(sql).run(...params);
+      return { changes: info.changes ?? 0 };
+    },
+  };
+}
 
-const DEFAULT_SETTINGS = {
+const rootExecutor = makeExecutor(usePostgres ? pgPool : sqliteInstance);
+
+export const db = {
+  isPostgres: usePostgres,
+  sqlite: sqliteInstance,
+  pgPool,
+  query: rootExecutor.query,
+  queryOne: rootExecutor.queryOne,
+  execute: rootExecutor.execute,
+
+  async transaction(fn) {
+    if (usePostgres) {
+      const client = await pgPool.connect();
+      try {
+        await client.query('BEGIN');
+        const tx = makeExecutor(client);
+        const result = await fn(tx);
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    sqliteInstance.exec('BEGIN IMMEDIATE');
+    try {
+      const tx = makeExecutor(sqliteInstance);
+      const result = await fn(tx);
+      sqliteInstance.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        sqliteInstance.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  },
+};
+
+export const DEFAULT_SETTINGS = {
   ollamaUrl: DEFAULT_OLLAMA_URL,
   defaultModel: DEFAULT_MODEL,
   responseLanguage: 'auto',
@@ -66,20 +138,214 @@ const DEFAULT_SETTINGS = {
   localSdUrl: 'http://127.0.0.1:7860',
 };
 
-const insertSetting = db.prepare(`
-  INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)
-`);
+let initialized = false;
 
-for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
-  insertSetting.run(key, value);
+export async function initDatabase() {
+  if (initialized) return;
+
+  const statements = [
+    `CREATE TABLE IF NOT EXISTS schema_migrations (
+      version TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'user',
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS conversations (
+      id TEXT PRIMARY KEY,
+      user_id TEXT,
+      title TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'chat',
+      language_hint TEXT NOT NULL DEFAULT 'auto',
+      model TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`,
+    `CREATE TABLE IF NOT EXISTS messages (
+      id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system')),
+      content TEXT NOT NULL,
+      attachments_json TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_messages_conversation
+      ON messages(conversation_id, created_at)`,
+    `CREATE TABLE IF NOT EXISTS projects (
+      id TEXT PRIMARY KEY,
+      user_id TEXT,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      active_file TEXT,
+      files_json TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`,
+    `CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`,
+    `CREATE TABLE IF NOT EXISTS user_settings (
+      user_id TEXT NOT NULL,
+      key TEXT NOT NULL,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, key)
+    )`,
+    `CREATE TABLE IF NOT EXISTS generated_images (
+      filename TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS documents (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      filename TEXT NOT NULL,
+      file_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      extracted_text TEXT NOT NULL,
+      metadata_json TEXT,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_documents_user
+      ON documents(user_id, created_at)`,
+    `CREATE TABLE IF NOT EXISTS generated_documents (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      format TEXT NOT NULL,
+      template TEXT NOT NULL DEFAULT 'professional',
+      content_json TEXT NOT NULL,
+      filename TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_generated_documents_user
+      ON generated_documents(user_id, created_at)`,
+    `CREATE TABLE IF NOT EXISTS guest_sessions (
+      id TEXT PRIMARY KEY,
+      daily_count INTEGER NOT NULL DEFAULT 0,
+      quota_date TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+  ];
+
+  // Replace SQLite datetime('now') default with CURRENT_TIMESTAMP when creating tables in PostgreSQL
+  for (const rawSql of statements) {
+    const sql = usePostgres ? rawSql.replace(/datetime\('now'\)/g, 'CURRENT_TIMESTAMP') : rawSql;
+    await db.execute(sql);
+  }
+
+  // Safe non-destructive migration for existing SQLite databases missing user_id
+  const mig001 = await db.queryOne(
+    'SELECT version FROM schema_migrations WHERE version = ?',
+    ['001_user_ownership']
+  );
+
+  if (!mig001) {
+    if (!usePostgres) {
+      const convCols = await db.query('PRAGMA table_info(conversations)');
+      if (!convCols.some((c) => c.name === 'user_id')) {
+        await db.execute('ALTER TABLE conversations ADD COLUMN user_id TEXT');
+      }
+      const projCols = await db.query('PRAGMA table_info(projects)');
+      if (!projCols.some((c) => c.name === 'user_id')) {
+        await db.execute('ALTER TABLE projects ADD COLUMN user_id TEXT');
+      }
+    } else {
+      await db.execute('ALTER TABLE conversations ADD COLUMN IF NOT EXISTS user_id TEXT');
+      await db.execute('ALTER TABLE projects ADD COLUMN IF NOT EXISTS user_id TEXT');
+    }
+
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at)'
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id, updated_at)'
+    );
+    await db.execute(
+      'INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+      ['001_user_ownership', new Date().toISOString()]
+    );
+  }
+
+  // Migration 002: Guest sessions & Google OAuth columns
+  const mig002 = await db.queryOne(
+    'SELECT version FROM schema_migrations WHERE version = ?',
+    ['002_guest_and_oauth']
+  );
+
+  if (!mig002) {
+    if (!usePostgres) {
+      const convCols = await db.query('PRAGMA table_info(conversations)');
+      if (!convCols.some((c) => c.name === 'guest_id')) {
+        await db.execute('ALTER TABLE conversations ADD COLUMN guest_id TEXT');
+      }
+      const userCols = await db.query('PRAGMA table_info(users)');
+      if (!userCols.some((c) => c.name === 'auth_provider')) {
+        await db.execute("ALTER TABLE users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'local'");
+      }
+      if (!userCols.some((c) => c.name === 'google_sub')) {
+        await db.execute('ALTER TABLE users ADD COLUMN google_sub TEXT');
+      }
+    } else {
+      await db.execute('ALTER TABLE conversations ADD COLUMN IF NOT EXISTS guest_id TEXT');
+      await db.execute(
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider TEXT NOT NULL DEFAULT 'local'"
+      );
+      await db.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT');
+    }
+
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_conversations_guest ON conversations(guest_id, updated_at)'
+    );
+    await db.execute(
+      'INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+      ['002_guest_and_oauth', new Date().toISOString()]
+    );
+  }
+
+  const now = new Date().toISOString();
+  for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
+    await db.execute(
+      `INSERT INTO settings (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT (key) DO NOTHING`,
+      [key, value, now]
+    );
+  }
+
+  initialized = true;
 }
 
-export function getAllSettings() {
-  const rows = db.prepare('SELECT key, value FROM settings').all();
+await initDatabase();
+
+export async function getAllSettings(userId = null) {
+  const globalRows = await db.query('SELECT key, value FROM settings');
   const result = { ...DEFAULT_SETTINGS };
-  for (const row of rows) {
+  for (const row of globalRows) {
     result[row.key] = row.value;
   }
+
+  if (userId) {
+    const userRows = await db.query(
+      'SELECT key, value FROM user_settings WHERE user_id = ?',
+      [userId]
+    );
+    for (const row of userRows) {
+      result[row.key] = row.value;
+    }
+  }
+
   return {
     ollamaUrl: result.ollamaUrl,
     defaultModel: result.defaultModel,
@@ -91,25 +357,35 @@ export function getAllSettings() {
   };
 }
 
-export function updateSettings(updates) {
-  const upsert = db.prepare(`
-    INSERT INTO settings (key, value, updated_at)
-    VALUES (?, ?, datetime('now'))
-    ON CONFLICT(key) DO UPDATE SET
-      value = excluded.value,
-      updated_at = datetime('now')
-  `);
+export async function updateSettings(updates, userId = null) {
+  const now = new Date().toISOString();
 
-  const tx = db.transaction((entries) => {
-    for (const [key, val] of entries) {
-      if (key in DEFAULT_SETTINGS && val !== undefined && val !== null) {
-        upsert.run(key, String(val));
+  await db.transaction(async (tx) => {
+    for (const [key, val] of Object.entries(updates)) {
+      if (!(key in DEFAULT_SETTINGS) || val === undefined || val === null) continue;
+      if (userId) {
+        await tx.execute(
+          `INSERT INTO user_settings (user_id, key, value, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT (user_id, key) DO UPDATE SET
+             value = EXCLUDED.value,
+             updated_at = EXCLUDED.updated_at`,
+          [userId, key, String(val), now]
+        );
+      } else {
+        await tx.execute(
+          `INSERT INTO settings (key, value, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT (key) DO UPDATE SET
+             value = EXCLUDED.value,
+             updated_at = EXCLUDED.updated_at`,
+          [key, String(val), now]
+        );
       }
     }
   });
 
-  tx(Object.entries(updates));
-  return getAllSettings();
+  return getAllSettings(userId);
 }
 
 export default db;
