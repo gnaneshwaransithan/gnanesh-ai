@@ -52,6 +52,7 @@ export default function WorkspacePage({
   onProjectSaved,
 }) {
   const [viewMode, setViewMode] = useState('editor'); // 'editor' | 'diff'
+  const [mobilePane, setMobilePane] = useState('editor'); // 'files' | 'editor' | 'ai'
   const [updatedCode, setUpdatedCode] = useState('');
   const [aiResponse, setAiResponse] = useState('');
   const [aiPrompt, setAiPrompt] = useState('');
@@ -356,9 +357,28 @@ export default function WorkspacePage({
         </div>
       )}
 
+      <div className="workspace-mobile-tabs" role="tablist" aria-label="Workspace panels">
+        {[
+          { id: 'files', label: `Files (${files.length})` },
+          { id: 'editor', label: 'Editor' },
+          { id: 'ai', label: 'AI Assistant' },
+        ].map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={mobilePane === tab.id}
+            className={`workspace-mobile-tab ${mobilePane === tab.id ? 'active' : ''}`}
+            onClick={() => setMobilePane(tab.id)}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
       <div className="workspace-grid">
         {/* Left: File Explorer */}
-        <div className="file-explorer">
+        <div className={`file-explorer ${mobilePane === 'files' ? 'mobile-active' : ''}`}>
           <div className="panel-header">
             <span>Files ({files.length})</span>
             <button
@@ -420,7 +440,7 @@ export default function WorkspacePage({
         </div>
 
         {/* Center: Monaco Editor / Diff Viewer */}
-        <div className="editor-pane">
+        <div className={`editor-pane ${mobilePane === 'editor' ? 'mobile-active' : ''}`}>
           <div className="editor-tabs">
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5, fontWeight: 500 }}>
@@ -494,7 +514,7 @@ export default function WorkspacePage({
         </div>
 
         {/* Right: AI Assistant Panel */}
-        <div className="ai-panel">
+        <div className={`ai-panel ${mobilePane === 'ai' ? 'mobile-active' : ''}`}>
           <div className="panel-header">
             <span>AI Code Assistant</span>
             <Sparkles size={14} color="#A5B4FC" />

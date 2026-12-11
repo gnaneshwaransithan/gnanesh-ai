@@ -32,6 +32,7 @@ export default function ProjectsPage({ projects, onOpenProject, onDeleteProject 
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
+                  flexWrap: 'wrap',
                   gap: 14,
                 }}
               >

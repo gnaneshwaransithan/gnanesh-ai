@@ -321,7 +321,7 @@ export default function DocumentStudioPage({ selectedModel }) {
         {/* TAB 1: ASK ABOUT DOCUMENT */}
         {tab === 'ask' && (
           <div className="card form-grid">
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+            <div className="responsive-two-col">
               <div className="form-field">
                 <label className="form-label">Primary Document</label>
                 <select
@@ -478,7 +478,7 @@ export default function DocumentStudioPage({ selectedModel }) {
         {/* TAB 2: CREATE DOCUMENT */}
         {tab === 'create' && (
           <div className="card form-grid">
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+            <div className="responsive-two-col">
               <div className="form-field">
                 <label className="form-label">Output Format</label>
                 <select
@@ -607,6 +607,7 @@ export default function DocumentStudioPage({ selectedModel }) {
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
+                    flexWrap: 'wrap',
                     gap: 12,
                   }}
                 >
@@ -659,6 +660,7 @@ export default function DocumentStudioPage({ selectedModel }) {
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
+                    flexWrap: 'wrap',
                     gap: 12,
                   }}
                 >

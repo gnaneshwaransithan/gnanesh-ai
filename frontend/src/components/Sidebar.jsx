@@ -12,6 +12,7 @@ import {
   Settings,
   Trash2,
   User,
+  X,
 } from 'lucide-react';
 import { GnaneshLogo } from './BrandLogo.jsx';
 
@@ -38,16 +39,30 @@ export default function Sidebar({
   };
 
   return (
-    <aside className={`sidebar ${isOpenMobile ? 'open' : ''}`}>
-      <div className="sidebar-header">
-        <div className="brand">
-          <GnaneshLogo size={32} />
-          <div>
-            <div className="brand-title">Gnanesh AI</div>
-            <div className="brand-tagline">Your Personal AI Assistant</div>
+    <>
+      <div
+        className={`sidebar-backdrop ${isOpenMobile ? 'open' : ''}`}
+        onClick={() => onCloseMobile?.()}
+        aria-hidden="true"
+      />
+      <aside className={`sidebar ${isOpenMobile ? 'open' : ''}`}>
+        <div className="sidebar-header">
+          <div className="brand">
+            <GnaneshLogo size={32} />
+            <div>
+              <div className="brand-title">Gnanesh AI</div>
+              <div className="brand-tagline">Your Personal AI Assistant</div>
+            </div>
           </div>
+          <button
+            type="button"
+            className="btn-ghost sidebar-close-btn"
+            onClick={() => onCloseMobile?.()}
+            aria-label="Close navigation menu"
+          >
+            <X size={18} />
+          </button>
         </div>
-      </div>
 
       <div className="sidebar-actions">
         <button
@@ -270,5 +285,6 @@ export default function Sidebar({
         </div>
       </div>
     </aside>
+    </>
   );
 }

@@ -301,7 +301,17 @@ export default function App() {
             >
               <Menu size={18} />
             </button>
-            <span style={{ fontWeight: 600, fontSize: 14 }}>{pageTitles[activePage]}</span>
+            <span
+              style={{
+                fontWeight: 600,
+                fontSize: 14,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {pageTitles[activePage]}
+            </span>
           </div>
 
           <div className="topbar-right">

@@ -502,18 +502,19 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported }) {
           </div>
 
           {/* Paper Canvas */}
-          <div
-            style={{
-              background: '#FFFFFF',
-              color: '#0F172A',
-              borderRadius: 10,
-              padding: '28px 32px',
-              borderTop: `8px solid ${palette.primary}`,
-              transform: `scale(${zoom / 100})`,
-              transformOrigin: 'top center',
-              transition: 'transform 0.15s ease',
-            }}
-          >
+          <div style={{ overflowX: 'auto', width: '100%' }}>
+            <div
+              className="doc-paper-canvas"
+              style={{
+                background: '#FFFFFF',
+                color: '#0F172A',
+                borderRadius: 10,
+                borderTop: `8px solid ${palette.primary}`,
+                transform: zoom !== 100 ? `scale(${zoom / 100})` : undefined,
+                transformOrigin: 'top left',
+                transition: 'transform 0.15s ease',
+              }}
+            >
             {activeSlide === 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
                 <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.1em', color: palette.secondary }}>
@@ -674,6 +675,7 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported }) {
                 )}
               </div>
             )}
+            </div>
           </div>
         </div>
       )}

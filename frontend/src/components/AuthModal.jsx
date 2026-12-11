@@ -76,7 +76,9 @@ export default function AuthModal({
         style={{
           width: '100%',
           maxWidth: 400,
-          padding: 26,
+          maxHeight: '90dvh',
+          overflowY: 'auto',
+          padding: 24,
           background: 'var(--bg-sidebar)',
           borderColor: 'var(--border-strong)',
           position: 'relative',
