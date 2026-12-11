@@ -607,8 +607,8 @@ select:focus {
   position: relative;
   overflow: hidden;
   border-radius: 18px;
-  padding: 28px 36px;
-  min-height: 220px;
+  padding: 0 36px;
+  min-height: 0;
   background: linear-gradient(115deg, #8B5CF6 0%, #6366F1 36%, #00D2FF 72%, #EC4899 100%);
   color: #FFFFFF;
   display: flex;
@@ -625,7 +625,7 @@ select:focus {
   max-height: 360px;
   object-fit: contain;
   filter: drop-shadow(0 10px 24px rgba(0, 210, 255, 0.28));
-  margin: -18px -12px -18px 0;
+  margin: 0 -12px 0 0;
   pointer-events: none;
   flex-shrink: 0;
 }
