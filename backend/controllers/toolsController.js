@@ -49,11 +49,13 @@ export async function auditWebsite(req, res, next) {
   try {
     const rawUrl = String(req.body?.url || '').trim();
     const includeAi = req.body?.includeAi !== false;
+    const maxPages = req.body?.maxPages;
+    const maxDepth = req.body?.maxDepth;
     if (!rawUrl) {
       return res.status(400).json({ error: 'Website URL is required.' });
     }
 
-    const audit = await runWebsiteAudit(rawUrl);
+    const audit = await runWebsiteAudit(rawUrl, { maxPages, maxDepth });
     let aiSuggestions = '';
     let aiNote = '';
 
@@ -61,8 +63,8 @@ export async function auditWebsite(req, res, next) {
       try {
         const settings = await getAllSettings(req.user?.id || null);
         const topIssues = audit.issues
-          .slice(0, 10)
-          .map((i) => `- [${i.severity.toUpperCase()}] (${i.category}) ${i.title}: ${i.detail}`)
+          .slice(0, 12)
+          .map((i) => `- [${i.severity.toUpperCase()}] (${i.category}) on ${i.pageUrl} — ${i.title}: ${i.detail}`)
           .join('\n');
 
         const aiRes = await runAiWithFallback({
@@ -72,11 +74,11 @@ export async function auditWebsite(req, res, next) {
             {
               role: 'system',
               content:
-                'You are a senior web performance, SEO, and accessibility engineer. Provide concise, actionable fixes based strictly on the reported audit findings. Do not invent unverified issues.',
+                'You are a senior web performance, SEO, and accessibility engineer. Provide concise, page-specific fixes based strictly on the reported audit findings. Never invent unverified issues.',
             },
             {
               role: 'user',
-              content: `Website: ${audit.url}\nScores: Overall ${audit.scores.overall}/100, SEO ${audit.scores.seo}, Accessibility ${audit.scores.accessibility}, Mobile ${audit.scores.mobile}, Performance ${audit.scores.performance}.\n\nDetected issues:\n${topIssues}\n\nProvide prioritized fixes with short HTML/CSS/header examples where helpful.`,
+              content: `Audit Mode: ${audit.mode === 'site' ? `Website-wide (${audit.pages.length} pages crawled)` : 'Single page'}\nStart URL: ${audit.url}\nScores: Overall ${audit.scores.overall}/100, SEO ${audit.scores.seo}, Accessibility ${audit.scores.accessibility}, Mobile ${audit.scores.mobile}, Performance ${audit.scores.performance}.\n\nDetected issues:\n${topIssues}\n\nProvide prioritized, page-specific fixes with short HTML/CSS examples.`,
             },
           ],
         });
@@ -158,7 +160,37 @@ export async function compareProducts(req, res) {
     }
 
     const comparison = await compareProductPrices(query);
-    return res.json({ comparison });
+    let aiSummary = '';
+    if (req.body?.includeAi !== false && comparison.offers.length > 0) {
+      try {
+        const settings = await getAllSettings(req.user?.id || null);
+        const verifiedLines = comparison.offers
+          .map(
+            (o) =>
+              `- ${o.retailer}: ${o.currentPrice !== null ? `${o.currency || ''} ${o.currentPrice}` : 'Price unverified'}${o.originalPrice ? ` (Original: ${o.currency || ''} ${o.originalPrice})` : ''} | ${o.availability || 'Availability unverified'}`
+          )
+          .join('\n');
+        const aiRes = await runAiWithFallback({
+          settings,
+          temperature: 0.2,
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Summarize only the verified product offers provided. NEVER estimate, invent, or guess missing prices, discounts, or specifications.',
+            },
+            {
+              role: 'user',
+              content: `Product: ${comparison.product?.title || comparison.query}\nVerified Offers:\n${verifiedLines}`,
+            },
+          ],
+        });
+        aiSummary = aiRes.text || '';
+      } catch {
+        // ignore AI summary error; verified comparison still returned
+      }
+    }
+    return res.json({ comparison, aiSummary });
   } catch (err) {
     return res.status(422).json({ error: err.message || 'Product comparison failed.' });
   }

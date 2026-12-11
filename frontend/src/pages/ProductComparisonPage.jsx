@@ -190,6 +190,7 @@ export default function ProductComparisonPage() {
                         <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
                           Availability: {offer.availability || 'Unverified'} • Original Price:{' '}
                           {offer.originalPrice ? `${offer.currency} ${offer.originalPrice}` : 'Unverified'}
+                          {offer.discountPercent ? ` (${offer.discountPercent}% off)` : ''}
                         </div>
                       </div>
 

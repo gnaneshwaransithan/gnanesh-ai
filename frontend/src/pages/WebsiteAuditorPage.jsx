@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
   ExternalLink,
   Globe,
   Loader2,
@@ -24,13 +25,24 @@ function scoreColor(score) {
   return 'var(--error)';
 }
 
+function safeHttpHref(rawUrl) {
+  try {
+    const p = new URL(rawUrl);
+    return p.protocol === 'http:' || p.protocol === 'https:' ? p.href : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function WebsiteAuditorPage() {
   const [url, setUrl] = useState('');
   const [includeAi, setIncludeAi] = useState(true);
+  const [maxPages, setMaxPages] = useState(20);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [data, setData] = useState(null);
   const [activeCategory, setActiveCategory] = useState('all');
+  const [selectedPageUrl, setSelectedPageUrl] = useState('all');
 
   const handleAudit = async (e) => {
     e.preventDefault();
@@ -40,8 +52,9 @@ export default function WebsiteAuditorPage() {
     setError('');
     setData(null);
     setActiveCategory('all');
+    setSelectedPageUrl('all');
     try {
-      const res = await api.tools.auditWebsite({ url: trimmed, includeAi });
+      const res = await api.tools.auditWebsite({ url: trimmed, includeAi, maxPages });
       setData(res);
     } catch (err) {
       setError(err.message || 'Failed to audit website.');
@@ -52,23 +65,27 @@ export default function WebsiteAuditorPage() {
 
   const audit = data?.audit;
   const filteredIssues =
-    audit?.issues?.filter((i) => activeCategory === 'all' || i.category === activeCategory) || [];
+    audit?.issues?.filter((i) => {
+      const catOk = activeCategory === 'all' || i.category === activeCategory;
+      const pageOk = selectedPageUrl === 'all' || i.pageUrl === selectedPageUrl;
+      return catOk && pageOk;
+    }) || [];
 
   return (
     <div className="page-scroll">
-      <div className="page-container" style={{ maxWidth: 960 }}>
+      <div className="page-container" style={{ maxWidth: 980, minWidth: 0 }}>
         <div>
           <h2 style={{ fontSize: 20, fontWeight: 700, marginBottom: 4 }}>Website Auditor</h2>
           <p style={{ color: 'var(--text-secondary)', fontSize: 13.5 }}>
-            Inspect SEO, accessibility, mobile responsiveness, static performance, and sampled links
-            from real fetched HTML.
+            Root domain URLs run a website-wide crawl (up to {maxPages} pages, respecting
+            robots.txt and sitemap.xml). Specific page URLs audit only that exact page.
           </p>
         </div>
 
         <form className="card form-grid" onSubmit={handleAudit}>
           <div className="form-field">
             <label className="form-label" htmlFor="audit-url">
-              Website URL
+              Website or Page URL
             </label>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <input
@@ -76,7 +93,7 @@ export default function WebsiteAuditorPage() {
                 type="url"
                 className="form-input"
                 style={{ flex: 1, minWidth: 200 }}
-                placeholder="https://example.com"
+                placeholder="https://example.com or https://example.com/about"
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
                 required
@@ -88,35 +105,119 @@ export default function WebsiteAuditorPage() {
             </div>
           </div>
 
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--text-secondary)', cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={includeAi}
-              onChange={(e) => setIncludeAi(e.target.checked)}
-            />
-            <span>Include AI-powered explanations & suggested fixes</span>
-          </label>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--text-secondary)', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={includeAi}
+                onChange={(e) => setIncludeAi(e.target.checked)}
+              />
+              <span>Include AI-powered explanations &amp; suggested fixes</span>
+            </label>
+
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
+              <span style={{ color: 'var(--text-secondary)' }}>Crawl limit:</span>
+              <select
+                className="select-compact"
+                value={maxPages}
+                onChange={(e) => setMaxPages(Number(e.target.value))}
+                aria-label="Max crawl pages"
+              >
+                <option value={10}>Up to 10 pages</option>
+                <option value={20}>Up to 20 pages</option>
+                <option value={25}>Up to 25 pages</option>
+              </select>
+            </div>
+          </div>
         </form>
 
         {error && (
           <div className="alert alert-error">
             <AlertCircle size={15} />
-            <span>{error}</span>
+            <span style={{ overflowWrap: 'anywhere' }}>{error}</span>
           </div>
         )}
 
         {audit && (
           <>
+            {/* Mode & Crawl Summary Banner */}
+            <div className="card" style={{ display: 'grid', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                  <span
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      padding: '3px 8px',
+                      borderRadius: 4,
+                      background: 'var(--accent-muted)',
+                      color: '#C4B5FD',
+                    }}
+                  >
+                    {audit.mode === 'site' ? 'Website-Wide Crawl' : 'Individual Page Audit'}
+                  </span>
+                  {safeHttpHref(audit.url) && (
+                    <a
+                      href={safeHttpHref(audit.url)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{
+                        fontSize: 12.5,
+                        color: 'var(--accent-secondary)',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        overflowWrap: 'anywhere',
+                      }}
+                    >
+                      <span>{audit.url}</span>
+                      <ExternalLink size={12} style={{ flexShrink: 0 }} />
+                    </a>
+                  )}
+                </div>
+                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                  Audited {new Date(audit.auditedAt).toLocaleString()}
+                </span>
+              </div>
+
+              {audit.crawlSummary && (
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
+                    gap: 8,
+                    fontSize: 12.5,
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <div>Pages Crawled: <strong style={{ color: 'var(--text-primary)' }}>{audit.crawlSummary.crawledCount}</strong></div>
+                  <div>Skipped: <strong>{audit.crawlSummary.skippedCount}</strong></div>
+                  <div>Failed: <strong>{audit.crawlSummary.failedCount}</strong></div>
+                  <div>Remaining Queued: <strong>{audit.crawlSummary.remainingQueuedCount}</strong></div>
+                  <div>Sitemap: <strong>{audit.crawlSummary.sitemapFound ? 'Found' : 'None'}</strong></div>
+                  <div>robots.txt: <strong>{audit.crawlSummary.robotsTxtRespected ? 'Respected' : 'None'}</strong></div>
+                </div>
+              )}
+
+              {audit.crawlSummary?.partialCrawl && (
+                <div style={{ fontSize: 12, color: 'var(--warning)' }}>
+                  Note: Partial crawl — {audit.crawlSummary.crawledCount} page(s) were audited and{' '}
+                  {audit.crawlSummary.remainingQueuedCount} discovered URL(s) remained queued at the{' '}
+                  {audit.crawlSummary.maxPages}-page limit.
+                </div>
+              )}
+            </div>
+
             {/* Score Summary Cards */}
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
                 gap: 12,
               }}
             >
               {[
-                { label: 'Overall Score', value: audit.scores.overall },
+                { label: audit.mode === 'site' ? 'Overall Website' : 'Overall Score', value: audit.scores.overall },
                 { label: 'SEO', value: audit.scores.seo },
                 { label: 'Accessibility', value: audit.scores.accessibility },
                 { label: 'Mobile', value: audit.scores.mobile },
@@ -134,39 +235,108 @@ export default function WebsiteAuditorPage() {
               ))}
             </div>
 
-            {/* Technical Metrics */}
-            <div className="card" style={{ display: 'grid', gap: 10 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                <div className="card-title">Snapshot Metrics</div>
-                <a
-                  href={audit.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  style={{ fontSize: 12, color: 'var(--accent-secondary)', display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                >
-                  <span>{audit.url}</span>
-                  <ExternalLink size={12} />
-                </a>
-              </div>
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
-                  gap: 10,
-                  fontSize: 12.5,
-                }}
-              >
-                <div>HTTP Status: <strong>{audit.statusCode}</strong></div>
-                <div>Response Time: <strong>{audit.metrics.responseTimeMs} ms</strong></div>
-                <div>HTML Size: <strong>{Math.round(audit.metrics.htmlBytes / 1024)} KB</strong></div>
-                <div>Compression: <strong>{audit.metrics.compression}</strong></div>
-                <div>Images Missing Alt: <strong>{audit.metrics.imagesMissingAlt}/{audit.metrics.totalImages}</strong></div>
-                <div>Blocking Scripts: <strong>{audit.metrics.blockingHeadScripts}</strong></div>
-                <div>Sampled Links: <strong>{audit.metrics.sampledLinksChecked} ({audit.metrics.brokenLinksCount} broken)</strong></div>
-              </div>
-            </div>
+            {/* Crawled Pages Breakdown */}
+            {Array.isArray(audit.pages) && audit.pages.length > 0 && (
+              <div className="card" style={{ display: 'grid', gap: 10 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <div className="card-title" style={{ marginBottom: 0 }}>
+                    Crawled Pages ({audit.pages.length})
+                  </div>
+                  {selectedPageUrl !== 'all' && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ padding: '4px 10px', fontSize: 12 }}
+                      onClick={() => setSelectedPageUrl('all')}
+                    >
+                      Show All Pages
+                    </button>
+                  )}
+                </div>
 
-            {/* Issues by Category & Severity */}
+                <div style={{ display: 'grid', gap: 8 }}>
+                  {audit.pages.map((p) => {
+                    const href = safeHttpHref(p.url);
+                    const isSelected = selectedPageUrl === p.url;
+                    return (
+                      <div
+                        key={p.url}
+                        style={{
+                          border: isSelected ? '1px solid var(--accent-primary)' : '1px solid var(--border-subtle)',
+                          borderRadius: 'var(--radius-sm)',
+                          padding: 10,
+                          background: 'var(--bg-root)',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          {href ? (
+                            <a
+                              href={href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              style={{
+                                fontSize: 12.5,
+                                fontWeight: 600,
+                                color: 'var(--accent-secondary)',
+                                overflowWrap: 'anywhere',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                              }}
+                            >
+                              <span>{p.url}</span>
+                              <ExternalLink size={11} style={{ flexShrink: 0 }} />
+                            </a>
+                          ) : (
+                            <span style={{ fontSize: 12.5, fontWeight: 600 }}>{p.url}</span>
+                          )}
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                            HTTP {p.statusCode} • {p.metrics.responseTimeMs} ms • SEO {p.scores.seo} • A11y {p.scores.accessibility} • Mobile {p.scores.mobile} • Perf {p.scores.performance}
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                          <span style={{ fontWeight: 700, color: scoreColor(p.scores.overall) }}>
+                            {p.scores.overall}/100
+                          </span>
+                          <button
+                            type="button"
+                            className={isSelected ? 'btn-primary' : 'btn-secondary'}
+                            style={{ padding: '4px 9px', fontSize: 11.5 }}
+                            onClick={() => setSelectedPageUrl(isSelected ? 'all' : p.url)}
+                          >
+                            {p.issues.length} issue{p.issues.length === 1 ? '' : 's'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Failed Pages (if any) */}
+            {audit.failedPages?.length > 0 && (
+              <div className="card" style={{ display: 'grid', gap: 8 }}>
+                <div className="card-title" style={{ color: 'var(--warning)' }}>
+                  Inaccessible / Failed Pages ({audit.failedPages.length})
+                </div>
+                <ul style={{ paddingLeft: 18, fontSize: 12.5, color: 'var(--text-secondary)', display: 'grid', gap: 4 }}>
+                  {audit.failedPages.map((fp, idx) => (
+                    <li key={idx} style={{ overflowWrap: 'anywhere' }}>
+                      <strong>{fp.url}</strong>: {fp.reason}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* Issues by Category & Severity (Expandable) */}
             <div className="card" style={{ display: 'grid', gap: 12 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                 <div className="card-title" style={{ marginBottom: 0 }}>
@@ -190,47 +360,64 @@ export default function WebsiteAuditorPage() {
               {filteredIssues.length === 0 ? (
                 <div style={{ color: 'var(--success)', fontSize: 13, display: 'flex', alignItems: 'center', gap: 8 }}>
                   <CheckCircle2 size={16} />
-                  <span>No issues detected in this category.</span>
+                  <span>No issues detected for the current filter.</span>
                 </div>
               ) : (
-                <div style={{ display: 'grid', gap: 10 }}>
+                <div style={{ display: 'grid', gap: 8 }}>
                   {filteredIssues.map((issue) => {
                     const sev = SEVERITY_STYLES[issue.severity] || SEVERITY_STYLES.info;
                     return (
-                      <div
-                        key={issue.id}
+                      <details
+                        key={`${issue.pageUrl}-${issue.id}`}
                         style={{
                           border: '1px solid var(--border-subtle)',
                           borderRadius: 'var(--radius-sm)',
-                          padding: 12,
+                          padding: '10px 12px',
                           background: 'var(--bg-root)',
-                          display: 'grid',
-                          gap: 6,
                         }}
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          <span
-                            style={{
-                              fontSize: 11,
-                              fontWeight: 600,
-                              padding: '2px 7px',
-                              borderRadius: 4,
-                              color: sev.color,
-                              background: sev.bg,
-                            }}
-                          >
-                            {sev.label}
-                          </span>
-                          <span style={{ fontSize: 11, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
-                            {issue.category}
-                          </span>
-                          <strong style={{ fontSize: 13.5 }}>{issue.title}</strong>
+                        <summary
+                          style={{
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            listStyle: 'none',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: 1 }}>
+                            <span
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 600,
+                                padding: '2px 7px',
+                                borderRadius: 4,
+                                color: sev.color,
+                                background: sev.bg,
+                              }}
+                            >
+                              {sev.label}
+                            </span>
+                            <span style={{ fontSize: 11, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
+                              {issue.category}
+                            </span>
+                            <strong style={{ fontSize: 13.5, overflowWrap: 'anywhere' }}>{issue.title}</strong>
+                          </div>
+                          <ChevronDown size={14} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+                        </summary>
+                        <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--border-subtle)', display: 'grid', gap: 6, fontSize: 12.5 }}>
+                          {issue.pageUrl && (
+                            <div style={{ color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>
+                              Page: {issue.pageUrl}
+                            </div>
+                          )}
+                          <div style={{ color: 'var(--text-secondary)', overflowWrap: 'anywhere' }}>{issue.detail}</div>
+                          <div style={{ color: '#C4B5FD', overflowWrap: 'anywhere' }}>
+                            Fix: {issue.recommendation}
+                          </div>
                         </div>
-                        <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{issue.detail}</div>
-                        <div style={{ fontSize: 12.5, color: '#C4B5FD' }}>
-                          Fix: {issue.recommendation}
-                        </div>
-                      </div>
+                      </details>
                     );
                   })}
                 </div>
@@ -239,15 +426,17 @@ export default function WebsiteAuditorPage() {
 
             {/* AI Suggestions */}
             {(data.aiSuggestions || data.aiNote) && (
-              <div className="card" style={{ display: 'grid', gap: 10 }}>
+              <div className="card" style={{ display: 'grid', gap: 10, minWidth: 0, overflow: 'hidden' }}>
                 <div className="card-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <Sparkles size={16} color="var(--accent-primary)" />
-                  <span>AI Explanations & Suggested Fixes</span>
+                  <span>AI Explanations &amp; Suggested Fixes</span>
                 </div>
-                {data.aiNote && (
-                  <div className="alert alert-error">{data.aiNote}</div>
+                {data.aiNote && <div className="alert alert-error">{data.aiNote}</div>}
+                {data.aiSuggestions && (
+                  <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                    <MarkdownRenderer content={data.aiSuggestions} />
+                  </div>
                 )}
-                {data.aiSuggestions && <MarkdownRenderer content={data.aiSuggestions} />}
               </div>
             )}
 
@@ -260,7 +449,7 @@ export default function WebsiteAuditorPage() {
                 </div>
                 <ul style={{ paddingLeft: 18, fontSize: 12.5, color: 'var(--text-secondary)', display: 'grid', gap: 5 }}>
                   {audit.completedChecks.map((c, idx) => (
-                    <li key={idx}>{c}</li>
+                    <li key={idx} style={{ overflowWrap: 'anywhere' }}>{c}</li>
                   ))}
                 </ul>
               </div>
@@ -271,7 +460,7 @@ export default function WebsiteAuditorPage() {
                 </div>
                 <ul style={{ paddingLeft: 18, fontSize: 12.5, color: 'var(--text-secondary)', display: 'grid', gap: 5 }}>
                   {audit.unavailableChecks.map((c, idx) => (
-                    <li key={idx}>{c}</li>
+                    <li key={idx} style={{ overflowWrap: 'anywhere' }}>{c}</li>
                   ))}
                 </ul>
               </div>

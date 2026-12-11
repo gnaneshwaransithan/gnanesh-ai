@@ -12,26 +12,139 @@ function clampScore(n) {
   return Math.max(0, Math.min(100, Math.round(n)));
 }
 
-function addIssue(issues, { category, severity, title, detail, recommendation }) {
+const TRACKING_PARAMS = new Set([
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_term',
+  'utm_content',
+  'fbclid',
+  'gclid',
+  'ref',
+]);
+
+export function detectAuditMode(rawUrl) {
+  const parsed = new URL(rawUrl);
+  const p = parsed.pathname || '/';
+  return p === '/' || p === '' || p === '/index.html' || p === '/index.php' ? 'site' : 'page';
+}
+
+export function normalizeCrawlUrl(rawUrl, expectedOrigin) {
+  try {
+    const parsed = new URL(rawUrl, expectedOrigin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.origin !== expectedOrigin) return null;
+    parsed.hash = '';
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (TRACKING_PARAMS.has(key.toLowerCase())) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
+      parsed.pathname = parsed.pathname.slice(0, -1);
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+export function parseRobotsTxt(text = '') {
+  const disallowed = [];
+  let inStarGroup = false;
+  for (const rawLine of String(text).split(/\r?\n/)) {
+    const line = rawLine.split('#')[0].trim();
+    if (!line) continue;
+    const lower = line.toLowerCase();
+    if (lower.startsWith('user-agent:')) {
+      const agent = line.slice(11).trim();
+      inStarGroup = agent === '*';
+    } else if (inStarGroup && lower.startsWith('disallow:')) {
+      const pathRule = line.slice(9).trim();
+      if (pathRule) disallowed.push(pathRule);
+    }
+  }
+  return disallowed;
+}
+
+function isDisallowedByRobots(urlStr, disallowedRules) {
+  if (!disallowedRules.length) return false;
+  try {
+    const { pathname } = new URL(urlStr);
+    return disallowedRules.some((rule) => rule === '/' || pathname.startsWith(rule));
+  } catch {
+    return false;
+  }
+}
+
+async function fetchRobotsRules(origin, signal) {
+  try {
+    const res = await fetchRawHtmlSecure(`${origin}/robots.txt`, signal, { maxBytes: 256 * 1024 });
+    return { found: true, rules: parseRobotsTxt(res.html) };
+  } catch {
+    return { found: false, rules: [] };
+  }
+}
+
+async function fetchSitemapUrls(origin, signal) {
+  const discovered = [];
+  let sitemapFound = false;
+  const extractLocs = (xml) => {
+    const locs = [];
+    const regex = /<loc>\s*([^<\s]+)\s*<\/loc>/gi;
+    let m;
+    while ((m = regex.exec(xml)) !== null) {
+      locs.push(m[1].trim());
+    }
+    return locs;
+  };
+
+  try {
+    const res = await fetchRawHtmlSecure(`${origin}/sitemap.xml`, signal, {
+      allowXml: true,
+      maxBytes: 1024 * 1024,
+    });
+    sitemapFound = true;
+    const xml = res.html || '';
+    if (xml.includes('<sitemapindex')) {
+      const childSitemaps = extractLocs(xml).slice(0, 2);
+      for (const smUrl of childSitemaps) {
+        try {
+          const child = await fetchRawHtmlSecure(smUrl, signal, { allowXml: true, maxBytes: 1024 * 1024 });
+          discovered.push(...extractLocs(child.html || ''));
+        } catch {
+          // ignore unreachable child sitemap
+        }
+      }
+    } else {
+      discovered.push(...extractLocs(xml));
+    }
+  } catch {
+    // no sitemap.xml
+  }
+
+  return { sitemapFound, urls: discovered.slice(0, 60) };
+}
+
+function addIssue(issues, { pageUrl, category, severity, title, detail, recommendation }) {
   issues.push({
     id: `${category}-${issues.length + 1}`,
+    pageUrl,
     category,
-    severity, // 'high' | 'medium' | 'low' | 'info'
+    severity,
     title,
     detail,
     recommendation,
   });
 }
 
-/**
- * Run deterministic SEO, Accessibility, Mobile, Performance, and Link checks on a URL.
- */
-export async function runWebsiteAudit(rawUrl, signal) {
-  const fetched = await fetchRawHtmlSecure(rawUrl, signal);
-  const $ = cheerio.load(fetched.html);
+export async function analyzeFetchedPage(fetched, signal) {
+  const pageUrl = fetched.finalUrl;
+  const $ = cheerio.load(fetched.html || '');
   const issues = [];
+  const pageOrigin = new URL(pageUrl).origin;
 
-  // --- 1. SEO & Technical SEO ---
+  // --- 1. SEO ---
   let seoScore = 100;
   const title = cleanText($('head title').first().text());
   const metaDesc = cleanText($('meta[name="description"]').attr('content'));
@@ -42,9 +155,23 @@ export async function runWebsiteAudit(rawUrl, signal) {
   const h1Count = $('h1').length;
   const ldJsonCount = $('script[type="application/ld+json"]').length;
 
+  // Heading hierarchy check (H1..H6)
+  const headingLevels = [];
+  $('h1, h2, h3, h4, h5, h6').each((_, el) => {
+    headingLevels.push(Number(el.tagName[1]));
+  });
+  let skippedHeadingHierarchy = false;
+  for (let i = 1; i < headingLevels.length; i += 1) {
+    if (headingLevels[i] - headingLevels[i - 1] > 1) {
+      skippedHeadingHierarchy = true;
+      break;
+    }
+  }
+
   if (!title) {
     seoScore -= 20;
     addIssue(issues, {
+      pageUrl,
       category: 'seo',
       severity: 'high',
       title: 'Missing <title> tag',
@@ -54,83 +181,103 @@ export async function runWebsiteAudit(rawUrl, signal) {
   } else if (title.length < 15 || title.length > 65) {
     seoScore -= 6;
     addIssue(issues, {
+      pageUrl,
       category: 'seo',
       severity: 'low',
       title: 'Suboptimal <title> length',
-      detail: `Current title is ${title.length} characters ("${title.slice(0, 70)}").`,
-      recommendation: 'Keep <title> between 30 and 60 characters for optimal search snippet display.',
+      detail: `Title is ${title.length} characters ("${title.slice(0, 70)}").`,
+      recommendation: 'Keep <title> between 30 and 60 characters.',
     });
   }
 
   if (!metaDesc) {
     seoScore -= 15;
     addIssue(issues, {
+      pageUrl,
       category: 'seo',
       severity: 'high',
       title: 'Missing meta description',
       detail: 'No <meta name="description"> tag was found.',
-      recommendation: 'Add a concise <meta name="description"> (120–160 characters) summarizing the page.',
+      recommendation: 'Add a concise <meta name="description"> (120–160 characters).',
     });
   } else if (metaDesc.length < 50 || metaDesc.length > 165) {
     seoScore -= 5;
     addIssue(issues, {
+      pageUrl,
       category: 'seo',
       severity: 'low',
       title: 'Meta description length outside ideal range',
       detail: `Meta description is ${metaDesc.length} characters.`,
-      recommendation: 'Aim for 120–160 characters so search engines do not truncate it.',
+      recommendation: 'Aim for 120–160 characters.',
     });
   }
 
   if (!canonical) {
     seoScore -= 10;
     addIssue(issues, {
+      pageUrl,
       category: 'seo',
       severity: 'medium',
       title: 'Missing canonical link',
       detail: 'No <link rel="canonical"> tag was found.',
-      recommendation: 'Add <link rel="canonical" href="..."> to prevent duplicate-URL indexing issues.',
+      recommendation: 'Add <link rel="canonical" href="..."> to prevent duplicate indexing.',
     });
   }
 
   if (h1Count === 0) {
     seoScore -= 12;
     addIssue(issues, {
+      pageUrl,
       category: 'seo',
       severity: 'medium',
       title: 'Missing <h1> heading',
-      detail: 'No <h1> element was found on the page.',
-      recommendation: 'Include one primary <h1> heading describing the main page topic.',
+      detail: 'No <h1> element was found on this page.',
+      recommendation: 'Include one primary <h1> heading.',
     });
   } else if (h1Count > 1) {
     seoScore -= 5;
     addIssue(issues, {
+      pageUrl,
       category: 'seo',
       severity: 'low',
       title: `Multiple <h1> headings (${h1Count})`,
-      detail: 'Multiple <h1> elements can dilute primary topic hierarchy.',
-      recommendation: 'Use a single <h1> for the main title and <h2>–<h6> for subsections.',
+      detail: 'Multiple <h1> elements can dilute heading hierarchy.',
+      recommendation: 'Use a single <h1> for the main page heading.',
+    });
+  }
+
+  if (skippedHeadingHierarchy) {
+    seoScore -= 4;
+    addIssue(issues, {
+      pageUrl,
+      category: 'seo',
+      severity: 'low',
+      title: 'Skipped heading levels',
+      detail: `Heading order jumps levels (${headingLevels.slice(0, 8).map((l) => `H${l}`).join(' -> ')}).`,
+      recommendation: 'Avoid skipping heading levels (e.g. H1 -> H3 without H2).',
     });
   }
 
   if (!ogTitle || !ogDesc) {
     seoScore -= 6;
     addIssue(issues, {
+      pageUrl,
       category: 'seo',
       severity: 'low',
       title: 'Incomplete Open Graph metadata',
       detail: `og:title=${ogTitle ? 'present' : 'missing'}, og:description=${ogDesc ? 'present' : 'missing'}.`,
-      recommendation: 'Add og:title, og:description, and og:image tags for clean social link previews.',
+      recommendation: 'Add og:title, og:description, and og:image tags.',
     });
   }
 
   if (robotsMeta.toLowerCase().includes('noindex')) {
     addIssue(issues, {
+      pageUrl,
       category: 'seo',
       severity: 'info',
       title: 'Page is marked noindex',
-      detail: `<meta name="robots" content="${robotsMeta}"> blocks search engine indexing.`,
-      recommendation: 'Remove "noindex" if this page should appear in search results.',
+      detail: `<meta name="robots" content="${robotsMeta}"> blocks indexing.`,
+      recommendation: 'Remove noindex if this page should appear in search results.',
     });
   }
 
@@ -150,50 +297,74 @@ export async function runWebsiteAudit(rawUrl, signal) {
     const aria = cleanText($(el).attr('aria-label') || $(el).attr('title'));
     return !txt && !aria;
   }).length;
+  const unlabeledInputs = $('input, select, textarea').filter((_, el) => {
+    const type = String($(el).attr('type') || '').toLowerCase();
+    if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset') return false;
+    const id = $(el).attr('id');
+    const hasForLabel = id ? $(`label[for="${id}"]`).length > 0 : false;
+    const wrappedLabel = $(el).closest('label').length > 0;
+    const aria = cleanText($(el).attr('aria-label') || $(el).attr('aria-labelledby'));
+    return !hasForLabel && !wrappedLabel && !aria;
+  }).length;
   const hasMain = $('main, [role="main"]').length > 0;
 
   if (!htmlLang) {
     a11yScore -= 12;
     addIssue(issues, {
+      pageUrl,
       category: 'accessibility',
       severity: 'medium',
       title: 'Missing lang attribute on <html>',
-      detail: 'Screen readers rely on <html lang="..."> to select the right pronunciation.',
-      recommendation: 'Set <html lang="en"> (or the page language code).',
+      detail: 'Screen readers rely on <html lang="...">.',
+      recommendation: 'Add <html lang="en"> or the appropriate language code.',
     });
   }
 
   if (imagesMissingAlt > 0) {
-    const penalty = Math.min(25, imagesMissingAlt * 5);
-    a11yScore -= penalty;
+    a11yScore -= Math.min(25, imagesMissingAlt * 5);
     addIssue(issues, {
+      pageUrl,
       category: 'accessibility',
       severity: 'high',
       title: `${imagesMissingAlt} image(s) missing alt attribute`,
-      detail: `${imagesMissingAlt} of ${totalImages} <img> elements have no alt attribute.`,
-      recommendation: 'Add descriptive alt="..." text for informative images or alt="" for decorative ones.',
+      detail: `${imagesMissingAlt} of ${totalImages} <img> elements lack an alt attribute.`,
+      recommendation: 'Provide descriptive alt text or alt="" for decorative images.',
     });
   }
 
   if (emptyLinks > 0 || emptyButtons > 0) {
     a11yScore -= Math.min(20, (emptyLinks + emptyButtons) * 5);
     addIssue(issues, {
+      pageUrl,
       category: 'accessibility',
       severity: 'medium',
       title: 'Interactive controls missing accessible names',
       detail: `Found ${emptyLinks} empty link(s) and ${emptyButtons} unlabeled button(s).`,
-      recommendation: 'Add visible text or an aria-label attribute to all icon-only links and buttons.',
+      recommendation: 'Add visible text or aria-label to icon-only controls.',
+    });
+  }
+
+  if (unlabeledInputs > 0) {
+    a11yScore -= Math.min(15, unlabeledInputs * 5);
+    addIssue(issues, {
+      pageUrl,
+      category: 'accessibility',
+      severity: 'medium',
+      title: `${unlabeledInputs} form field(s) missing accessible label`,
+      detail: 'Inputs/selects/textareas without <label>, aria-label, or aria-labelledby.',
+      recommendation: 'Associate every form control with a <label for="..."> or aria-label.',
     });
   }
 
   if (!hasMain) {
     a11yScore -= 6;
     addIssue(issues, {
+      pageUrl,
       category: 'accessibility',
       severity: 'low',
       title: 'Missing <main> landmark',
-      detail: 'No <main> or role="main" landmark was found.',
-      recommendation: 'Wrap primary page content in a <main> element for keyboard/screen-reader navigation.',
+      detail: 'No <main> or role="main" landmark found.',
+      recommendation: 'Wrap primary content inside <main>.',
     });
   }
 
@@ -209,42 +380,46 @@ export async function runWebsiteAudit(rawUrl, signal) {
   if (!viewportMeta) {
     mobileScore -= 35;
     addIssue(issues, {
+      pageUrl,
       category: 'mobile',
       severity: 'high',
       title: 'Missing mobile viewport meta tag',
-      detail: 'No <meta name="viewport"> tag was found.',
-      recommendation: 'Add <meta name="viewport" content="width=device-width, initial-scale=1.0"> in <head>.',
+      detail: 'No <meta name="viewport"> tag found.',
+      recommendation: 'Add <meta name="viewport" content="width=device-width, initial-scale=1.0">.',
     });
   } else if (!viewportMeta.toLowerCase().includes('width=device-width')) {
     mobileScore -= 20;
     addIssue(issues, {
+      pageUrl,
       category: 'mobile',
       severity: 'medium',
       title: 'Viewport meta missing width=device-width',
-      detail: `Current viewport content: "${viewportMeta}".`,
-      recommendation: 'Include width=device-width so mobile browsers do not zoom out to a desktop layout.',
+      detail: `Current viewport: "${viewportMeta}".`,
+      recommendation: 'Set width=device-width in the viewport meta tag.',
     });
   }
 
   if (viewportMeta.toLowerCase().includes('user-scalable=no') || viewportMeta.toLowerCase().includes('maximum-scale=1')) {
     mobileScore -= 10;
     addIssue(issues, {
+      pageUrl,
       category: 'mobile',
       severity: 'medium',
-      title: 'Pinch-to-zoom restricted in viewport meta',
+      title: 'Pinch-to-zoom restricted',
       detail: `Viewport "${viewportMeta}" restricts user zooming.`,
-      recommendation: 'Avoid user-scalable=no or maximum-scale=1 for mobile accessibility.',
+      recommendation: 'Remove user-scalable=no / maximum-scale=1.',
     });
   }
 
   if (fixedWidthElements > 0) {
     mobileScore -= Math.min(20, fixedWidthElements * 5);
     addIssue(issues, {
+      pageUrl,
       category: 'mobile',
       severity: 'medium',
       title: `${fixedWidthElements} element(s) with wide inline pixel widths`,
-      detail: 'Inline styles with width > 420px can cause horizontal scrolling on 320px–430px screens.',
-      recommendation: 'Replace fixed pixel widths with max-width: 100% or responsive CSS grids/flex.',
+      detail: 'Inline styles with width > 420px can cause horizontal overflow on mobile.',
+      recommendation: 'Use max-width: 100% or responsive CSS grids/flex.',
     });
   }
 
@@ -261,69 +436,82 @@ export async function runWebsiteAudit(rawUrl, signal) {
   if (fetched.responseTimeMs > 1500) {
     perfScore -= 15;
     addIssue(issues, {
+      pageUrl,
       category: 'performance',
       severity: 'medium',
-      title: 'Slow HTML server response time',
-      detail: `Initial HTML response took ${fetched.responseTimeMs} ms.`,
-      recommendation: 'Enable server/CDN caching or optimize backend TTFB under 600 ms.',
+      title: 'Slow HTML response time',
+      detail: `Server responded in ${fetched.responseTimeMs} ms.`,
+      recommendation: 'Optimize server/CDN caching to keep TTFB under 600 ms.',
     });
   }
 
   if (fetched.byteLength > 250 * 1024) {
     perfScore -= 12;
     addIssue(issues, {
+      pageUrl,
       category: 'performance',
       severity: 'medium',
-      title: 'Large HTML document payload',
+      title: 'Large HTML payload',
       detail: `HTML size is ${Math.round(fetched.byteLength / 1024)} KB.`,
-      recommendation: 'Reduce inline payloads/DOM size or split content across routes.',
+      recommendation: 'Reduce inline payloads or split large templates.',
     });
   }
 
   if (!contentEncoding) {
     perfScore -= 8;
     addIssue(issues, {
+      pageUrl,
       category: 'performance',
       severity: 'low',
-      title: 'No HTTP compression detected on HTML response',
-      detail: 'Response headers did not include Content-Encoding (gzip/br).',
-      recommendation: 'Enable Brotli or Gzip compression on your web server or CDN.',
+      title: 'No HTTP compression header detected',
+      detail: 'Content-Encoding (gzip/br) was absent on the HTML response.',
+      recommendation: 'Enable Brotli or Gzip compression on your server/CDN.',
     });
   }
 
   if (blockingHeadScripts > 0) {
     perfScore -= Math.min(20, blockingHeadScripts * 5);
     addIssue(issues, {
+      pageUrl,
       category: 'performance',
       severity: 'medium',
       title: `${blockingHeadScripts} render-blocking script(s) in <head>`,
       detail: 'Scripts without defer, async, or type="module" block HTML parsing.',
-      recommendation: 'Add defer or async attributes to non-critical <head> scripts.',
+      recommendation: 'Add defer or async to non-critical <head> scripts.',
     });
   }
 
-  // --- 5. Sampled Link Check (up to 6 HTTP/HTTPS links) ---
-  const candidateLinks = [];
+  // --- 5. Internal/External Link Discovery & Sampled Link Check ---
+  const internalLinks = [];
+  const externalLinks = [];
+  const sampleCandidates = [];
   const seenUrls = new Set();
+
   $('a[href]').each((_, el) => {
-    if (candidateLinks.length >= 6) return;
     const href = cleanText($(el).attr('href'));
     if (!href || href.startsWith('#') || href.startsWith('mailto:') || href.startsWith('tel:') || href.startsWith('javascript:')) {
       return;
     }
     try {
-      const abs = new URL(href, fetched.finalUrl);
-      if ((abs.protocol === 'http:' || abs.protocol === 'https:') && !seenUrls.has(abs.href)) {
+      const abs = new URL(href, pageUrl);
+      if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return;
+      if (abs.origin === pageOrigin) {
+        const norm = normalizeCrawlUrl(abs.href, pageOrigin);
+        if (norm) internalLinks.push(norm);
+      } else {
+        externalLinks.push(abs.href);
+      }
+      if (!seenUrls.has(abs.href) && sampleCandidates.length < 6) {
         seenUrls.add(abs.href);
-        candidateLinks.push(abs.href);
+        sampleCandidates.push(abs.href);
       }
     } catch {
-      // ignore invalid
+      // ignore
     }
   });
 
   const linkChecks = await Promise.all(
-    candidateLinks.map(async (linkUrl) => {
+    sampleCandidates.map(async (linkUrl) => {
       try {
         return await checkLinkStatusSecure(linkUrl, signal);
       } catch (err) {
@@ -336,11 +524,12 @@ export async function runWebsiteAudit(rawUrl, signal) {
   if (brokenLinks.length > 0) {
     seoScore -= Math.min(20, brokenLinks.length * 7);
     addIssue(issues, {
+      pageUrl,
       category: 'links',
       severity: 'high',
-      title: `${brokenLinks.length} broken or unreachable sampled link(s)`,
+      title: `${brokenLinks.length} broken or unreachable link(s)`,
       detail: brokenLinks.map((b) => `${b.url} (${b.statusCode || b.error})`).join('; '),
-      recommendation: 'Update or remove broken href targets and verify external URLs.',
+      recommendation: 'Fix or remove broken destination URLs on this page.',
     });
   }
 
@@ -355,9 +544,8 @@ export async function runWebsiteAudit(rawUrl, signal) {
   );
 
   return {
-    url: fetched.finalUrl,
+    url: pageUrl,
     statusCode: fetched.statusCode,
-    auditedAt: new Date().toISOString(),
     scores,
     metrics: {
       responseTimeMs: fetched.responseTimeMs,
@@ -376,22 +564,177 @@ export async function runWebsiteAudit(rawUrl, signal) {
       blockingHeadScripts,
       totalStylesheets,
       viewportMeta: viewportMeta || null,
+      internalLinksCount: new Set(internalLinks).size,
+      externalLinksCount: new Set(externalLinks).size,
       sampledLinksChecked: linkChecks.length,
       brokenLinksCount: brokenLinks.length,
     },
+    discoveredInternalLinks: [...new Set(internalLinks)],
     linkChecks,
     issues,
+  };
+}
+
+/**
+ * Audit either a single page (Mode B) or crawl same-origin internal pages (Mode A).
+ */
+export async function runWebsiteAudit(rawUrl, options = {}, signal) {
+  const requestedMode = options.mode === 'page' || options.mode === 'site' ? options.mode : detectAuditMode(rawUrl);
+  const maxPages = requestedMode === 'page' ? 1 : Math.max(1, Math.min(25, Number(options.maxPages) || 20));
+  const maxDepth = requestedMode === 'page' ? 0 : Math.max(0, Math.min(3, Number(options.maxDepth) ?? 2));
+
+  // Initial fetch establishes canonical origin (handles www / non-www redirects)
+  const initialFetch = await fetchRawHtmlSecure(rawUrl, signal);
+  const canonicalOrigin = new URL(initialFetch.finalUrl).origin;
+  const startNorm = normalizeCrawlUrl(initialFetch.finalUrl, canonicalOrigin) || initialFetch.finalUrl;
+
+  const initialPage = await analyzeFetchedPage(initialFetch, signal);
+
+  if (requestedMode === 'page') {
+    return {
+      mode: 'page',
+      url: initialPage.url,
+      auditedAt: new Date().toISOString(),
+      scores: initialPage.scores,
+      metrics: initialPage.metrics,
+      crawlSummary: {
+        maxPages: 1,
+        maxDepth: 0,
+        crawledCount: 1,
+        skippedCount: 0,
+        failedCount: 0,
+        remainingQueuedCount: 0,
+        sitemapFound: false,
+        robotsTxtRespected: false,
+        partialCrawl: false,
+      },
+      pages: [initialPage],
+      failedPages: [],
+      issues: initialPage.issues,
+      linkChecks: initialPage.linkChecks,
+      completedChecks: [
+        'Single-page SEO, heading hierarchy, OpenGraph & JSON-LD audit',
+        'Accessibility (lang, alt, landmarks, interactive names & form labels)',
+        'Mobile viewport & fixed-width overflow indicators',
+        'Static HTML size, TTFB response time, compression & blocking scripts',
+        `Sampled link reachability check (${initialPage.linkChecks.length} links tested)`,
+      ],
+      unavailableChecks: [
+        'Core Web Vitals (LCP, INP, CLS) — requires live browser Lighthouse execution',
+        'Post-JavaScript rendered DOM audit for client-only SPAs',
+        'Site-wide crawl (use root domain URL for website-wide crawl)',
+      ],
+    };
+  }
+
+  // Mode A: Website-Wide Crawl
+  const [robots, sitemap] = await Promise.all([
+    fetchRobotsRules(canonicalOrigin, signal),
+    fetchSitemapUrls(canonicalOrigin, signal),
+  ]);
+
+  const visited = new Set([startNorm]);
+  const pages = [initialPage];
+  const failedPages = [];
+  let skippedCount = 0;
+
+  const queue = [];
+  const enqueue = (candidateUrl, depth) => {
+    if (depth > maxDepth) return;
+    const norm = normalizeCrawlUrl(candidateUrl, canonicalOrigin);
+    if (!norm) return;
+    if (visited.has(norm)) return;
+    if (isDisallowedByRobots(norm, robots.rules)) {
+      skippedCount += 1;
+      visited.add(norm);
+      return;
+    }
+    visited.add(norm);
+    queue.push({ url: norm, depth });
+  };
+
+  for (const u of initialPage.discoveredInternalLinks) enqueue(u, 1);
+  for (const u of sitemap.urls) enqueue(u, 1);
+
+  const CONCURRENCY = 3;
+  while (queue.length > 0 && pages.length < maxPages) {
+    const slots = Math.min(CONCURRENCY, maxPages - pages.length, queue.length);
+    const batch = queue.splice(0, slots);
+
+    await Promise.all(
+      batch.map(async (item) => {
+        try {
+          const fetched = await fetchRawHtmlSecure(item.url, signal);
+          // Handle redirect aliases within same origin
+          const finalNorm = normalizeCrawlUrl(fetched.finalUrl, canonicalOrigin);
+          if (finalNorm && finalNorm !== item.url && pages.some((p) => normalizeCrawlUrl(p.url, canonicalOrigin) === finalNorm)) {
+            skippedCount += 1;
+            return;
+          }
+          const analyzed = await analyzeFetchedPage(fetched, signal);
+          pages.push(analyzed);
+          if (item.depth < maxDepth) {
+            for (const link of analyzed.discoveredInternalLinks) {
+              enqueue(link, item.depth + 1);
+            }
+          }
+        } catch (err) {
+          failedPages.push({ url: item.url, reason: err.message });
+        }
+      })
+    );
+
+    if (queue.length > 0 && pages.length < maxPages) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+
+  const avg = (key) =>
+    clampScore(pages.reduce((sum, p) => sum + p.scores[key], 0) / Math.max(1, pages.length));
+
+  const scores = {
+    seo: avg('seo'),
+    accessibility: avg('accessibility'),
+    mobile: avg('mobile'),
+    performance: avg('performance'),
+    overall: avg('overall'),
+  };
+
+  const allIssues = pages.flatMap((p) => p.issues);
+
+  return {
+    mode: 'site',
+    url: initialPage.url,
+    auditedAt: new Date().toISOString(),
+    scores,
+    metrics: initialPage.metrics,
+    crawlSummary: {
+      maxPages,
+      maxDepth,
+      crawledCount: pages.length,
+      skippedCount,
+      failedCount: failedPages.length,
+      remainingQueuedCount: queue.length,
+      sitemapFound: sitemap.sitemapFound,
+      robotsTxtRespected: robots.found,
+      partialCrawl: queue.length > 0,
+    },
+    pages: pages.map(({ discoveredInternalLinks, ...rest }) => rest),
+    failedPages,
+    issues: allIssues,
+    linkChecks: initialPage.linkChecks,
     completedChecks: [
-      'HTTP status, response time (TTFB), compression header & HTML payload size',
-      'Title, meta description, canonical, robots, OpenGraph, H1 & JSON-LD structured data',
-      'HTML lang attribute, image alt tags, <main> landmark & unlabeled buttons/links',
-      'Mobile viewport meta tag & inline fixed-width overflow heuristics',
-      `Sampled link reachability check (${linkChecks.length} HTTP/HTTPS links tested)`,
+      `Website-wide crawl (${pages.length} page(s) crawled, max limit ${maxPages}, depth ${maxDepth})`,
+      sitemap.sitemapFound ? 'sitemap.xml discovered & parsed' : 'sitemap.xml checked (none found)',
+      robots.found ? 'robots.txt parsed & respected' : 'robots.txt checked (none found)',
+      'Per-page SEO, Accessibility, Mobile, Performance & sampled Link checks',
     ],
     unavailableChecks: [
       'Core Web Vitals (LCP, INP, CLS) — requires live browser Lighthouse execution',
       'Post-JavaScript rendered DOM audit for client-only SPAs',
-      'Full multi-page site crawl beyond the sampled links on this URL',
+      ...(queue.length > 0
+        ? [`${queue.length} additional discovered URL(s) were not crawled due to the ${maxPages}-page limit`]
+        : []),
     ],
   };
 }

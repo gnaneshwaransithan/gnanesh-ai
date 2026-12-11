@@ -839,6 +839,8 @@ input:focus, textarea:focus, select:focus {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   padding: 18px 20px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .card-title {

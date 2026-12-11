@@ -20,12 +20,21 @@ export function sanitizeHttpUrl(rawUrl) {
 }
 
 function parseNumber(val) {
-  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'number' && Number.isFinite(val)) return val > 0 ? val : null;
   if (typeof val !== 'string') return null;
   const cleaned = val.replace(/[^0-9.]/g, '');
   if (!cleaned) return null;
   const num = Number(cleaned);
   return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function detectCurrencyFromText(raw = '', fallback = null) {
+  const text = String(raw || '');
+  if (text.includes('₹') || /\bINR\b/i.test(text)) return 'INR';
+  if (text.includes('$') || /\bUSD\b/i.test(text)) return 'USD';
+  if (text.includes('€') || /\bEUR\b/i.test(text)) return 'EUR';
+  if (text.includes('£') || /\bGBP\b/i.test(text)) return 'GBP';
+  return fallback;
 }
 
 function flattenJsonLd(node, out = []) {
@@ -48,24 +57,31 @@ export function extractProductFromHtml(html, pageUrl) {
   const parsedUrl = new URL(pageUrl);
   const retailer = parsedUrl.hostname.replace(/^www\./, '');
 
-  const ogTitle = cleanText($('meta[property="og:title"]').attr('content')) || cleanText($('title').first().text());
+  const ogTitle =
+    cleanText($('meta[property="og:title"]').attr('content')) ||
+    cleanText($('h1').first().text()) ||
+    cleanText($('title').first().text());
   const ogImage = cleanText($('meta[property="og:image"]').attr('content'));
   const ogBrand = cleanText($('meta[property="product:brand"]').attr('content'));
-  const metaPrice =
-    parseNumber($('meta[property="product:price:amount"]').attr('content')) ||
-    parseNumber($('meta[property="og:price:amount"]').attr('content')) ||
-    parseNumber($('[itemprop="price"]').attr('content') || $('[itemprop="price"]').first().text());
+  const rawMetaPrice =
+    $('meta[property="product:price:amount"]').attr('content') ||
+    $('meta[property="og:price:amount"]').attr('content') ||
+    $('[itemprop="price"]').attr('content') ||
+    $('[itemprop="price"]').first().text() ||
+    '';
+  const metaPrice = parseNumber(rawMetaPrice);
   const metaCurrency =
     cleanText($('meta[property="product:price:currency"]').attr('content')) ||
     cleanText($('meta[property="og:price:currency"]').attr('content')) ||
     cleanText($('[itemprop="priceCurrency"]').attr('content')) ||
-    '';
+    detectCurrencyFromText(rawMetaPrice, null);
 
   let productTitle = ogTitle;
   let brand = ogBrand || null;
   let model = null;
   let image = sanitizeHttpUrl(ogImage);
   let price = metaPrice;
+  let originalPrice = null;
   let currency = metaCurrency || null;
   let availability = null;
   let manufacturerUrl = null;
@@ -114,9 +130,13 @@ export function extractProductFromHtml(html, pageUrl) {
         const offers = Array.isArray(n.offers) ? n.offers : n.offers ? [n.offers] : [];
         for (const off of offers) {
           const p = parseNumber(off.price ?? off.lowPrice);
+          const hp = parseNumber(off.highPrice);
           if (p !== null && (price === null || p < price)) {
             price = p;
             currency = cleanText(off.priceCurrency || currency || 'USD');
+          }
+          if (hp !== null && price !== null && hp > price && (originalPrice === null || hp > originalPrice)) {
+            originalPrice = hp;
           }
           if (off.availability) {
             availability = cleanText(String(off.availability).split('/').pop());
@@ -128,6 +148,46 @@ export function extractProductFromHtml(html, pageUrl) {
     }
   });
 
+  // Retailer-specific DOM fallback (e.g. Flipkart, Croma, Reliance Digital) without fabricating data
+  if (retailer.includes('flipkart.com')) {
+    const fkTitle = cleanText($('h1 span.VU-ZEz, h1.yhB1nd, h1').first().text());
+    if (fkTitle) productTitle = fkTitle;
+    const fkPriceText = cleanText($('div.Nx9bqj.CxhGGd, div.Nx9bqj, div._30jeq3').first().text());
+    const fkMrpText = cleanText($('div.yRaY8j.A6+E6v, div.yRaY8j, div._3I9_wc').first().text());
+    const fkPrice = parseNumber(fkPriceText);
+    const fkMrp = parseNumber(fkMrpText);
+    if (fkPrice !== null && price === null) {
+      price = fkPrice;
+      currency = detectCurrencyFromText(fkPriceText, 'INR');
+    }
+    if (fkMrp !== null && price !== null && fkMrp > price) {
+      originalPrice = fkMrp;
+    }
+    const fkImg = sanitizeHttpUrl($('img.DByuf4, img._396cs4').first().attr('src'));
+    if (fkImg && !image) image = fkImg;
+  }
+
+  // Amazon / Croma / Reliance DOM fallback if JSON-LD omitted price
+  if (price === null) {
+    const domPriceText = cleanText(
+      $(
+        '#corePriceDisplay_desktop_feature_div .a-price-whole, .a-price .a-offscreen, .pdp-price, .offer-price'
+      )
+        .first()
+        .text()
+    );
+    const domPrice = parseNumber(domPriceText);
+    if (domPrice !== null) {
+      price = domPrice;
+      currency = detectCurrencyFromText(domPriceText, currency || (retailer.endsWith('.in') ? 'INR' : 'USD'));
+    }
+  }
+
+  // Infer brand from title only if manufacturer/brand wasn't in JSON-LD? Keep null if unverified.
+  const verifiedOriginal = originalPrice !== null && price !== null && originalPrice > price ? originalPrice : null;
+  const discountPercent =
+    verifiedOriginal !== null ? Math.round(((verifiedOriginal - price) / verifiedOriginal) * 100) : null;
+
   return {
     retailer,
     url: pageUrl,
@@ -137,8 +197,8 @@ export function extractProductFromHtml(html, pageUrl) {
     image,
     currentPrice: price,
     currency: price !== null ? currency || 'USD' : null,
-    originalPrice: null, // Only reported when explicitly verified
-    discountPercent: null,
+    originalPrice: verifiedOriginal,
+    discountPercent,
     availability,
     manufacturerUrl,
     launchDate,
@@ -146,36 +206,202 @@ export function extractProductFromHtml(html, pageUrl) {
   };
 }
 
-async function searchDuckDuckGoUrls(query, signal) {
-  const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-  const fetched = await fetchRawHtmlSecure(searchUrl, signal);
-  const $ = cheerio.load(fetched.html);
-  const urls = [];
-  const seenHosts = new Set();
+const IGNORED_SEARCH_HOSTS = new Set([
+  'duckduckgo.com',
+  'html.duckduckgo.com',
+  'lite.duckduckgo.com',
+  'bing.com',
+  'www.bing.com',
+  'search.yahoo.com',
+  'google.com',
+  'www.google.com',
+  'youtube.com',
+  'www.youtube.com',
+  'facebook.com',
+  'www.facebook.com',
+  'instagram.com',
+  'x.com',
+  'twitter.com',
+  'reddit.com',
+  'www.reddit.com',
+]);
 
-  $('a.result__a[href]').each((_, el) => {
-    if (urls.length >= 6) return;
-    let href = cleanText($(el).attr('href'));
+const PREFERRED_RETAILERS = [
+  'flipkart.com',
+  'amazon.in',
+  'amazon.com',
+  'croma.com',
+  'reliancedigital.in',
+  'apple.com',
+  'samsung.com',
+  'sony.com',
+  'bestbuy.com',
+  'walmart.com',
+];
+
+function decodeSearchRedirectUrl(href) {
+  if (!href) return href;
+  try {
+    if (href.includes('uddg=')) {
+      const u = new URL(href, 'https://html.duckduckgo.com');
+      return u.searchParams.get('uddg') || href;
+    }
+    if (href.includes('bing.com/ck/a')) {
+      const u = new URL(href);
+      const encoded = u.searchParams.get('u');
+      if (encoded && encoded.startsWith('a1')) {
+        const b64 = encoded.slice(2).replace(/-/g, '+').replace(/_/g, '/');
+        const decoded = Buffer.from(b64, 'base64').toString('utf8');
+        if (/^https?:\/\//i.test(decoded)) return decoded;
+      }
+    }
+    if (href.includes('RU=')) {
+      const m = href.match(/\/RU=([^/]+)\//);
+      if (m?.[1]) return decodeURIComponent(m[1]);
+    }
+  } catch {
+    // ignore decode failure
+  }
+  return href;
+}
+
+function extractSearchResultUrls(html, sourceHost) {
+  const $ = cheerio.load(html);
+  const urls = [];
+  const selectors = [
+    'a.result__a[href]', // DDG HTML
+    'a.result-link[href]', // DDG Lite
+    'li.b_algo h2 a[href]', // Bing
+    'div.dd.algo h3 a[href]', // Yahoo
+    'a[href]',
+  ];
+
+  for (const sel of selectors) {
+    $(sel).each((_, el) => {
+      if (urls.length >= 12) return;
+      let href = cleanText($(el).attr('href'));
+      if (!href || href.startsWith('#') || href.startsWith('/')) return;
+      try {
+        href = decodeSearchRedirectUrl(href);
+        const parsed = new URL(href);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+        const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+        if (IGNORED_SEARCH_HOSTS.has(host) || host === sourceHost) return;
+        urls.push(parsed.href);
+      } catch {
+        // ignore invalid URL
+      }
+    });
+    if (urls.length >= 6) break;
+  }
+  return urls;
+}
+
+function extractFlipkartSearchUrls(html) {
+  const $ = cheerio.load(html);
+  const urls = [];
+  const seen = new Set();
+  $('a[href*="/p/"]').each((_, el) => {
+    if (urls.length >= 3) return;
+    const href = cleanText($(el).attr('href'));
     if (!href) return;
     try {
-      if (href.includes('uddg=')) {
-        const u = new URL(href, 'https://html.duckduckgo.com');
-        const decoded = u.searchParams.get('uddg');
-        if (decoded) href = decoded;
-      }
-      const parsed = new URL(href);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
-      const host = parsed.hostname.replace(/^www\./, '');
-      if (!seenHosts.has(host)) {
-        seenHosts.add(host);
-        urls.push(parsed.href);
+      const abs = new URL(href, 'https://www.flipkart.com');
+      abs.hash = '';
+      // Keep clean canonical product URL without tracking params
+      const pid = abs.searchParams.get('pid');
+      const cleanUrl = pid
+        ? `https://www.flipkart.com${abs.pathname}?pid=${encodeURIComponent(pid)}`
+        : `https://www.flipkart.com${abs.pathname}`;
+      if (!seen.has(cleanUrl)) {
+        seen.add(cleanUrl);
+        urls.push(cleanUrl);
       }
     } catch {
-      // ignore invalid link
+      // ignore
     }
   });
-
   return urls;
+}
+
+async function searchAcrossPublicEngines(query, signal) {
+  const engines = [
+    {
+      name: 'Flipkart Search',
+      host: 'flipkart.com',
+      url: `https://www.flipkart.com/search?q=${encodeURIComponent(query)}`,
+      isFlipkart: true,
+    },
+    {
+      name: 'Bing Search',
+      host: 'bing.com',
+      url: `https://www.bing.com/search?q=${encodeURIComponent(`${query} buy price`)}`,
+    },
+    {
+      name: 'DuckDuckGo Lite',
+      host: 'lite.duckduckgo.com',
+      url: `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(`${query} buy price`)}`,
+    },
+    {
+      name: 'DuckDuckGo HTML',
+      host: 'html.duckduckgo.com',
+      url: `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`${query} buy price`)}`,
+    },
+  ];
+
+  const settled = await Promise.allSettled(
+    engines.map(async (eng) => {
+      const res = await fetchRawHtmlSecure(eng.url, signal, { maxBytes: 2 * 1024 * 1024 });
+      return {
+        engine: eng.name,
+        urls: eng.isFlipkart
+          ? extractFlipkartSearchUrls(res.html)
+          : extractSearchResultUrls(res.html, eng.host),
+      };
+    })
+  );
+
+  const collected = [];
+  const seenKeys = new Set();
+  const engineErrors = [];
+
+  for (let i = 0; i < settled.length; i += 1) {
+    const r = settled[i];
+    if (r.status === 'fulfilled') {
+      for (const u of r.value.urls) {
+        try {
+          const parsed = new URL(u);
+          const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+          // Allow up to 2 distinct product URLs from Flipkart, 1 per other host
+          const dedupeKey = host === 'flipkart.com' ? u : host;
+          if (!seenKeys.has(dedupeKey)) {
+            seenKeys.add(dedupeKey);
+            collected.push(u);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } else {
+      engineErrors.push({
+        source: engines[i].name,
+        reason: r.reason?.message || 'Search request failed',
+      });
+    }
+  }
+
+  collected.sort((a, b) => {
+    const ha = new URL(a).hostname.toLowerCase();
+    const hb = new URL(b).hostname.toLowerCase();
+    const pa = PREFERRED_RETAILERS.some((d) => ha.includes(d)) ? 0 : 1;
+    const pb = PREFERRED_RETAILERS.some((d) => hb.includes(d)) ? 0 : 1;
+    return pa - pb;
+  });
+
+  return {
+    urls: collected.slice(0, 7),
+    engineErrors: collected.length > 0 ? [] : engineErrors,
+  };
 }
 
 /**
@@ -193,19 +419,14 @@ export async function compareProductPrices(queryOrUrl, signal) {
   if (isUrl) {
     targetUrls = [input];
   } else {
-    try {
-      targetUrls = await searchDuckDuckGoUrls(`${input} buy price`, signal);
-    } catch (err) {
-      blockedOrFailed.push({
-        source: 'Web Search (DuckDuckGo HTML)',
-        reason: err.message,
-      });
-    }
+    const searchRes = await searchAcrossPublicEngines(input, signal);
+    targetUrls = searchRes.urls;
+    blockedOrFailed.push(...searchRes.engineErrors);
   }
 
   const offers = [];
   await Promise.all(
-    targetUrls.slice(0, 5).map(async (u) => {
+    targetUrls.map(async (u) => {
       try {
         const page = await fetchRawHtmlSecure(u, signal);
         const extracted = extractProductFromHtml(page.html, page.finalUrl);
@@ -226,7 +447,6 @@ export async function compareProductPrices(queryOrUrl, signal) {
     })
   );
 
-  // Pick lowest verified price (group by currency or numeric fallback if single currency)
   const pricedOffers = offers.filter((o) => o.currentPrice !== null);
   let lowestOfferUrl = null;
   if (pricedOffers.length > 0) {

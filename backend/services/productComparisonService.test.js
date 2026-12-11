@@ -63,3 +63,33 @@ test('extractProductFromHtml rejects unsafe manufacturerUrl and image schemes wh
   assert.equal(safeResult.image, 'https://cdn.example.com/speaker.jpg');
   assert.equal(safeResult.manufacturerUrl, 'https://manufacturer.example.com/');
 });
+
+test('extractProductFromHtml extracts Flipkart DOM pricing and computes verified discount only when originalPrice > currentPrice', () => {
+  const fkHtml = `
+    <html>
+      <body>
+        <h1 class="yhB1nd"><span class="VU-ZEz">Apple iPhone 16 (Black, 128 GB)</span></h1>
+        <div class="Nx9bqj CxhGGd">₹69,900</div>
+        <div class="yRaY8j A6+E6v">₹79,900</div>
+      </body>
+    </html>
+  `;
+  const fk = extractProductFromHtml(fkHtml, 'https://www.flipkart.com/apple-iphone-16/p/itm123');
+  assert.equal(fk.title, 'Apple iPhone 16 (Black, 128 GB)');
+  assert.equal(fk.currentPrice, 69900);
+  assert.equal(fk.originalPrice, 79900);
+  assert.equal(fk.currency, 'INR');
+  assert.equal(fk.discountPercent, 13);
+});
+
+test('extractProductFromHtml leaves missing fields null without inventing data', () => {
+  const minimalHtml = `<html><head><title>Some Product</title></head><body></body></html>`;
+  const res = extractProductFromHtml(minimalHtml, 'https://shop.example.com/item');
+  assert.equal(res.title, 'Some Product');
+  assert.equal(res.currentPrice, null);
+  assert.equal(res.originalPrice, null);
+  assert.equal(res.discountPercent, null);
+  assert.equal(res.brand, null);
+  assert.equal(res.launchDate, null);
+  assert.equal(res.countryOfOrigin, null);
+});

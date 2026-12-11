@@ -125,7 +125,7 @@ export async function validateAndResolveUrl(rawUrl) {
   };
 }
 
-function requestPinnedUrl({ parsed, pinnedIp, signal }) {
+function requestPinnedUrl({ parsed, pinnedIp, signal, maxBytes = MAX_RESPONSE_BYTES, method = 'GET' }) {
   return new Promise((resolve, reject) => {
     const isHttps = parsed.protocol === 'https:';
     const transport = isHttps ? https : http;
@@ -135,7 +135,7 @@ function requestPinnedUrl({ parsed, pinnedIp, signal }) {
         hostname: parsed.hostname,
         port: parsed.port || (isHttps ? 443 : 80),
         path: `${parsed.pathname}${parsed.search}`,
-        method: 'GET',
+        method,
         servername: isHttps ? parsed.hostname : undefined,
         lookup: (_hostname, opts, cb) => {
           if (opts && opts.all) {
@@ -166,8 +166,8 @@ function requestPinnedUrl({ parsed, pinnedIp, signal }) {
 
         res.on('data', (chunk) => {
           totalBytes += chunk.length;
-          if (totalBytes > MAX_RESPONSE_BYTES) {
-            req.destroy(new Error('Website response exceeded the 1.5 MB size limit.'));
+          if (totalBytes > maxBytes) {
+            req.destroy(new Error(`Website response exceeded the ${Math.round(maxBytes / (1024 * 1024) * 10) / 10} MB size limit.`));
             return;
           }
           chunks.push(chunk);
@@ -729,13 +729,14 @@ export function extractContentFromHtml(html, finalUrl) {
   };
 }
 
-export async function fetchRawHtmlSecure(rawUrl, signal) {
+export async function fetchRawHtmlSecure(rawUrl, signal, options = {}) {
+  const { maxBytes = 3 * 1024 * 1024, allowXml = false } = options;
   let currentUrl = rawUrl;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     const startMs = Date.now();
     const { parsed, pinnedIp } = await validateAndResolveUrl(currentUrl);
-    const res = await requestPinnedUrl({ parsed, pinnedIp, signal });
+    const res = await requestPinnedUrl({ parsed, pinnedIp, signal, maxBytes });
     const responseTimeMs = Date.now() - startMs;
 
     if (res.redirectLocation) {
@@ -757,12 +758,15 @@ export async function fetchRawHtmlSecure(rawUrl, signal) {
     }
 
     const contentType = String(res.headers['content-type'] || '').toLowerCase();
-    if (
-      contentType &&
-      !contentType.includes('text/html') &&
-      !contentType.includes('application/xhtml') &&
-      !contentType.includes('text/plain')
-    ) {
+    const isHtmlOrText =
+      !contentType ||
+      contentType.includes('text/html') ||
+      contentType.includes('application/xhtml') ||
+      contentType.includes('text/plain');
+    const isXml =
+      allowXml && (contentType.includes('application/xml') || contentType.includes('text/xml'));
+
+    if (!isHtmlOrText && !isXml) {
       throw new Error(
         `Unsupported content type "${contentType.split(';')[0]}" for webpage analysis.`
       );
@@ -785,7 +789,10 @@ export async function checkLinkStatusSecure(rawUrl, signal) {
   let currentUrl = rawUrl;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     const { parsed, pinnedIp } = await validateAndResolveUrl(currentUrl);
-    const res = await requestPinnedUrl({ parsed, pinnedIp, signal });
+    let res = await requestPinnedUrl({ parsed, pinnedIp, signal, method: 'HEAD', maxBytes: 64 * 1024 });
+    if (res.statusCode === 405 || res.statusCode === 501) {
+      res = await requestPinnedUrl({ parsed, pinnedIp, signal, method: 'GET', maxBytes: 128 * 1024 });
+    }
     if (res.redirectLocation) {
       if (hop === MAX_REDIRECTS) {
         return { url: rawUrl, ok: false, statusCode: 0, error: 'Too many redirects' };
