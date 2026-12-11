@@ -184,26 +184,35 @@ export default function WebsiteAuditorPage() {
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))',
                     gap: 8,
                     fontSize: 12.5,
                     color: 'var(--text-secondary)',
                   }}
                 >
-                  <div>Pages Crawled: <strong style={{ color: 'var(--text-primary)' }}>{audit.crawlSummary.crawledCount}</strong></div>
-                  <div>Skipped: <strong>{audit.crawlSummary.skippedCount}</strong></div>
+                  {typeof audit.crawlSummary.discoveredCount === 'number' && (
+                    <div>Discovered: <strong>{audit.crawlSummary.discoveredCount}</strong></div>
+                  )}
+                  <div>Crawled: <strong style={{ color: 'var(--text-primary)' }}>{audit.crawlSummary.crawledCount}</strong></div>
+                  {typeof audit.crawlSummary.blockedCount === 'number' && (
+                    <div>Blocked (403/429): <strong>{audit.crawlSummary.blockedCount}</strong></div>
+                  )}
                   <div>Failed: <strong>{audit.crawlSummary.failedCount}</strong></div>
-                  <div>Remaining Queued: <strong>{audit.crawlSummary.remainingQueuedCount}</strong></div>
-                  <div>Sitemap: <strong>{audit.crawlSummary.sitemapFound ? 'Found' : 'None'}</strong></div>
-                  <div>robots.txt: <strong>{audit.crawlSummary.robotsTxtRespected ? 'Respected' : 'None'}</strong></div>
+                  <div>Skipped: <strong>{audit.crawlSummary.skippedCount}</strong></div>
+                  <div>Remaining: <strong>{audit.crawlSummary.remainingQueuedCount}</strong></div>
+                  <div>Sitemap: <strong>{audit.crawlSummary.sitemapStatus || (audit.crawlSummary.sitemapFound ? 'Found' : 'None')}</strong></div>
+                  <div>robots.txt: <strong>{audit.crawlSummary.robotsStatus || (audit.crawlSummary.robotsTxtRespected ? 'Respected' : 'None')}</strong></div>
                 </div>
               )}
 
               {audit.crawlSummary?.partialCrawl && (
                 <div style={{ fontSize: 12, color: 'var(--warning)' }}>
-                  Note: Partial crawl — {audit.crawlSummary.crawledCount} page(s) were audited and{' '}
-                  {audit.crawlSummary.remainingQueuedCount} discovered URL(s) remained queued at the{' '}
-                  {audit.crawlSummary.maxPages}-page limit.
+                  Note: Partial crawl — {audit.crawlSummary.crawledCount} page(s) audited
+                  {audit.crawlSummary.blockedCount > 0 ? `, ${audit.crawlSummary.blockedCount} blocked (403/429)` : ''}
+                  {audit.crawlSummary.failedCount > 0 ? `, ${audit.crawlSummary.failedCount} failed` : ''}
+                  {audit.crawlSummary.remainingQueuedCount > 0
+                    ? `, ${audit.crawlSummary.remainingQueuedCount} remaining at ${audit.crawlSummary.maxPages}-page limit`
+                    : ''}.
                 </div>
               )}
             </div>

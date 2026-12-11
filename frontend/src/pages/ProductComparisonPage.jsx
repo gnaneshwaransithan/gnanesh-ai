@@ -143,8 +143,9 @@ export default function ProductComparisonPage() {
               <div className="card-title">Accessible Retailer &amp; Product Results ({comparison.offers.length})</div>
               {comparison.offers.length === 0 ? (
                 <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                  No accessible product pages returned structured data for this query. Try pasting a
-                  direct product URL.
+                  No verified offers found from accessible sources for this query. This does not mean
+                  the product is unavailable—some retailers may have blocked automated requests or
+                  omitted structured pricing. Try pasting a direct product URL.
                 </div>
               ) : (
                 <div style={{ display: 'grid', gap: 10 }}>

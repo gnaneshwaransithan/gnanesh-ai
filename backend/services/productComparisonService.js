@@ -88,6 +88,10 @@ export function extractProductFromHtml(html, pageUrl) {
   let launchDate = null;
   let countryOfOrigin = null;
 
+  let hasProductSchema =
+    cleanText($('meta[property="og:type"]').attr('content')).toLowerCase() === 'product' ||
+    metaPrice !== null;
+
   $('script[type="application/ld+json"]').each((_, el) => {
     try {
       const raw = $(el).html();
@@ -96,6 +100,7 @@ export function extractProductFromHtml(html, pageUrl) {
       for (const n of nodes) {
         const types = Array.isArray(n['@type']) ? n['@type'] : [n['@type']];
         if (!types.some((t) => String(t || '').toLowerCase().includes('product'))) continue;
+        hasProductSchema = true;
 
         if (n.name) productTitle = cleanText(n.name);
         if (n.brand) {
@@ -183,7 +188,6 @@ export function extractProductFromHtml(html, pageUrl) {
     }
   }
 
-  // Infer brand from title only if manufacturer/brand wasn't in JSON-LD? Keep null if unverified.
   const verifiedOriginal = originalPrice !== null && price !== null && originalPrice > price ? originalPrice : null;
   const discountPercent =
     verifiedOriginal !== null ? Math.round(((verifiedOriginal - price) / verifiedOriginal) * 100) : null;
@@ -195,6 +199,7 @@ export function extractProductFromHtml(html, pageUrl) {
     brand,
     model,
     image,
+    hasProductSchema,
     currentPrice: price,
     currency: price !== null ? currency || 'USD' : null,
     originalPrice: verifiedOriginal,
@@ -204,6 +209,100 @@ export function extractProductFromHtml(html, pageUrl) {
     launchDate,
     countryOfOrigin,
   };
+}
+
+const NON_PRODUCT_HOST_PATTERNS = [
+  /^account\./i,
+  /^login\./i,
+  /^auth\./i,
+  /^support\./i,
+  /^help\./i,
+  /^news\./i,
+  /\.gov(\.[a-z]{2})?$/i,
+  /\.nic\.in$/i,
+  /\.edu(\.[a-z]{2})?$/i,
+  /wikipedia\.org$/i,
+  /ottawacitizen\.com$/i,
+  /greenbuildingindex\.org$/i,
+];
+
+const NON_PRODUCT_TITLE_REGEX =
+  /\b(sign in|log in|create account|my account|privacy policy|terms of service|help center|support portal|latest technology news|breaking news)\b/i;
+
+export function tokenizeProductQuery(query = '') {
+  const spaced = cleanText(query)
+    .toLowerCase()
+    .replace(/([a-z])(\d)/gi, '$1 $2')
+    .replace(/(\d)([a-z])/gi, '$1 $2');
+  const rawTokens = spaced.split(/[^a-z0-9]+/).filter((t) => t.length >= 2 || /^\d+$/.test(t));
+  const stopWords = new Set(['buy', 'price', 'online', 'india', 'best', 'the', 'for', 'and', 'with']);
+  return [...new Set(rawTokens.filter((t) => !stopWords.has(t)))];
+}
+
+export function isRelevantProductOffer(offer, query) {
+  if (!offer || !offer.url) return false;
+  let host = '';
+  try {
+    host = new URL(offer.url).hostname.replace(/^www\./, '').toLowerCase();
+  } catch {
+    return false;
+  }
+
+  const queryLower = cleanText(query).toLowerCase();
+  if (NON_PRODUCT_HOST_PATTERNS.some((re) => re.test(host))) {
+    return false;
+  }
+  if (host.includes('playstation.com') && !queryLower.includes('playstation')) {
+    return false;
+  }
+  if (NON_PRODUCT_TITLE_REGEX.test(offer.title || '')) {
+    return false;
+  }
+
+  const hasProductSignal =
+    offer.currentPrice !== null || Boolean(offer.hasProductSchema) || Boolean(offer.model);
+  if (!hasProductSignal) {
+    return false;
+  }
+
+  const tokens = tokenizeProductQuery(query);
+  if (tokens.length === 0) return true;
+
+  const haystack = `${offer.title || ''} ${offer.brand || ''} ${offer.model || ''} ${offer.url || ''}`
+    .toLowerCase()
+    .replace(/([a-z])(\d)/gi, '$1 $2')
+    .replace(/(\d)([a-z])/gi, '$1 $2');
+
+  const modelTokens = tokens.filter((t) => /\d/.test(t));
+  for (const mt of modelTokens) {
+    if (!haystack.includes(mt)) return false;
+  }
+
+  const matchedCount = tokens.filter((t) => haystack.includes(t)).length;
+  return matchedCount >= Math.max(1, Math.ceil(tokens.length * 0.6));
+}
+
+export function deduplicateOffers(rawOffers = []) {
+  const seen = new Set();
+  const deduped = [];
+  for (const o of rawOffers) {
+    if (!o) continue;
+    let normPath = '';
+    try {
+      const u = new URL(o.url);
+      normPath = `${u.hostname.replace(/^www\./, '').toLowerCase()}${u.pathname.replace(/\/+$/, '')}`;
+    } catch {
+      normPath = String(o.url || '').toLowerCase();
+    }
+    const normTitle = cleanText(o.title || '').toLowerCase();
+    const normModel = cleanText(o.model || '').toLowerCase();
+    const priceKey = o.currentPrice !== null && o.currentPrice !== undefined ? String(o.currentPrice) : 'unverified';
+    const key = `${o.retailer || ''}::${normPath}::${normModel || normTitle}::${priceKey}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(o);
+  }
+  return deduped;
 }
 
 const IGNORED_SEARCH_HOSTS = new Set([
@@ -430,6 +529,14 @@ export async function compareProductPrices(queryOrUrl, signal) {
       try {
         const page = await fetchRawHtmlSecure(u, signal);
         const extracted = extractProductFromHtml(page.html, page.finalUrl);
+        if (!isUrl && !isRelevantProductOffer(extracted, input)) {
+          blockedOrFailed.push({
+            source: extracted.retailer,
+            url: extracted.url,
+            reason: 'Excluded: not a verified matching product page for this query.',
+          });
+          return;
+        }
         offers.push(extracted);
       } catch (err) {
         let host = u;
@@ -447,18 +554,19 @@ export async function compareProductPrices(queryOrUrl, signal) {
     })
   );
 
-  const pricedOffers = offers.filter((o) => o.currentPrice !== null);
+  const uniqueOffers = deduplicateOffers(offers);
+  const pricedOffers = uniqueOffers.filter((o) => o.currentPrice !== null);
   let lowestOfferUrl = null;
   if (pricedOffers.length > 0) {
     const sorted = [...pricedOffers].sort((a, b) => a.currentPrice - b.currentPrice);
     lowestOfferUrl = sorted[0].url;
   }
 
-  const primary = offers.find((o) => o.image || o.brand || o.title) || offers[0] || null;
+  const primary = uniqueOffers.find((o) => o.image || o.brand || o.title) || uniqueOffers[0] || null;
   const officialSite =
-    offers.find((o) => o.manufacturerUrl)?.manufacturerUrl ||
+    uniqueOffers.find((o) => o.manufacturerUrl)?.manufacturerUrl ||
     (primary?.brand
-      ? offers.find((o) => o.retailer.includes(primary.brand.toLowerCase().replace(/\s+/g, '')))?.url || null
+      ? uniqueOffers.find((o) => o.retailer.includes(primary.brand.toLowerCase().replace(/\s+/g, '')))?.url || null
       : null);
 
   return {
@@ -472,12 +580,12 @@ export async function compareProductPrices(queryOrUrl, signal) {
           model: primary.model || null,
           image: primary.image || null,
           officialWebsite: officialSite,
-          launchDate: offers.find((o) => o.launchDate)?.launchDate || null,
-          countryOfManufacture: offers.find((o) => o.countryOfOrigin)?.countryOfOrigin || null,
+          launchDate: uniqueOffers.find((o) => o.launchDate)?.launchDate || null,
+          countryOfManufacture: uniqueOffers.find((o) => o.countryOfOrigin)?.countryOfOrigin || null,
         }
       : null,
     lowestVerifiedPriceUrl: lowestOfferUrl,
-    offers: offers.map((o) => ({
+    offers: uniqueOffers.map((o) => ({
       ...o,
       isLowestVerified: o.url === lowestOfferUrl,
     })),

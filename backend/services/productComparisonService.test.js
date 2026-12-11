@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractProductFromHtml, sanitizeHttpUrl } from './productComparisonService.js';
+import {
+  deduplicateOffers,
+  extractProductFromHtml,
+  isRelevantProductOffer,
+  sanitizeHttpUrl,
+} from './productComparisonService.js';
 
 test('sanitizeHttpUrl accepts only absolute http/https URLs', () => {
   assert.equal(sanitizeHttpUrl('https://example.com/product'), 'https://example.com/product');
@@ -92,4 +97,93 @@ test('extractProductFromHtml leaves missing fields null without inventing data',
   assert.equal(res.brand, null);
   assert.equal(res.launchDate, null);
   assert.equal(res.countryOfOrigin, null);
+});
+
+test('isRelevantProductOffer rejects unrelated news, gov, account, playstation, brand-only, and wrong-model pages', () => {
+  assert.equal(
+    isRelevantProductOffer(
+      { url: 'https://ottawacitizen.com/news/iphone17-rumor', title: 'iPhone 17 news', currentPrice: null, hasProductSchema: false },
+      'iphone17'
+    ),
+    false
+  );
+  assert.equal(
+    isRelevantProductOffer(
+      { url: 'https://hoshiarpur.nic.in/notice', title: 'District Notice', currentPrice: null, hasProductSchema: false },
+      'iphone17'
+    ),
+    false
+  );
+  assert.equal(
+    isRelevantProductOffer(
+      { url: 'https://account.sony.com/login', title: 'Sign In - Sony Account', currentPrice: null, hasProductSchema: true },
+      'Sony WH-1000XM5'
+    ),
+    false
+  );
+  assert.equal(
+    isRelevantProductOffer(
+      { url: 'https://www.playstation.com/en-in/', title: 'PlayStation Official Site', currentPrice: 49990, hasProductSchema: true },
+      'Sony WH-1000XM5'
+    ),
+    false
+  );
+  assert.equal(
+    isRelevantProductOffer(
+      { url: 'https://www.apple.com/', title: 'Apple', brand: 'Apple', currentPrice: null, hasProductSchema: false },
+      'iphone17'
+    ),
+    false
+  );
+  assert.equal(
+    isRelevantProductOffer(
+      { url: 'https://www.flipkart.com/apple-iphone-15/p/itm1', title: 'Apple iPhone 15 (128 GB)', currentPrice: 59900, hasProductSchema: true },
+      'iphone17'
+    ),
+    false
+  );
+});
+
+test('isRelevantProductOffer accepts exact matching product pages with verified price or product schema', () => {
+  assert.equal(
+    isRelevantProductOffer(
+      { url: 'https://www.flipkart.com/apple-iphone-17/p/itm1', title: 'Apple iPhone 17 (Black, 256 GB)', currentPrice: 89100, hasProductSchema: true },
+      'iphone17'
+    ),
+    true
+  );
+  assert.equal(
+    isRelevantProductOffer(
+      { url: 'https://www.sony.co.in/headphones/products/wh-1000xm5', title: 'Sony WH-1000XM5 Wireless Headphones', currentPrice: null, hasProductSchema: true },
+      'Sony WH-1000XM5'
+    ),
+    true
+  );
+});
+
+test('deduplicateOffers removes duplicate retailer/URL/price variants while preserving distinct offers', () => {
+  const input = [
+    {
+      retailer: 'flipkart.com',
+      url: 'https://www.flipkart.com/sony-wh-1000xm5/p/itm1?pid=A',
+      title: 'Sony WH-1000XM5',
+      currentPrice: 26990,
+    },
+    {
+      retailer: 'flipkart.com',
+      url: 'https://www.flipkart.com/sony-wh-1000xm5/p/itm1?pid=B',
+      title: 'Sony WH-1000XM5',
+      currentPrice: 26990,
+    },
+    {
+      retailer: 'flipkart.com',
+      url: 'https://www.flipkart.com/sony-wh-1000xm5-silver/p/itm2?pid=C',
+      title: 'Sony WH-1000XM5 Silver',
+      currentPrice: 22990,
+    },
+  ];
+  const deduped = deduplicateOffers(input);
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped[0].currentPrice, 26990);
+  assert.equal(deduped[1].currentPrice, 22990);
 });

@@ -74,3 +74,38 @@ test('analyzeFetchedPage detects SEO, accessibility, mobile, and performance iss
   assert.ok(titles.includes('1 element(s) with wide inline pixel widths'));
   assert.ok(titles.includes('1 render-blocking script(s) in <head>'));
 });
+
+test('analyzeFetchedPage counts internal vs external links accurately', async () => {
+  const html = `
+    <html lang="en">
+      <head>
+        <title>Valid Test Page Title</title>
+        <meta name="description" content="A valid meta description that is long enough to pass the SEO length check cleanly without warnings." />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <link rel="canonical" href="https://example.com/page" />
+      </head>
+      <body>
+        <main>
+          <h1>Main Heading</h1>
+          <a href="/about">About</a>
+          <a href="/contact#form">Contact</a>
+          <a href="https://external.example.org/docs">External</a>
+        </main>
+      </body>
+    </html>
+  `;
+  const result = await analyzeFetchedPage({
+    finalUrl: 'https://example.com/page',
+    statusCode: 200,
+    headers: { 'content-encoding': 'gzip' },
+    html,
+    responseTimeMs: 80,
+    byteLength: Buffer.byteLength(html),
+  });
+  assert.equal(result.metrics.internalLinksCount, 2);
+  assert.equal(result.metrics.externalLinksCount, 1);
+  assert.deepEqual(result.discoveredInternalLinks, [
+    'https://example.com/about',
+    'https://example.com/contact',
+  ]);
+});

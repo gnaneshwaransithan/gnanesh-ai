@@ -80,15 +80,18 @@ function isDisallowedByRobots(urlStr, disallowedRules) {
 async function fetchRobotsRules(origin, signal) {
   try {
     const res = await fetchRawHtmlSecure(`${origin}/robots.txt`, signal, { maxBytes: 256 * 1024 });
-    return { found: true, rules: parseRobotsTxt(res.html) };
-  } catch {
-    return { found: false, rules: [] };
+    return { found: true, status: 'Respected', rules: parseRobotsTxt(res.html) };
+  } catch (err) {
+    const msg = String(err?.message || '');
+    const status = msg.includes('403') || msg.includes('429') ? `Blocked (${msg})` : 'None';
+    return { found: false, status, rules: [] };
   }
 }
 
 async function fetchSitemapUrls(origin, signal) {
   const discovered = [];
   let sitemapFound = false;
+  let sitemapStatus = 'None';
   const extractLocs = (xml) => {
     const locs = [];
     const regex = /<loc>\s*([^<\s]+)\s*<\/loc>/gi;
@@ -105,6 +108,7 @@ async function fetchSitemapUrls(origin, signal) {
       maxBytes: 1024 * 1024,
     });
     sitemapFound = true;
+    sitemapStatus = 'Found';
     const xml = res.html || '';
     if (xml.includes('<sitemapindex')) {
       const childSitemaps = extractLocs(xml).slice(0, 2);
@@ -119,11 +123,16 @@ async function fetchSitemapUrls(origin, signal) {
     } else {
       discovered.push(...extractLocs(xml));
     }
-  } catch {
-    // no sitemap.xml
+  } catch (err) {
+    const msg = String(err?.message || '');
+    if (msg.includes('403') || msg.includes('429')) {
+      sitemapStatus = `Blocked (${msg})`;
+    } else if (msg.toLowerCase().includes('timed out')) {
+      sitemapStatus = 'Timeout';
+    }
   }
 
-  return { sitemapFound, urls: discovered.slice(0, 60) };
+  return { sitemapFound, sitemapStatus, urls: discovered.slice(0, 60) };
 }
 
 function addIssue(issues, { pageUrl, category, severity, title, detail, recommendation }) {
@@ -637,6 +646,7 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
   const pages = [initialPage];
   const failedPages = [];
   let skippedCount = 0;
+  let blockedCount = 0;
 
   const queue = [];
   const enqueue = (candidateUrl, depth) => {
@@ -665,7 +675,6 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
       batch.map(async (item) => {
         try {
           const fetched = await fetchRawHtmlSecure(item.url, signal);
-          // Handle redirect aliases within same origin
           const finalNorm = normalizeCrawlUrl(fetched.finalUrl, canonicalOrigin);
           if (finalNorm && finalNorm !== item.url && pages.some((p) => normalizeCrawlUrl(p.url, canonicalOrigin) === finalNorm)) {
             skippedCount += 1;
@@ -679,7 +688,14 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
             }
           }
         } catch (err) {
-          failedPages.push({ url: item.url, reason: err.message });
+          const msg = String(err?.message || 'Fetch failed');
+          const isBlocked = /403|429|access denied|blocks automated/i.test(msg);
+          if (isBlocked) blockedCount += 1;
+          failedPages.push({
+            url: item.url,
+            category: isBlocked ? 'blocked' : msg.toLowerCase().includes('timed out') ? 'timeout' : 'error',
+            reason: msg,
+          });
         }
       })
     );
@@ -701,6 +717,7 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
   };
 
   const allIssues = pages.flatMap((p) => p.issues);
+  const partialCrawl = queue.length > 0 || failedPages.length > 0 || pages.length === 1;
 
   return {
     mode: 'site',
@@ -711,27 +728,34 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
     crawlSummary: {
       maxPages,
       maxDepth,
+      discoveredCount: visited.size,
       crawledCount: pages.length,
       skippedCount,
+      blockedCount,
       failedCount: failedPages.length,
       remainingQueuedCount: queue.length,
       sitemapFound: sitemap.sitemapFound,
+      sitemapStatus: sitemap.sitemapStatus,
       robotsTxtRespected: robots.found,
-      partialCrawl: queue.length > 0,
+      robotsStatus: robots.status,
+      partialCrawl,
     },
     pages: pages.map(({ discoveredInternalLinks, ...rest }) => rest),
     failedPages,
     issues: allIssues,
     linkChecks: initialPage.linkChecks,
     completedChecks: [
-      `Website-wide crawl (${pages.length} page(s) crawled, max limit ${maxPages}, depth ${maxDepth})`,
-      sitemap.sitemapFound ? 'sitemap.xml discovered & parsed' : 'sitemap.xml checked (none found)',
-      robots.found ? 'robots.txt parsed & respected' : 'robots.txt checked (none found)',
+      `Website-wide crawl (${pages.length} page(s) crawled out of ${visited.size} discovered, limit ${maxPages}, depth ${maxDepth})`,
+      `sitemap.xml: ${sitemap.sitemapStatus}`,
+      `robots.txt: ${robots.status}`,
       'Per-page SEO, Accessibility, Mobile, Performance & sampled Link checks',
     ],
     unavailableChecks: [
       'Core Web Vitals (LCP, INP, CLS) — requires live browser Lighthouse execution',
       'Post-JavaScript rendered DOM audit for client-only SPAs',
+      ...(pages.length === 1
+        ? ['Only 1 page (homepage) was audited; additional internal pages were blocked or unavailable from this server']
+        : []),
       ...(queue.length > 0
         ? [`${queue.length} additional discovered URL(s) were not crawled due to the ${maxPages}-page limit`]
         : []),
