@@ -620,12 +620,12 @@ select:focus {
 
 .hero-robot-img {
   width: 800px;
-  max-width: 58%;
+  max-width: 68%;
   height: auto;
-  max-height: 320px;
+  max-height: 360px;
   object-fit: contain;
-  filter: drop-shadow(0 10px 24px rgba(15, 23, 42, 0.24));
-  margin: -24px -16px -24px 0;
+  filter: drop-shadow(0 10px 24px rgba(0, 210, 255, 0.28));
+  margin: -18px -12px -18px 0;
   pointer-events: none;
   flex-shrink: 0;
 }

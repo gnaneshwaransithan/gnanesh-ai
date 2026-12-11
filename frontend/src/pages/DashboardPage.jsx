@@ -141,7 +141,7 @@ export default function DashboardPage({
             </div>
           </div>
           <img
-            src="/hero-robot.png"
+            src="/hero-banner-art.png?v=4"
             alt="Gnanesh AI Assistant Robot"
             className="hero-robot-img"
           />
