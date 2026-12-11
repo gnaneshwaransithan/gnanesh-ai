@@ -96,9 +96,11 @@ export default function AuthModal({
         </button>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 16 }}>
-          <GnaneshLogo size={32} />
+          <GnaneshLogo size={36} />
           <div>
-            <div style={{ fontSize: 16, fontWeight: 600 }}>Gnanesh AI</div>
+            <div style={{ fontSize: 16, fontWeight: 700 }}>
+              Gnanesh <span className="brand-title-ai">AI</span>
+            </div>
             <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
               Your Personal AI Assistant
             </div>

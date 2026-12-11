@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Loader2, Menu } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Bell, Loader2, Menu, Search } from 'lucide-react';
 import Sidebar from './components/Sidebar.jsx';
+import DashboardPage from './pages/DashboardPage.jsx';
 import ChatPage from './pages/ChatPage.jsx';
 import WorkspacePage from './pages/WorkspacePage.jsx';
 import ProjectsPage from './pages/ProjectsPage.jsx';
@@ -38,8 +39,11 @@ export default function App() {
   const [authModalReason, setAuthModalReason] = useState('');
   const [pendingGuestClaim, setPendingGuestClaim] = useState(0);
   const [authBannerError, setAuthBannerError] = useState('');
-  const [activePage, setActivePage] = useState('chat');
+  const [activePage, setActivePage] = useState('dashboard');
+  const [theme, setTheme] = useState('light');
+  const [quickSearch, setQuickSearch] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const searchInputRef = useRef(null);
 
   const [health, setHealth] = useState(null);
   const [settings, setSettings] = useState(null);
@@ -168,7 +172,7 @@ export default function App() {
   };
 
   const handleNavigate = (page) => {
-    if (!user && page !== 'chat') {
+    if (!user && page !== 'chat' && page !== 'dashboard') {
       setAuthModalReason(
         'Sign in or create a free account to unlock Coding Workspace, Document Studio, Saved Projects, and Settings.'
       );
@@ -176,6 +180,41 @@ export default function App() {
       return;
     }
     setActivePage(page);
+  };
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const handleQuickSearchSubmit = (e) => {
+    e.preventDefault();
+    const q = quickSearch.trim().toLowerCase();
+    if (!q) return;
+    const routes = [
+      ['dashboard', 'dashboard', 'home'],
+      ['chat', 'chat', 'ai chat'],
+      ['workspace', 'workspace', 'coding', 'code'],
+      ['documents', 'document', 'pdf', 'docx'],
+      ['auditor', 'auditor', 'audit', 'seo'],
+      ['writing', 'writing', 'translate', 'grammar', 'email'],
+      ['prices', 'price', 'product', 'compare'],
+      ['projects', 'project', 'saved'],
+      ['settings', 'setting', 'ollama', 'config'],
+    ];
+    const match = routes.find((keys) => keys.some((k) => q.includes(k)));
+    handleNavigate(match ? match[0] : 'chat');
+    setQuickSearch('');
   };
 
   const handleNewChat = () => {
@@ -292,6 +331,8 @@ export default function App() {
         onDeleteConversation={handleDeleteConversation}
         health={health}
         onRefreshHealth={loadHealth}
+        theme={theme}
+        onToggleTheme={setTheme}
         isOpenMobile={sidebarOpen}
         onCloseMobile={() => setSidebarOpen(false)}
       />
@@ -307,20 +348,37 @@ export default function App() {
             >
               <Menu size={18} />
             </button>
-            <span
-              style={{
-                fontWeight: 600,
-                fontSize: 14,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {pageTitles[activePage]}
-            </span>
+            <form className="topbar-search-wrap" onSubmit={handleQuickSearchSubmit}>
+              <Search size={15} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+              <input
+                ref={searchInputRef}
+                type="search"
+                className="topbar-search-input"
+                placeholder="Search tools, projects, or ask anything..."
+                value={quickSearch}
+                onChange={(e) => setQuickSearch(e.target.value)}
+                aria-label="Search tools or projects"
+              />
+              <span className="topbar-kbd">&#8984;K &nbsp; Ctrl+K</span>
+            </form>
           </div>
 
           <div className="topbar-right">
+            <span
+              className={`status-badge-pill ${
+                health?.aiConnected ?? health?.ollama?.connected ? '' : 'offline'
+              }`}
+            >
+              <span
+                className={`status-dot ${
+                  health?.aiConnected ?? health?.ollama?.connected ? 'online' : 'offline'
+                }`}
+              />
+              <span>
+                {health?.aiConnected ?? health?.ollama?.connected ? 'Connected' : 'Offline'}
+              </span>
+            </span>
+
             <select
               className="select-compact"
               value={selectedModel}
@@ -334,6 +392,44 @@ export default function App() {
                 </option>
               ))}
             </select>
+
+            <button
+              type="button"
+              className="btn-ghost"
+              aria-label="Notifications"
+              onClick={() => handleNavigate('dashboard')}
+              style={{ padding: 6 }}
+            >
+              <Bell size={16} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (!user) {
+                  setAuthModalReason('');
+                  setAuthModalOpen(true);
+                } else {
+                  handleNavigate('settings');
+                }
+              }}
+              title={user ? `${user.name} (${user.email})` : 'Guest User — Sign in'}
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: '50%',
+                background: 'var(--accent-gradient)',
+                color: '#FFFFFF',
+                fontWeight: 700,
+                fontSize: 13,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}
+            >
+              {(user?.name?.[0] || 'G').toUpperCase()}
+            </button>
           </div>
         </header>
 
@@ -373,6 +469,15 @@ export default function App() {
               </div>
             </div>
           </div>
+        )}
+
+        {activePage === 'dashboard' && (
+          <DashboardPage
+            onNavigate={handleNavigate}
+            projectsCount={projects.length}
+            conversationsCount={conversations.length}
+            isLocalGuest={false}
+          />
         )}
 
         {activePage === 'chat' && (

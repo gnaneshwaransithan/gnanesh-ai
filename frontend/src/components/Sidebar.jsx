@@ -4,15 +4,18 @@ import {
   FileText,
   FolderGit2,
   Globe,
+  Home,
   Languages,
   Lock,
   LogIn,
   LogOut,
   MessageSquare,
+  Moon,
   Plus,
   RefreshCw,
   Settings,
   ShoppingBag,
+  Sun,
   Trash2,
   User,
   X,
@@ -33,6 +36,8 @@ export default function Sidebar({
   onDeleteConversation,
   health,
   onRefreshHealth,
+  theme = 'light',
+  onToggleTheme,
   isOpenMobile,
   onCloseMobile,
 }) {
@@ -51,10 +56,12 @@ export default function Sidebar({
       <aside className={`sidebar ${isOpenMobile ? 'open' : ''}`}>
         <div className="sidebar-header">
           <div className="brand">
-            <GnaneshLogo size={32} />
+            <GnaneshLogo size={38} />
             <div>
-              <div className="brand-title">Gnanesh AI</div>
-              <div className="brand-tagline">Your Personal AI Assistant</div>
+              <div className="brand-title">
+                Gnanesh <span className="brand-title-ai">AI</span>
+              </div>
+              <div className="brand-tagline">Think &bull; Create &bull; Achieve</div>
             </div>
           </div>
           <button
@@ -83,6 +90,14 @@ export default function Sidebar({
       </div>
 
       <nav className="sidebar-nav" aria-label="Primary Navigation">
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'dashboard' ? 'active' : ''}`}
+          onClick={() => handleNav('dashboard')}
+        >
+          <Home size={16} />
+          <span>Dashboard</span>
+        </button>
         <button
           type="button"
           className={`nav-item ${activePage === 'chat' ? 'active' : ''}`}
@@ -300,7 +315,7 @@ export default function Sidebar({
                 color:
                   health?.aiConnected ?? health?.ollama?.connected
                     ? 'var(--text-primary)'
-                    : '#FCA5A5',
+                    : 'var(--error)',
               }}
             >
               {health?.aiConnected ?? health?.ollama?.connected
@@ -320,6 +335,25 @@ export default function Sidebar({
             style={{ padding: 4 }}
           >
             <RefreshCw size={13} />
+          </button>
+        </div>
+
+        <div className="theme-toggle-pill" role="group" aria-label="Color theme">
+          <button
+            type="button"
+            className={`theme-toggle-btn ${theme !== 'dark' ? 'active' : ''}`}
+            onClick={() => onToggleTheme?.('light')}
+          >
+            <Sun size={13} />
+            <span>Light</span>
+          </button>
+          <button
+            type="button"
+            className={`theme-toggle-btn ${theme === 'dark' ? 'active' : ''}`}
+            onClick={() => onToggleTheme?.('dark')}
+          >
+            <Moon size={13} />
+            <span>Dark</span>
           </button>
         </div>
       </div>
