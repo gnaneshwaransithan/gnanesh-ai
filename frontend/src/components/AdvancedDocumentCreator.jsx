@@ -15,7 +15,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { api, resolveApiUrl } from '../services/api.js';
+import { api } from '../services/api.js';
 
 const CATEGORY_OPTIONS = [
   { id: 'auto', label: 'Auto Detect (Recommended)' },
@@ -163,12 +163,8 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported }) {
       setStatusMsg(`${format.toUpperCase()} ready (${Math.round((res.generated.sizeBytes || 0) / 1024)} KB).`);
       onExported?.();
 
-      const a = document.createElement('a');
-      a.href = resolveApiUrl(res.generated.downloadUrl);
-      a.download = `${(docData.title || 'document').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.${format}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      const fallbackName = `${(docData.title || 'document').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.${format}`;
+      await api.documents.downloadGenerated(res.generated.downloadUrl, fallbackName);
     } catch (err) {
       setError(err.message || `Failed to export ${format.toUpperCase()}.`);
     } finally {
@@ -441,12 +437,21 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported }) {
           {lastDownload && (
             <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
               Saved to Generated Files:{' '}
-              <a
-                href={resolveApiUrl(lastDownload.downloadUrl)}
-                style={{ color: 'var(--accent-primary)', fontWeight: 600 }}
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() =>
+                  api.documents
+                    .downloadGenerated(
+                      lastDownload.downloadUrl,
+                      `${(docData.title || 'document').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.${lastDownload.format || 'pdf'}`
+                    )
+                    .catch((err) => setError(err.message))
+                }
+                style={{ color: 'var(--accent-primary)', fontWeight: 600, padding: '2px 4px' }}
               >
                 Click here if download did not start automatically
-              </a>
+              </button>
             </div>
           )}
 

@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import MarkdownRenderer from '../components/MarkdownRenderer.jsx';
 import AdvancedDocumentCreator from '../components/AdvancedDocumentCreator.jsx';
-import { api, resolveApiUrl, streamPost } from '../services/api.js';
+import { api, streamPost } from '../services/api.js';
 
 function formatBytes(bytes = 0) {
   if (bytes < 1024) return `${bytes} B`;
@@ -575,15 +575,21 @@ export default function DocumentStudioPage({ selectedModel }) {
                   </button>
 
                   {lastExported && (
-                    <a
-                      href={resolveApiUrl(lastExported.downloadUrl)}
-                      download={`${lastExported.title}.${lastExported.format}`}
+                    <button
+                      type="button"
                       className="btn-secondary"
-                      style={{ textDecoration: 'none' }}
+                      onClick={() =>
+                        api.documents
+                          .downloadGenerated(
+                            lastExported.downloadUrl,
+                            `${lastExported.title}.${lastExported.format}`
+                          )
+                          .catch((err) => setError(err.message))
+                      }
                     >
                       <Download size={14} />
                       <span>Download {lastExported.format.toUpperCase()}</span>
-                    </a>
+                    </button>
                   )}
                 </div>
               </div>
@@ -685,15 +691,18 @@ export default function DocumentStudioPage({ selectedModel }) {
                     >
                       <span>Edit</span>
                     </button>
-                    <a
-                      href={resolveApiUrl(g.downloadUrl)}
-                      download={`${g.title}.${g.format}`}
+                    <button
+                      type="button"
                       className="btn-primary"
-                      style={{ textDecoration: 'none' }}
+                      onClick={() =>
+                        api.documents
+                          .downloadGenerated(g.downloadUrl, `${g.title}.${g.format}`)
+                          .catch((err) => setError(err.message))
+                      }
                     >
                       <Download size={14} />
                       <span>Download</span>
-                    </a>
+                    </button>
                     <button
                       type="button"
                       className="btn-ghost btn-danger-ghost"

@@ -6,6 +6,9 @@ import WorkspacePage from './pages/WorkspacePage.jsx';
 import ProjectsPage from './pages/ProjectsPage.jsx';
 import SettingsPage from './pages/SettingsPage.jsx';
 import DocumentStudioPage from './pages/DocumentStudioPage.jsx';
+import WebsiteAuditorPage from './pages/WebsiteAuditorPage.jsx';
+import LanguageWritingPage from './pages/LanguageWritingPage.jsx';
+import ProductComparisonPage from './pages/ProductComparisonPage.jsx';
 import AuthModal from './components/AuthModal.jsx';
 import { api } from './services/api.js';
 
@@ -244,6 +247,9 @@ export default function App() {
     chat: 'AI Chat Assistant',
     workspace: 'Advanced Coding Workspace',
     documents: 'Document Studio',
+    auditor: 'Website Auditor',
+    writing: 'Language & Writing',
+    prices: 'Product Price Comparison',
     projects: 'Saved Projects',
     settings: 'Settings',
   };
@@ -411,6 +417,12 @@ export default function App() {
         {activePage === 'documents' && (
           <DocumentStudioPage selectedModel={selectedModel} />
         )}
+
+        {activePage === 'auditor' && <WebsiteAuditorPage />}
+
+        {activePage === 'writing' && <LanguageWritingPage />}
+
+        {activePage === 'prices' && <ProductComparisonPage />}
 
         {activePage === 'settings' && (
           <SettingsPage

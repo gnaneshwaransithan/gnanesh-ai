@@ -729,6 +729,80 @@ export function extractContentFromHtml(html, finalUrl) {
   };
 }
 
+export async function fetchRawHtmlSecure(rawUrl, signal) {
+  let currentUrl = rawUrl;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    const startMs = Date.now();
+    const { parsed, pinnedIp } = await validateAndResolveUrl(currentUrl);
+    const res = await requestPinnedUrl({ parsed, pinnedIp, signal });
+    const responseTimeMs = Date.now() - startMs;
+
+    if (res.redirectLocation) {
+      if (hop === MAX_REDIRECTS) {
+        throw new Error('Too many redirects while fetching the website.');
+      }
+      currentUrl = new URL(res.redirectLocation, parsed.href).href;
+      continue;
+    }
+
+    if (res.statusCode === 401 || res.statusCode === 403) {
+      throw new Error(
+        `Access denied (HTTP ${res.statusCode}): "${parsed.hostname}" requires login or blocks automated requests.`
+      );
+    }
+
+    if (res.statusCode >= 400) {
+      throw new Error(`Could not read "${parsed.hostname}" (HTTP ${res.statusCode}).`);
+    }
+
+    const contentType = String(res.headers['content-type'] || '').toLowerCase();
+    if (
+      contentType &&
+      !contentType.includes('text/html') &&
+      !contentType.includes('application/xhtml') &&
+      !contentType.includes('text/plain')
+    ) {
+      throw new Error(
+        `Unsupported content type "${contentType.split(';')[0]}" for webpage analysis.`
+      );
+    }
+
+    return {
+      finalUrl: parsed.href,
+      statusCode: res.statusCode,
+      headers: res.headers,
+      html: res.body,
+      responseTimeMs,
+      byteLength: Buffer.byteLength(res.body || '', 'utf8'),
+    };
+  }
+
+  throw new Error('Too many redirects while fetching the website.');
+}
+
+export async function checkLinkStatusSecure(rawUrl, signal) {
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    const { parsed, pinnedIp } = await validateAndResolveUrl(currentUrl);
+    const res = await requestPinnedUrl({ parsed, pinnedIp, signal });
+    if (res.redirectLocation) {
+      if (hop === MAX_REDIRECTS) {
+        return { url: rawUrl, ok: false, statusCode: 0, error: 'Too many redirects' };
+      }
+      currentUrl = new URL(res.redirectLocation, parsed.href).href;
+      continue;
+    }
+    return {
+      url: rawUrl,
+      finalUrl: parsed.href,
+      ok: res.statusCode >= 200 && res.statusCode < 400,
+      statusCode: res.statusCode,
+    };
+  }
+  return { url: rawUrl, ok: false, statusCode: 0, error: 'Too many redirects' };
+}
+
 export async function fetchAndAnalyzeUrl(rawUrl, signal) {
   let currentUrl = rawUrl;
 

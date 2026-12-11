@@ -3,6 +3,8 @@ import {
   Code2,
   FileText,
   FolderGit2,
+  Globe,
+  Languages,
   Lock,
   LogIn,
   LogOut,
@@ -10,6 +12,7 @@ import {
   Plus,
   RefreshCw,
   Settings,
+  ShoppingBag,
   Trash2,
   User,
   X,
@@ -109,6 +112,42 @@ export default function Sidebar({
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <FileText size={16} />
             <span>Document Studio</span>
+          </span>
+          {!user && <Lock size={13} color="var(--text-muted)" />}
+        </button>
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'auditor' ? 'active' : ''}`}
+          onClick={() => handleNav('auditor')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Globe size={16} />
+            <span>Website Auditor</span>
+          </span>
+          {!user && <Lock size={13} color="var(--text-muted)" />}
+        </button>
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'writing' ? 'active' : ''}`}
+          onClick={() => handleNav('writing')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Languages size={16} />
+            <span>Language &amp; Writing</span>
+          </span>
+          {!user && <Lock size={13} color="var(--text-muted)" />}
+        </button>
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'prices' ? 'active' : ''}`}
+          onClick={() => handleNav('prices')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <ShoppingBag size={16} />
+            <span>Product Price Comparison</span>
           </span>
           {!user && <Lock size={13} color="var(--text-muted)" />}
         </button>

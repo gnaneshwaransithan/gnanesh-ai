@@ -47,6 +47,11 @@ import {
   regenerateDocumentSectionHandler,
   uploadDocument,
 } from '../controllers/documentController.js';
+import {
+  auditWebsite,
+  assistWriting,
+  compareProducts,
+} from '../controllers/toolsController.js';
 import { MAX_DOCUMENT_SIZE_BYTES } from '../services/documentParser.js';
 import {
   aiRateLimiter,
@@ -162,5 +167,10 @@ router.post(
 router.post('/documents/ask', requireAuth, aiRateLimiter, limitConcurrentAi(2), askDocument);
 router.get('/documents/:id', requireAuth, getDocument);
 router.delete('/documents/:id', requireAuth, deleteDocument);
+
+// Protected Tools: Website Auditor, Language & Writing, Product Price Comparison
+router.post('/tools/audit-website', requireAuth, aiRateLimiter, limitConcurrentAi(2), auditWebsite);
+router.post('/tools/writing', requireAuth, aiRateLimiter, limitConcurrentAi(2), assistWriting);
+router.post('/tools/price-compare', requireAuth, aiRateLimiter, limitConcurrentAi(2), compareProducts);
 
 export default router;

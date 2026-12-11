@@ -171,11 +171,54 @@ export const api = {
         body: JSON.stringify(payload),
       }),
     listGenerated: () => request('/documents/generated'),
+    downloadGenerated: async (downloadUrl, fallbackFilename = 'document.pdf') => {
+      const targetUrl = resolveApiUrl(downloadUrl);
+      const res = await fetch(targetUrl, {
+        method: 'GET',
+        credentials: 'include',
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        throw new Error(errData?.error || `Download failed (${res.status})`);
+      }
+      const disposition = res.headers.get('content-disposition') || '';
+      const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";\n]+)"?/i);
+      const filename = match?.[1] ? decodeURIComponent(match[1]) : fallbackFilename;
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objectUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    },
     removeGenerated: (id) => request(`/documents/generated/${id}`, { method: 'DELETE' }),
     advancedGenerate: (payload, callbacks) =>
       streamPost('/documents/advanced/generate', payload, callbacks),
     regenerateSection: (payload) =>
       request('/documents/advanced/regenerate-section', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+  },
+  tools: {
+    auditWebsite: (payload) =>
+      request('/tools/audit-website', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    assistWriting: (payload) =>
+      request('/tools/writing', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    compareProducts: (payload) =>
+      request('/tools/price-compare', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
