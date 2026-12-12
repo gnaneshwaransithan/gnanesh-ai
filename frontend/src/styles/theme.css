@@ -1444,9 +1444,25 @@ select:focus {
     display: none;
   }
 
-  .hero-robot-svg,
-  .hero-robot-img {
+  .hero-robot-svg {
     display: none;
+  }
+
+  .hero-banner {
+    padding: 18px 24px;
+    gap: 16px;
+  }
+
+  .hero-content {
+    min-width: 0;
+  }
+
+  .hero-robot-img {
+    display: block;
+    width: auto;
+    max-width: 46%;
+    max-height: 240px;
+    margin: 0 -8px 0 0;
   }
 
   .stats-mini-grid {
@@ -1530,15 +1546,31 @@ select:focus {
   }
 
   .hero-banner {
-    padding: 18px 16px;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    padding: 20px 16px 12px;
+    gap: 12px;
+  }
+
+  .hero-content {
+    width: 100%;
+    min-width: 0;
+    align-items: center;
+  }
+
+  .hero-actions {
+    justify-content: center;
+    flex-wrap: wrap;
   }
 
   .hero-robot-img {
+    display: block;
     width: 100%;
-    max-width: 340px;
+    max-width: 320px;
     height: auto;
-    max-height: 220px;
-    margin: 4px auto -6px;
+    max-height: 210px;
+    margin: 4px auto 0;
   }
 
   .hero-title {
