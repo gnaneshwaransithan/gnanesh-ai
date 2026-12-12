@@ -1,15 +1,26 @@
 import React, { useState } from 'react';
 import { AlertCircle, Loader2 } from 'lucide-react';
 import { GnaneshLogo } from '../components/BrandLogo.jsx';
-import { api } from '../services/api.js';
+import GoogleSignInButton from '../components/GoogleSignInButton.jsx';
+import { api, resolveApiUrl } from '../services/api.js';
 
-export default function AuthPage({ onAuthenticated }) {
+export default function AuthPage({ onAuthenticated, googleEnabled = false }) {
   const [mode, setMode] = useState('login'); // 'login' | 'register'
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  const handleGoogleContinue = () => {
+    if (!googleEnabled) {
+      setError(
+        'Google Sign-In is not configured yet on the backend server. Please use email sign-in or contact the administrator.'
+      );
+      return;
+    }
+    window.location.href = resolveApiUrl('/api/auth/google');
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -74,6 +85,23 @@ export default function AuthPage({ onAuthenticated }) {
             ? 'Access your private conversations, coding workspace, and saved projects.'
             : 'Start with your own private workspace and chat history.'}
         </p>
+
+        <GoogleSignInButton onClick={handleGoogleContinue} disabled={loading} />
+
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            fontSize: 12,
+            color: 'var(--text-muted)',
+            margin: '14px 0',
+          }}
+        >
+          <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
+          <span>or</span>
+          <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
+        </div>
 
         <form onSubmit={handleSubmit} className="form-grid">
           {mode === 'register' && (

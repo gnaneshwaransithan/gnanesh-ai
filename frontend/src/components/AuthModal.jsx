@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { AlertCircle, Loader2, Mail, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { AlertCircle, Loader2, X } from 'lucide-react';
 import { GnaneshLogo } from './BrandLogo.jsx';
+import GoogleSignInButton from './GoogleSignInButton.jsx';
 import { api, resolveApiUrl } from '../services/api.js';
 
 export default function AuthModal({
@@ -11,7 +12,6 @@ export default function AuthModal({
   reason = '',
   initialMode = 'login',
 }) {
-  const [step, setStep] = useState('choose'); // 'choose' | 'email'
   const [mode, setMode] = useState(initialMode); // 'login' | 'register'
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -19,12 +19,20 @@ export default function AuthModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
+  useEffect(() => {
+    if (isOpen) {
+      setMode(initialMode);
+      setError('');
+      setLoading(false);
+    }
+  }, [isOpen, initialMode]);
+
   if (!isOpen) return null;
 
   const handleGoogleContinue = () => {
     if (!googleEnabled) {
       setError(
-        'Google Sign-In is not configured yet on the backend (set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in backend/.env).'
+        'Google Sign-In is not configured yet on the backend server. Please use email sign-in or contact the administrator.'
       );
       return;
     }
@@ -39,12 +47,17 @@ export default function AuthModal({
     try {
       const data =
         mode === 'register'
-          ? await api.auth.register({ name, email, password })
-          : await api.auth.login({ email, password });
+          ? await api.auth.register({ name: name.trim(), email: email.trim(), password })
+          : await api.auth.login({ email: email.trim(), password });
 
       if (data?.user) {
+        setName('');
+        setEmail('');
+        setPassword('');
         onAuthenticated(data.user);
         onClose();
+      } else {
+        setError('Sign-in succeeded but user session data was missing. Please refresh.');
       }
     } catch (err) {
       const msg = err.message || 'Authentication failed.';
@@ -115,11 +128,7 @@ export default function AuthModal({
         </div>
 
         <h2 style={{ fontSize: 17, fontWeight: 600, marginBottom: 6 }}>
-          {step === 'choose'
-            ? 'Log in or sign up'
-            : mode === 'login'
-              ? 'Sign in with email'
-              : 'Create your account'}
+          {mode === 'login' ? 'Sign in to Gnanesh AI' : 'Create your account'}
         </h2>
         <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 16 }}>
           {reason ||
@@ -133,66 +142,23 @@ export default function AuthModal({
           </div>
         )}
 
-        {step === 'choose' ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <button
-              type="button"
-              className="btn-secondary"
-              style={{ width: '100%', padding: '10px 14px', justifyContent: 'center' }}
-              onClick={handleGoogleContinue}
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  fill="#EA4335"
-                  d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.7-2.6C16.9 3.3 14.7 2.4 12 2.4 6.7 2.4 2.4 6.7 2.4 12s4.3 9.6 9.6 9.6c5.5 0 9.2-3.9 9.2-9.4 0-.6-.1-1.1-.2-1.6H12z"
-                />
-              </svg>
-              <span>Continue with Google</span>
-            </button>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <GoogleSignInButton onClick={handleGoogleContinue} disabled={loading} />
 
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 10,
-                fontSize: 12,
-                color: 'var(--text-muted)',
-                margin: '4px 0',
-              }}
-            >
-              <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
-              <span>or</span>
-              <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
-            </div>
-
-            <button
-              type="button"
-              className="btn-primary"
-              style={{ width: '100%', padding: '10px 14px' }}
-              onClick={() => {
-                setError('');
-                setMode('login');
-                setStep('email');
-              }}
-            >
-              <Mail size={15} />
-              <span>Continue with email</span>
-            </button>
-
-            <button
-              type="button"
-              className="btn-ghost"
-              style={{ width: '100%', justifyContent: 'center', marginTop: 4 }}
-              onClick={() => {
-                setError('');
-                setMode('register');
-                setStep('email');
-              }}
-            >
-              Create a new account
-            </button>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              fontSize: 12,
+              color: 'var(--text-muted)',
+            }}
+          >
+            <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
+            <span>or</span>
+            <div style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }} />
           </div>
-        ) : (
+
           <form onSubmit={handleSubmit} className="form-grid">
             {mode === 'register' && (
               <div className="form-field">
@@ -259,35 +225,29 @@ export default function AuthModal({
             <div
               style={{
                 display: 'flex',
-                justifyContent: 'space-between',
-                fontSize: 12,
+                justifyContent: 'center',
+                fontSize: 12.5,
                 color: 'var(--text-secondary)',
-                marginTop: 4,
+                marginTop: 2,
+                gap: 6,
               }}
             >
-              <button
-                type="button"
-                onClick={() => {
-                  setError('');
-                  setStep('choose');
-                }}
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                ← Back
-              </button>
+              <span>
+                {mode === 'login' ? "Don't have an account?" : 'Already have an account?'}
+              </span>
               <button
                 type="button"
                 onClick={() => {
                   setError('');
                   setMode(mode === 'login' ? 'register' : 'login');
                 }}
-                style={{ color: '#A78BFA', fontWeight: 500 }}
+                style={{ color: 'var(--accent-primary)', fontWeight: 600 }}
               >
-                {mode === 'login' ? 'Create account' : 'Sign in instead'}
+                {mode === 'login' ? 'Create one' : 'Sign in'}
               </button>
             </div>
           </form>
-        )}
+        </div>
       </div>
     </div>
   );
