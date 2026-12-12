@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import jwt from 'jsonwebtoken';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
-import db from '../database/db.js';
+import db, { isCentralPostgresConfigured } from '../database/db.js';
 import {
   AUTH_COOKIE_NAME,
   GUEST_COOKIE_NAME,
@@ -83,6 +83,12 @@ export function getEffectiveGuestDailyLimit() {
   return Number(process.env.GUEST_DAILY_LIMIT) || GUEST_DAILY_LIMIT || 15;
 }
 
+/**
+ * In-memory guest quota store (keyed by ephemeral guest ID).
+ * Note: Intentionally non-persistent — resets on backend restart and is not shared across multiple instances.
+ */
+const guestQuotaStore = new Map();
+
 export async function getOrCreateGuestSession(req, res) {
   const today = getTodayUtcDate();
   const now = new Date().toISOString();
@@ -100,32 +106,23 @@ export async function getOrCreateGuestSession(req, res) {
     }
   }
 
-  let row = guestId
-    ? await db.queryOne('SELECT id, daily_count, quota_date FROM guest_sessions WHERE id = ?', [
-        guestId,
-      ])
-    : null;
+  let entry = guestId ? guestQuotaStore.get(guestId) : null;
 
-  if (!row) {
-    guestId = crypto.randomUUID();
-    await db.execute(
-      `INSERT INTO guest_sessions (id, daily_count, quota_date, created_at, updated_at)
-       VALUES (?, 0, ?, ?, ?)`,
-      [guestId, today, now, now]
-    );
-    row = { id: guestId, daily_count: 0, quota_date: today };
-    res.cookie(GUEST_COOKIE_NAME, signGuestToken(guestId), getGuestCookieOptions());
-  } else if (row.quota_date !== today) {
-    await db.execute(
-      'UPDATE guest_sessions SET daily_count = 0, quota_date = ?, updated_at = ? WHERE id = ?',
-      [today, now, guestId]
-    );
-    row.daily_count = 0;
-    row.quota_date = today;
+  if (!entry) {
+    guestId = guestId || crypto.randomUUID();
+    entry = { id: guestId, daily_count: 0, quota_date: today, updated_at: now };
+    guestQuotaStore.set(guestId, entry);
+    if (!rawGuestCookie) {
+      res.cookie(GUEST_COOKIE_NAME, signGuestToken(guestId), getGuestCookieOptions());
+    }
+  } else if (entry.quota_date !== today) {
+    entry.daily_count = 0;
+    entry.quota_date = today;
+    entry.updated_at = now;
   }
 
   const dailyLimit = getEffectiveGuestDailyLimit();
-  const usedToday = row.daily_count;
+  const usedToday = entry.daily_count;
   return {
     id: guestId,
     dailyLimit,
@@ -139,36 +136,41 @@ export async function consumeGuestQuota(guestId) {
   const now = new Date().toISOString();
   const dailyLimit = getEffectiveGuestDailyLimit();
 
-  return db.transaction(async (tx) => {
-    const row = await tx.queryOne(
-      'SELECT id, daily_count, quota_date FROM guest_sessions WHERE id = ?',
-      [guestId]
-    );
-    if (!row) {
-      return { allowed: false, usedToday: dailyLimit, dailyLimit, remainingToday: 0 };
-    }
-    const used = row.quota_date === today ? row.daily_count : 0;
-    if (used >= dailyLimit) {
-      return { allowed: false, usedToday: used, dailyLimit, remainingToday: 0 };
-    }
-    const nextUsed = used + 1;
-    await tx.execute(
-      'UPDATE guest_sessions SET daily_count = ?, quota_date = ?, updated_at = ? WHERE id = ?',
-      [nextUsed, today, now, guestId]
-    );
-    return {
-      allowed: true,
-      usedToday: nextUsed,
-      dailyLimit,
-      remainingToday: Math.max(0, dailyLimit - nextUsed),
-    };
-  });
+  let entry = guestQuotaStore.get(guestId);
+  if (!entry) {
+    entry = { id: guestId, daily_count: 0, quota_date: today, updated_at: now };
+    guestQuotaStore.set(guestId, entry);
+  }
+  const used = entry.quota_date === today ? entry.daily_count : 0;
+  if (used >= dailyLimit) {
+    return { allowed: false, usedToday: used, dailyLimit, remainingToday: 0 };
+  }
+  const nextUsed = used + 1;
+  entry.daily_count = nextUsed;
+  entry.quota_date = today;
+  entry.updated_at = now;
+  return {
+    allowed: true,
+    usedToday: nextUsed,
+    dailyLimit,
+    remainingToday: Math.max(0, dailyLimit - nextUsed),
+  };
+}
+
+export function requireCentralPostgres(_req, res, next) {
+  if (!isCentralPostgresConfigured()) {
+    return res.status(503).json({
+      error:
+        'PostgreSQL DATABASE_URL is required for authenticated accounts. Local SQLite is disabled for persistent account storage.',
+    });
+  }
+  return next();
 }
 
 export async function requireAuthOrGuest(req, res, next) {
   try {
     const token = req.cookies?.[AUTH_COOKIE_NAME];
-    if (token) {
+    if (token && isCentralPostgresConfigured()) {
       try {
         const payload = jwt.verify(token, getEffectiveJwtSecret());
         const user = await db.queryOne(
@@ -187,6 +189,7 @@ export async function requireAuthOrGuest(req, res, next) {
 
     req.user = null;
     req.isGuest = true;
+    req.isLocalDevGuest = isLocalDevAuthRelaxed();
     req.guest = await getOrCreateGuestSession(req, res);
     return next();
   } catch (err) {
@@ -194,11 +197,40 @@ export async function requireAuthOrGuest(req, res, next) {
   }
 }
 
+export function isLocalDevAuthRelaxed() {
+  return NODE_ENV === 'development';
+}
+
+function attachLocalDevGuest(req) {
+  req.user = {
+    id: 'local-dev-guest',
+    name: 'Local Guest',
+    email: null,
+    role: 'guest',
+    isLocalDevGuest: true,
+  };
+  req.isLocalDevGuest = true;
+}
+
 export async function requireAuth(req, res, next) {
   try {
     const token = req.cookies?.[AUTH_COOKIE_NAME];
     if (!token) {
+      if (isLocalDevAuthRelaxed()) {
+        attachLocalDevGuest(req);
+        return next();
+      }
       return res.status(401).json({ error: 'Authentication required.' });
+    }
+    if (!isCentralPostgresConfigured()) {
+      if (isLocalDevAuthRelaxed()) {
+        attachLocalDevGuest(req);
+        return next();
+      }
+      return res.status(503).json({
+        error:
+          'PostgreSQL DATABASE_URL is required for authenticated accounts. Local SQLite is disabled for persistent account storage.',
+      });
     }
 
     const payload = jwt.verify(token, getEffectiveJwtSecret());
@@ -207,12 +239,20 @@ export async function requireAuth(req, res, next) {
       [payload.sub]
     );
     if (!user) {
+      if (isLocalDevAuthRelaxed()) {
+        attachLocalDevGuest(req);
+        return next();
+      }
       return res.status(401).json({ error: 'Session is no longer valid.' });
     }
 
     req.user = user;
     return next();
   } catch {
+    if (isLocalDevAuthRelaxed()) {
+      attachLocalDevGuest(req);
+      return next();
+    }
     return res.status(401).json({ error: 'Invalid or expired authentication session.' });
   }
 }

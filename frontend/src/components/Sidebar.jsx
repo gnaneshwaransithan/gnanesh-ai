@@ -1,15 +1,19 @@
 import React from 'react';
 import {
+  Bell,
   Code2,
+  FileDiff,
   FileText,
   FolderGit2,
   Globe,
   Home,
+  Image as ImageIcon,
   Languages,
   Lock,
   LogIn,
   LogOut,
   MessageSquare,
+  Mic,
   Moon,
   Plus,
   RefreshCw,
@@ -24,6 +28,7 @@ import { GnaneshLogo } from './BrandLogo.jsx';
 
 export default function Sidebar({
   user,
+  hideLocks = false,
   guestQuota,
   onOpenAuth,
   onLogout,
@@ -116,7 +121,7 @@ export default function Sidebar({
             <Code2 size={16} />
             <span>Coding Workspace</span>
           </span>
-          {!user && <Lock size={13} color="var(--text-muted)" />}
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
         <button
           type="button"
@@ -128,7 +133,19 @@ export default function Sidebar({
             <FileText size={16} />
             <span>Document Studio</span>
           </span>
-          {!user && <Lock size={13} color="var(--text-muted)" />}
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
+        </button>
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'images' ? 'active' : ''}`}
+          onClick={() => handleNav('images')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <ImageIcon size={16} />
+            <span>Image Studio</span>
+          </span>
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
         <button
           type="button"
@@ -140,7 +157,7 @@ export default function Sidebar({
             <Globe size={16} />
             <span>Website Auditor</span>
           </span>
-          {!user && <Lock size={13} color="var(--text-muted)" />}
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
         <button
           type="button"
@@ -152,7 +169,7 @@ export default function Sidebar({
             <Languages size={16} />
             <span>Language &amp; Writing</span>
           </span>
-          {!user && <Lock size={13} color="var(--text-muted)" />}
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
         <button
           type="button"
@@ -164,7 +181,42 @@ export default function Sidebar({
             <ShoppingBag size={16} />
             <span>Product Price Comparison</span>
           </span>
-          {!user && <Lock size={13} color="var(--text-muted)" />}
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
+        </button>
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'voice' ? 'active' : ''}`}
+          onClick={() => handleNav('voice')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Mic size={16} />
+            <span>Voice-to-Voice Chat</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'compare' ? 'active' : ''}`}
+          onClick={() => handleNav('compare')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <ImageIcon size={16} />
+            <span>Image Tools Studio</span>
+          </span>
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
+        </button>
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'reminders' ? 'active' : ''}`}
+          onClick={() => handleNav('reminders')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Bell size={16} />
+            <span>Smart Reminders</span>
+          </span>
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
         <button
           type="button"
@@ -176,7 +228,7 @@ export default function Sidebar({
             <FolderGit2 size={16} />
             <span>Saved Projects</span>
           </span>
-          {!user && <Lock size={13} color="var(--text-muted)" />}
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
         <button
           type="button"
@@ -188,7 +240,7 @@ export default function Sidebar({
             <Settings size={16} />
             <span>Settings</span>
           </span>
-          {!user && <Lock size={13} color="var(--text-muted)" />}
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
       </nav>
 
@@ -338,10 +390,10 @@ export default function Sidebar({
           </button>
         </div>
 
-        <div className="theme-toggle-pill" role="group" aria-label="Color theme">
+        <div className="theme-toggle-pill" role="group" aria-label="Theme mode">
           <button
             type="button"
-            className={`theme-toggle-btn ${theme !== 'dark' ? 'active' : ''}`}
+            className={`theme-toggle-btn ${theme === 'light' ? 'active' : ''}`}
             onClick={() => onToggleTheme?.('light')}
           >
             <Sun size={13} />

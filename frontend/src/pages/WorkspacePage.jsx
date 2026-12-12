@@ -453,7 +453,7 @@ export default function WorkspacePage({
                     padding: '2px 7px',
                     borderRadius: 4,
                     background: 'var(--accent-muted)',
-                    color: '#A5B4FC',
+                    color: 'var(--accent-primary)',
                   }}
                 >
                   Before vs After
@@ -517,7 +517,7 @@ export default function WorkspacePage({
         <div className={`ai-panel ${mobilePane === 'ai' ? 'mobile-active' : ''}`}>
           <div className="panel-header">
             <span>AI Code Assistant</span>
-            <Sparkles size={14} color="#A5B4FC" />
+            <Sparkles size={14} color="var(--accent-primary)" />
           </div>
 
           <div

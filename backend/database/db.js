@@ -9,9 +9,21 @@ const { Pool } = pg;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const DATA_DIR = path.resolve(__dirname, '../data');
-export const SQLITE_DB_PATH = path.join(DATA_DIR, 'codemate.db');
+export const SQLITE_DB_PATH = process.env.SQLITE_DB_PATH
+  ? path.resolve(process.env.SQLITE_DB_PATH)
+  : path.join(DATA_DIR, 'codemate.db');
 
 const usePostgres = Boolean(DATABASE_URL && DATABASE_URL.trim());
+
+if (process.env.NODE_ENV === 'production' && !usePostgres) {
+  throw new Error(
+    '[Gnanesh AI] FATAL: NODE_ENV=production requires DATABASE_URL (PostgreSQL). Refusing to fall back to ephemeral SQLite.'
+  );
+}
+
+export function isCentralPostgresConfigured() {
+  return usePostgres || process.env.ALLOW_TEST_SQLITE === '1';
+}
 
 /**
  * Convert `?` placeholders to PostgreSQL `$1, $2, ...` outside single-quoted literals.
@@ -47,8 +59,13 @@ if (usePostgres) {
   });
 } else {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  sqliteInstance = new Database(SQLITE_DB_PATH);
-  sqliteInstance.pragma('journal_mode = WAL');
+  sqliteInstance = new Database(SQLITE_DB_PATH, { timeout: 10000 });
+  sqliteInstance.pragma('busy_timeout = 10000');
+  try {
+    sqliteInstance.pragma('journal_mode = WAL');
+  } catch (err) {
+    if (err?.code !== 'SQLITE_BUSY') throw err;
+  }
   sqliteInstance.pragma('foreign_keys = ON');
 }
 
@@ -237,6 +254,50 @@ export async function initDatabase() {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS product_price_history (
+      id TEXT PRIMARY KEY,
+      product_key TEXT NOT NULL,
+      product_title TEXT NOT NULL,
+      retailer TEXT NOT NULL,
+      url TEXT NOT NULL,
+      price REAL NOT NULL,
+      original_price REAL,
+      currency TEXT NOT NULL DEFAULT 'USD',
+      availability TEXT,
+      checked_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_price_history_key
+      ON product_price_history(product_key, checked_at)`,
+    `CREATE TABLE IF NOT EXISTS tracked_products (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      product_key TEXT NOT NULL,
+      product_title TEXT NOT NULL,
+      query TEXT NOT NULL,
+      target_price REAL,
+      currency TEXT NOT NULL DEFAULT 'INR',
+      last_lowest_price REAL,
+      last_checked_at TEXT,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_tracked_products_user
+      ON tracked_products(user_id, created_at)`,
+    `CREATE TABLE IF NOT EXISTS reminders (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      raw_input TEXT,
+      due_at TEXT NOT NULL,
+      timezone TEXT NOT NULL DEFAULT 'UTC',
+      recurrence TEXT NOT NULL DEFAULT 'once',
+      status TEXT NOT NULL DEFAULT 'pending',
+      last_notified_at TEXT,
+      completed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_reminders_user_due
+      ON reminders(user_id, status, due_at)`,
   ];
 
   // Replace SQLite datetime('now') default with CURRENT_TIMESTAMP when creating tables in PostgreSQL

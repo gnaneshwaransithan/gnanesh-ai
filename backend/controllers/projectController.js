@@ -1,6 +1,17 @@
 import crypto from 'node:crypto';
 import db from '../database/db.js';
 
+export function safeJsonParse(raw, fallback, context = 'projectController') {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  if (typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    console.warn(`[SafeJsonParse] Malformed JSON in ${context}:`, err.message);
+    return fallback;
+  }
+}
+
 export async function listProjects(req, res, next) {
   try {
     const rows = await db.query(
@@ -16,7 +27,7 @@ export async function listProjects(req, res, next) {
       name: p.name,
       description: p.description,
       activeFile: p.active_file,
-      files: JSON.parse(p.files_json),
+      files: safeJsonParse(p.files_json, [], `projects:${p.id}`),
       createdAt: p.created_at,
       updatedAt: p.updated_at,
     }));

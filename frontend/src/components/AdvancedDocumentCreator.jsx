@@ -34,7 +34,40 @@ const CATEGORY_OPTIONS = [
   { id: 'project_plan', label: 'Project Plan' },
 ];
 
-export default function AdvancedDocumentCreator({ selectedModel, onExported }) {
+const MOCK_ADVANCED_DOC = {
+  title: 'Mobile Responsive UI Preview Document',
+  subtitle: 'Dev-only in-memory preview for Document Studio layout verification',
+  categoryName: 'Technical Documentation',
+  design: {
+    palette: {
+      primary: '#4F46E5',
+      secondary: '#0EA5E9',
+      accent: '#F59E0B',
+    },
+  },
+  metadata: {
+    totalWords: 120,
+    estimatedPages: 2,
+    diagramCount: 0,
+  },
+  sections: [
+    {
+      id: 'preview-sec-1',
+      heading: 'Responsive Layout & Typography',
+      summary: 'Sample section for verifying mobile canvas padding, buttons, and slide navigation.',
+      paragraphs: [
+        'This preview uses in-memory mock data only when running in Vite dev mode with ?uiPreview=1.',
+        'Protected backend APIs are not called in preview mode.',
+      ],
+      bullets: [
+        'Responsive header and zoom controls wrap cleanly on 320px–430px screens.',
+        'Paper canvas uses adaptive padding on mobile viewports.',
+      ],
+    },
+  ],
+};
+
+export default function AdvancedDocumentCreator({ selectedModel, onExported, previewMode = false }) {
   const [instructions, setInstructions] = useState('');
   const [documentType, setDocumentType] = useState('auto');
   const [requestedPages, setRequestedPages] = useState(5);
@@ -48,7 +81,7 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported }) {
 
   const [generating, setGenerating] = useState(false);
   const [progress, setProgress] = useState(null);
-  const [docData, setDocData] = useState(null);
+  const [docData, setDocData] = useState(() => (previewMode ? MOCK_ADVANCED_DOC : null));
   const [activeSlide, setActiveSlide] = useState(0); // 0 = Cover/Overview, 1..N = Section index + 1
   const [zoom, setZoom] = useState(100);
   const [editMode, setEditMode] = useState(false);
@@ -61,6 +94,10 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported }) {
   const abortRef = useRef(null);
 
   const handleGenerate = async () => {
+    if (previewMode) {
+      setStatusMsg('Dev UI Preview active: showing in-memory mock document (no protected API call made).');
+      return;
+    }
     if (!instructions.trim() || generating) return;
     setError('');
     setStatusMsg('');

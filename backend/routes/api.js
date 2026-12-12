@@ -3,7 +3,6 @@ import multer from 'multer';
 import { MAX_FILE_SIZE_BYTES, MAX_FILES_PER_UPLOAD } from '../config/constants.js';
 import { getHealth } from '../controllers/healthController.js';
 import {
-  claimGuestData,
   getCsrf,
   getSession,
   googleAuthCallback,
@@ -32,7 +31,11 @@ import {
   saveSettings,
   testOllamaConnection,
 } from '../controllers/settingsController.js';
-import { serveGeneratedImage, uploadChatImage } from '../controllers/imageController.js';
+import {
+  generateCloudflareImageHandler,
+  serveGeneratedImage,
+  uploadChatImage,
+} from '../controllers/imageController.js';
 import {
   askDocument,
   deleteDocument,
@@ -51,13 +54,31 @@ import {
   auditWebsite,
   assistWriting,
   compareProducts,
+  listTrackedProductsHandler,
+  trackProductHandler,
+  untrackProductHandler,
 } from '../controllers/toolsController.js';
+import {
+  compareDocumentsHandler,
+  comparePdfsHandler,
+  convertFilesHandler,
+} from '../controllers/compareConvertController.js';
+import {
+  checkDueRemindersHandler,
+  completeReminderHandler,
+  createReminderHandler,
+  deleteReminderHandler,
+  listRemindersHandler,
+  parseReminderHandler,
+  updateReminderHandler,
+} from '../controllers/reminderController.js';
 import { MAX_DOCUMENT_SIZE_BYTES } from '../services/documentParser.js';
 import {
   aiRateLimiter,
   authRateLimiter,
   requireAuth,
   requireAuthOrGuest,
+  requireCentralPostgres,
 } from '../middleware/auth.js';
 import { limitConcurrentAi } from '../middleware/concurrency.js';
 
@@ -87,23 +108,38 @@ const docUpload = multer({
   },
 });
 
+const compareUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_DOCUMENT_SIZE_BYTES, // 10 MB per file
+    files: 20,
+  },
+});
+
 // Public health check
 router.get('/health', getHealth);
 
 // Authentication, Guest Session & Google OAuth
 router.get('/auth/session', getSession);
 router.get('/auth/csrf', getCsrf);
-router.post('/auth/register', authRateLimiter, register);
-router.post('/auth/login', authRateLimiter, login);
+router.post('/auth/register', authRateLimiter, requireCentralPostgres, register);
+router.post('/auth/login', authRateLimiter, requireCentralPostgres, login);
 router.post('/auth/logout', logout);
 router.get('/auth/me', requireAuth, me);
-router.post('/auth/claim-guest', requireAuth, claimGuestData);
-router.get('/auth/google', googleAuthStart);
-router.get('/auth/google/callback', googleAuthCallback);
+router.get('/auth/google', requireCentralPostgres, googleAuthStart);
+router.get('/auth/google/callback', requireCentralPostgres, googleAuthCallback);
 
 // Chat & Conversation history (supports Guest Mode + Registered Users)
 router.post('/chat', requireAuthOrGuest, aiRateLimiter, limitConcurrentAi(2), sendChatMessage);
 router.post('/chat/upload-image', requireAuth, imageUpload.single('image'), uploadChatImage);
+router.post(
+  '/images/generate',
+  requireAuth,
+  aiRateLimiter,
+  limitConcurrentAi(2),
+  imageUpload.single('referenceImage'),
+  generateCloudflareImageHandler
+);
 router.get('/images/:filename', requireAuth, serveGeneratedImage);
 router.get('/conversations', requireAuthOrGuest, listConversations);
 router.get('/conversations/:id', requireAuthOrGuest, getConversation);
@@ -172,5 +208,22 @@ router.delete('/documents/:id', requireAuth, deleteDocument);
 router.post('/tools/audit-website', requireAuth, aiRateLimiter, limitConcurrentAi(2), auditWebsite);
 router.post('/tools/writing', requireAuth, aiRateLimiter, limitConcurrentAi(2), assistWriting);
 router.post('/tools/price-compare', requireAuth, aiRateLimiter, limitConcurrentAi(2), compareProducts);
+router.post('/tools/products/track', requireAuth, trackProductHandler);
+router.get('/tools/products/tracked', requireAuth, listTrackedProductsHandler);
+router.delete('/tools/products/tracked/:id', requireAuth, untrackProductHandler);
+
+// Protected Compare & Convert Studio
+router.post('/tools/compare/pdfs', requireAuth, compareUpload.array('files', 2), comparePdfsHandler);
+router.post('/tools/compare/documents', requireAuth, compareUpload.array('files', 2), compareDocumentsHandler);
+router.post('/tools/convert', requireAuth, compareUpload.array('files', 20), convertFilesHandler);
+
+// Protected Smart Reminders
+router.post('/reminders/parse', requireAuth, parseReminderHandler);
+router.get('/reminders', requireAuth, listRemindersHandler);
+router.post('/reminders', requireAuth, createReminderHandler);
+router.put('/reminders/:id', requireAuth, updateReminderHandler);
+router.post('/reminders/:id/complete', requireAuth, completeReminderHandler);
+router.delete('/reminders/:id', requireAuth, deleteReminderHandler);
+router.post('/reminders/check-due', requireAuth, checkDueRemindersHandler);
 
 export default router;

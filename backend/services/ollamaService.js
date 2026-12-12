@@ -2,6 +2,16 @@
 import { DEFAULT_MODEL, DEFAULT_OLLAMA_URL } from '../config/constants.js';
 
 const DEFAULT_MAX_TOKENS = 2048;
+export const OLLAMA_HEALTH_TIMEOUT_MS = 1800;
+export const OLLAMA_HEALTH_CACHE_TTL_MS = 15000;
+
+const ollamaHealthCache = new Map();
+const inFlightHealthChecks = new Map();
+
+export function clearOllamaHealthCache() {
+  ollamaHealthCache.clear();
+  inFlightHealthChecks.clear();
+}
 
 /**
  * Detect if the model is stuck in a consecutive repetition loop at the tail of output.
@@ -15,64 +25,105 @@ function isRepetitionLoop(text) {
 
 /**
  * Check Ollama server connectivity and list locally installed models.
+ * Uses a bounded timeout, in-flight deduplication, and a short-lived cache
+ * so repeated health checks do not block API responses.
  */
 export async function checkOllamaHealth(
   ollamaUrl = DEFAULT_OLLAMA_URL,
-  targetModel = DEFAULT_MODEL
+  targetModel = DEFAULT_MODEL,
+  options = {}
 ) {
-  const baseUrl = ollamaUrl.replace(/\/+$/, '');
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 3500);
+  const baseUrl = String(ollamaUrl || DEFAULT_OLLAMA_URL).replace(/\/+$/, '');
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : OLLAMA_HEALTH_TIMEOUT_MS;
+  const cacheTtlMs =
+    Number(options.cacheTtlMs) >= 0 ? Number(options.cacheTtlMs) : OLLAMA_HEALTH_CACHE_TTL_MS;
+  const bypassCache = Boolean(options.bypassCache);
+  const fetchFn = options.fetchFn || fetch;
+  const cacheKey = `${baseUrl}::${targetModel || ''}`;
 
-  try {
-    const res = await fetch(`${baseUrl}/api/tags`, {
-      signal: controller.signal,
-    });
+  if (!bypassCache && cacheTtlMs > 0) {
+    const cached = ollamaHealthCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < cacheTtlMs) {
+      return cached.value;
+    }
+  }
 
-    if (!res.ok) {
-      return {
+  if (!bypassCache && inFlightHealthChecks.has(cacheKey)) {
+    return inFlightHealthChecks.get(cacheKey);
+  }
+
+  const probePromise = (async () => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const res = await fetchFn(`${baseUrl}/api/tags`, {
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const failResult = {
+          connected: false,
+          ollamaUrl: baseUrl,
+          models: [],
+          defaultModelAvailable: false,
+          error: `Ollama responded with HTTP ${res.status}`,
+        };
+        if (cacheTtlMs > 0) {
+          ollamaHealthCache.set(cacheKey, { ts: Date.now(), value: failResult });
+        }
+        return failResult;
+      }
+
+      const data = await res.json();
+      const models = (data.models || []).map((m) => ({
+        name: m.name,
+        size: m.size,
+        modifiedAt: m.modified_at,
+        parameterSize: m.details?.parameter_size || null,
+        quantization: m.details?.quantization_level || null,
+        family: m.details?.family || null,
+      }));
+
+      const defaultModelAvailable = models.some(
+        (m) => m.name === targetModel || m.name.startsWith(`${targetModel}:`)
+      );
+
+      const okResult = {
+        connected: true,
+        ollamaUrl: baseUrl,
+        models,
+        defaultModelAvailable,
+      };
+      if (cacheTtlMs > 0) {
+        ollamaHealthCache.set(cacheKey, { ts: Date.now(), value: okResult });
+      }
+      return okResult;
+    } catch (err) {
+      const errResult = {
         connected: false,
         ollamaUrl: baseUrl,
         models: [],
         defaultModelAvailable: false,
-        error: `Ollama responded with HTTP ${res.status}`,
+        error:
+          err.name === 'AbortError'
+            ? 'Connection to Ollama timed out. Ensure Ollama is running locally.'
+            : `Cannot reach Ollama at ${baseUrl}. Is Ollama running?`,
       };
+      if (cacheTtlMs > 0) {
+        ollamaHealthCache.set(cacheKey, { ts: Date.now(), value: errResult });
+      }
+      return errResult;
+    } finally {
+      clearTimeout(timeout);
+      inFlightHealthChecks.delete(cacheKey);
     }
+  })();
 
-    const data = await res.json();
-    const models = (data.models || []).map((m) => ({
-      name: m.name,
-      size: m.size,
-      modifiedAt: m.modified_at,
-      parameterSize: m.details?.parameter_size || null,
-      quantization: m.details?.quantization_level || null,
-      family: m.details?.family || null,
-    }));
-
-    const defaultModelAvailable = models.some(
-      (m) => m.name === targetModel || m.name.startsWith(`${targetModel}:`)
-    );
-
-    return {
-      connected: true,
-      ollamaUrl: baseUrl,
-      models,
-      defaultModelAvailable,
-    };
-  } catch (err) {
-    return {
-      connected: false,
-      ollamaUrl: baseUrl,
-      models: [],
-      defaultModelAvailable: false,
-      error:
-        err.name === 'AbortError'
-          ? 'Connection to Ollama timed out. Ensure Ollama is running locally.'
-          : `Cannot reach Ollama at ${baseUrl}. Is Ollama running?`,
-    };
-  } finally {
-    clearTimeout(timeout);
+  if (!bypassCache) {
+    inFlightHealthChecks.set(cacheKey, probePromise);
   }
+  return probePromise;
 }
 
 /**

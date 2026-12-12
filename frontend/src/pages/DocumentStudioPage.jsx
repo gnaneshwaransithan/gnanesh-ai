@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import MarkdownRenderer from '../components/MarkdownRenderer.jsx';
 import AdvancedDocumentCreator from '../components/AdvancedDocumentCreator.jsx';
+import DocumentToolsPanel from '../components/DocumentToolsPanel.jsx';
 import { api, streamPost } from '../services/api.js';
 
 function formatBytes(bytes = 0) {
@@ -24,7 +25,45 @@ function formatBytes(bytes = 0) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export default function DocumentStudioPage({ selectedModel }) {
+const MOCK_UPLOADED_DOCS = [
+  {
+    id: 'preview-doc-1',
+    filename: 'architecture-spec.pdf',
+    fileType: 'pdf',
+    sizeBytes: 245760,
+    createdAt: '2026-12-01T10:00:00.000Z',
+  },
+  {
+    id: 'preview-doc-2',
+    filename: 'api-notes.md',
+    fileType: 'md',
+    sizeBytes: 18432,
+    createdAt: '2026-12-02T14:30:00.000Z',
+  },
+];
+
+const MOCK_GENERATED_DOCS = [
+  {
+    id: 'preview-gen-1',
+    title: 'Sample Technical Architecture Guide',
+    format: 'pdf',
+    template: 'professional',
+    sizeBytes: 184320,
+    createdAt: '2026-12-03T09:15:00.000Z',
+    downloadUrl: '#',
+    contentJson: {
+      title: 'Sample Technical Architecture Guide',
+      sections: [
+        {
+          heading: 'Overview',
+          paragraphs: ['In-memory preview document for local mobile responsiveness testing.'],
+        },
+      ],
+    },
+  },
+];
+
+export default function DocumentStudioPage({ selectedModel, previewMode = false }) {
   const [tab, setTab] = useState('ask'); // 'ask' | 'create' | 'history' | 'generated'
   const [documents, setDocuments] = useState([]);
   const [generatedDocs, setGeneratedDocs] = useState([]);
@@ -52,6 +91,14 @@ export default function DocumentStudioPage({ selectedModel }) {
   const fileInputRef = useRef(null);
 
   const loadData = useCallback(async () => {
+    if (previewMode) {
+      setDocuments(MOCK_UPLOADED_DOCS);
+      setGeneratedDocs(MOCK_GENERATED_DOCS);
+      if (!selectedDocId) {
+        setSelectedDocId(MOCK_UPLOADED_DOCS[0].id);
+      }
+      return;
+    }
     try {
       const [docsRes, genRes] = await Promise.all([
         api.documents.list(),
@@ -66,7 +113,7 @@ export default function DocumentStudioPage({ selectedModel }) {
     } catch (err) {
       setError(err.message);
     }
-  }, [selectedDocId]);
+  }, [previewMode, selectedDocId]);
 
   useEffect(() => {
     loadData();
@@ -282,6 +329,7 @@ export default function DocumentStudioPage({ selectedModel }) {
             { id: 'ask', label: 'Ask About Document', icon: Sparkles },
             { id: 'ai-create', label: 'AI Create Document', icon: FileText },
             { id: 'create', label: 'Quick / Spreadsheet', icon: FileSpreadsheet },
+            { id: 'tools', label: 'PDF, Diff & ZIP Tools', icon: GitCompare },
             { id: 'history', label: `Document History (${documents.length})`, icon: FolderOpen },
             { id: 'generated', label: `Generated Files (${generatedDocs.length})`, icon: FileText },
           ].map((t) => {
@@ -319,6 +367,8 @@ export default function DocumentStudioPage({ selectedModel }) {
         )}
 
         {/* TAB 1: ASK ABOUT DOCUMENT */}
+        {tab === 'tools' && <DocumentToolsPanel />}
+
         {tab === 'ask' && (
           <div className="card form-grid">
             <div className="responsive-two-col">
@@ -472,7 +522,11 @@ export default function DocumentStudioPage({ selectedModel }) {
 
         {/* TAB 2A: AI CREATE DOCUMENT */}
         {tab === 'ai-create' && (
-          <AdvancedDocumentCreator selectedModel={selectedModel} onExported={loadData} />
+          <AdvancedDocumentCreator
+            selectedModel={selectedModel}
+            onExported={loadData}
+            previewMode={previewMode}
+          />
         )}
 
         {/* TAB 2: CREATE DOCUMENT */}

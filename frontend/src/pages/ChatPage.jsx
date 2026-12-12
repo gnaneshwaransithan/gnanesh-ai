@@ -8,19 +8,32 @@ import {
   FileCode2,
   Image as ImageIcon,
   Loader2,
+  Mic,
+  MicOff,
   Paperclip,
   RotateCw,
   Send,
   Square,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import MarkdownRenderer from '../components/MarkdownRenderer.jsx';
 import { AbstractAiOrb } from '../components/BrandLogo.jsx';
 import { api, resolveApiUrl, streamPost } from '../services/api.js';
 import { ACCEPTED_FILE_EXTENSIONS, downloadTextFile } from '../utils/languageUtils.js';
+import {
+  getSpeechRecognitionClass,
+  isSpeechRecognitionSupported,
+  isSpeechSynthesisSupported,
+  mapSpeechRecognitionError,
+  speakText,
+  stopSpeech,
+} from '../utils/voiceUtils.js';
 
 export default function ChatPage({
   isGuest = false,
+  allowLocalUnauthed = false,
   guestQuota = null,
   onGuestQuotaUpdate,
   onRequireAuth,
@@ -35,11 +48,106 @@ export default function ChatPage({
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState([]);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [imageMode, setImageMode] = useState(false);
+  const [imageRefFile, setImageRefFile] = useState(null);
+  const [imageRefPreview, setImageRefPreview] = useState('');
   const [imageStatus, setImageStatus] = useState('');
   const [copiedMsgId, setCopiedMsgId] = useState(null);
   const [error, setError] = useState('');
+  const [isListening, setIsListening] = useState(false);
+  const [speakingMsgId, setSpeakingMsgId] = useState(null);
+  const [voiceMuted, setVoiceMuted] = useState(false);
+  const recognitionRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      stopSpeech();
+    };
+  }, []);
+
+  const handleToggleMic = () => {
+    if (isListening) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      setIsListening(false);
+      return;
+    }
+
+    const Recognition = getSpeechRecognitionClass();
+    if (!Recognition) {
+      setError('Speech recognition is not supported in this browser. Try Chrome or Edge.');
+      return;
+    }
+
+    setError('');
+    try {
+      const rec = new Recognition();
+      rec.lang = responseLanguage === 'tamil' ? 'ta-IN' : 'en-US';
+      rec.interimResults = true;
+      rec.continuous = false;
+      const baseInput = input.trim();
+
+      rec.onresult = (event) => {
+        let transcript = '';
+        for (let i = 0; i < event.results.length; i += 1) {
+          transcript += event.results[i][0]?.transcript || '';
+        }
+        const combined = baseInput ? `${baseInput} ${transcript.trim()}` : transcript.trim();
+        setInput(combined);
+      };
+
+      rec.onerror = (event) => {
+        setError(mapSpeechRecognitionError(event.error));
+        setIsListening(false);
+      };
+
+      rec.onend = () => {
+        setIsListening(false);
+      };
+
+      recognitionRef.current = rec;
+      rec.start();
+      setIsListening(true);
+    } catch (err) {
+      setError(err.message || 'Could not start microphone recognition.');
+      setIsListening(false);
+    }
+  };
+
+  const handleSpeakMessage = (msgId, text) => {
+    if (speakingMsgId === msgId) {
+      stopSpeech();
+      setSpeakingMsgId(null);
+      return;
+    }
+    if (!isSpeechSynthesisSupported()) {
+      setError('Text-to-speech playback is not supported in this browser.');
+      return;
+    }
+    if (voiceMuted) {
+      setError('Voice playback is muted. Unmute to listen to responses.');
+      return;
+    }
+    setError('');
+    speakText({
+      text,
+      muted: voiceMuted,
+      onStart: () => setSpeakingMsgId(msgId),
+      onEnd: () => setSpeakingMsgId(null),
+      onError: () => setSpeakingMsgId(null),
+    });
+  };
 
   const fileInputRef = useRef(null);
+  const imageRefInputRef = useRef(null);
   const messagesEndRef = useRef(null);
   const abortRef = useRef(null);
   const tokenBufferRef = useRef('');
@@ -156,12 +264,65 @@ export default function ChatPage({
     };
 
     try {
+      if (imageMode) {
+        if (!text) {
+          setError('Please enter an image prompt.');
+          setMessages((prev) => prev.filter((m) => m.id !== assistantMsgId && m.id !== userMsg.id));
+          setIsStreaming(false);
+          return;
+        }
+        const activeRefFile = imageRefFile;
+        setImageStatus(
+          activeRefFile
+            ? 'Sending image request to @cf/black-forest-labs/flux-1-schnell...'
+            : 'Generating image with @cf/black-forest-labs/flux-1-schnell...'
+        );
+        const data = await api.generateImage({
+          prompt: text,
+          referenceFile: activeRefFile,
+          signal: controller.signal,
+        });
+        if (imageRefPreview) URL.revokeObjectURL(imageRefPreview);
+        setImageRefFile(null);
+        setImageRefPreview('');
+        const img = data.image;
+        const ext = img.mimeType === 'image/jpeg' ? 'jpg' : 'png';
+        const imgAttachment = {
+          id: `gen-img-${Date.now()}`,
+          type: 'generated-image',
+          dataUrl: img.dataUrl,
+          url: img.dataUrl,
+          mimeType: img.mimeType,
+          model: img.model,
+          prompt: img.prompt || text,
+          name: `gnanesh-ai-image-${Date.now()}.${ext}`,
+        };
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantMsgId
+              ? {
+                  ...m,
+                  content: img.text || `Generated image using \`${img.model}\`.`,
+                  attachments: [imgAttachment],
+                }
+              : m
+          )
+        );
+        return;
+      }
+
       await streamPost(
         '/chat',
         {
-          conversationId,
+          conversationId: isGuest ? null : conversationId,
           message: text,
           attachments: currentAttachments,
+          history: isGuest
+            ? messages
+                .filter((m) => m && typeof m.content === 'string' && m.content.trim())
+                .slice(-9)
+                .map((m) => ({ role: m.role, content: m.content }))
+            : undefined,
           model: selectedModel,
           responseLanguage,
         },
@@ -300,18 +461,19 @@ export default function ChatPage({
                         .map((img, idx) => (
                           <div key={img.id || idx} className="generated-image-card">
                             <img
-                              src={resolveApiUrl(img.url)}
+                              src={img.dataUrl ? img.dataUrl : resolveApiUrl(img.url)}
                               alt={img.prompt || 'Generated AI image'}
                               className="generated-image-preview"
                             />
                             <div className="generated-image-footer">
                               <span>
-                                {img.provider === 'local-sd' ? 'Local SD' : 'Pollinations AI'} •{' '}
-                                {img.width}×{img.height}
+                                {img.model
+                                  ? `${img.model} • ${img.mimeType || 'image/png'}`
+                                  : `${img.provider === 'local-sd' ? 'Local SD' : 'Pollinations AI'} • ${img.width}×${img.height}`}
                               </span>
                               <a
-                                href={resolveApiUrl(img.url)}
-                                download={img.name || 'gnanesh-ai-image.jpg'}
+                                href={img.dataUrl ? img.dataUrl : resolveApiUrl(img.url)}
+                                download={img.name || 'gnanesh-ai-image.png'}
                                 className="btn-ghost"
                                 style={{ textDecoration: 'none' }}
                               >
@@ -349,6 +511,19 @@ export default function ChatPage({
                         <MarkdownRenderer content={msg.content} />
                         {!isStreaming && (
                           <div className="message-actions">
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              onClick={() => handleSpeakMessage(msg.id, msg.content)}
+                              title={speakingMsgId === msg.id ? 'Stop speaking' : 'Listen to response'}
+                            >
+                              {speakingMsgId === msg.id ? (
+                                <Square size={12} color="#EF4444" />
+                              ) : (
+                                <Volume2 size={13} />
+                              )}
+                              <span>{speakingMsgId === msg.id ? 'Stop' : 'Listen'}</span>
+                            </button>
                             <button
                               type="button"
                               className="btn-ghost"
@@ -445,8 +620,32 @@ export default function ChatPage({
         )}
 
         <div className="chat-composer">
-          {attachments.length > 0 && (
+          {(attachments.length > 0 || imageRefFile) && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {imageRefFile && (
+                <span className="attachment-chip">
+                  {imageRefPreview && (
+                    <img
+                      src={imageRefPreview}
+                      alt={imageRefFile.name}
+                      className="uploaded-image-thumb"
+                    />
+                  )}
+                  <span>Ref: {imageRefFile.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (imageRefPreview) URL.revokeObjectURL(imageRefPreview);
+                      setImageRefFile(null);
+                      setImageRefPreview('');
+                    }}
+                    title="Remove reference image"
+                    style={{ display: 'inline-flex', color: 'var(--text-muted)' }}
+                  >
+                    <X size={12} />
+                  </button>
+                </span>
+              )}
               {attachments.map((file) => (
                 <span key={file.id} className="attachment-chip">
                   {file.type === 'uploaded-image' ? (
@@ -471,14 +670,18 @@ export default function ChatPage({
           <textarea
             className="chat-textarea"
             rows={3}
-            placeholder="Ask anything about coding, projects, or ideas..."
+            placeholder={
+              imageMode
+                ? 'Describe the image to generate with @cf/black-forest-labs/flux-1-schnell...'
+                : 'Ask anything about coding, projects, or ideas...'
+            }
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
           />
 
           <div className="composer-toolbar">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <input
                 ref={fileInputRef}
                 type="file"
@@ -487,11 +690,34 @@ export default function ChatPage({
                 onChange={handleFileAttach}
                 style={{ display: 'none' }}
               />
+              <input
+                ref={imageRefInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  if (!['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type)) {
+                    setError('Reference image must be PNG, JPEG, or WebP.');
+                    return;
+                  }
+                  if (file.size > 4 * 1024 * 1024) {
+                    setError('Reference image must be 4 MB or smaller.');
+                    return;
+                  }
+                  setError('');
+                  if (imageRefPreview) URL.revokeObjectURL(imageRefPreview);
+                  setImageRefFile(file);
+                  setImageRefPreview(URL.createObjectURL(file));
+                }}
+                style={{ display: 'none' }}
+              />
               <button
                 type="button"
                 className="btn-secondary"
                 onClick={() => {
-                  if (isGuest) {
+                  if (isGuest && !allowLocalUnauthed) {
                     onRequireAuth?.(
                       'Sign in or create a free account to attach files or images.'
                     );
@@ -504,11 +730,63 @@ export default function ChatPage({
                 <Paperclip size={14} />
                 <span>Attach</span>
               </button>
+              <button
+                type="button"
+                className={isListening ? 'btn-primary' : 'btn-secondary'}
+                onClick={handleToggleMic}
+                disabled={isStreaming}
+                title={
+                  isSpeechRecognitionSupported()
+                    ? isListening
+                      ? 'Stop voice input'
+                      : 'Speak your message'
+                    : 'Speech recognition is unsupported in this browser'
+                }
+              >
+                {isListening ? <MicOff size={14} /> : <Mic size={14} />}
+                <span>{isListening ? 'Listening...' : 'Voice'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  const next = !voiceMuted;
+                  setVoiceMuted(next);
+                  if (next) {
+                    stopSpeech();
+                    setSpeakingMsgId(null);
+                  }
+                }}
+                title={voiceMuted ? 'Unmute AI voice playback' : 'Mute AI voice playback'}
+              >
+                {voiceMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+                <span>{voiceMuted ? 'Muted' : 'Audio On'}</span>
+              </button>
+              <button
+                type="button"
+                className={imageMode ? 'btn-primary' : 'btn-secondary'}
+                onClick={() => setImageMode((v) => !v)}
+                title="Toggle Cloudflare Workers AI Image Generation (@cf/black-forest-labs/flux-1-schnell)"
+              >
+                <ImageIcon size={14} />
+                <span>{imageMode ? 'Image Mode: ON' : 'Generate Image'}</span>
+              </button>
+              {imageMode && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => imageRefInputRef.current?.click()}
+                  title="Upload optional reference image for editing (PNG, JPEG, WebP <= 4 MB)"
+                >
+                  <Paperclip size={14} />
+                  <span>{imageRefFile ? 'Change Ref' : 'Ref Image'}</span>
+                </button>
+              )}
               <span className="model-indicator" title="Active AI assistant">
                 <Cpu size={12} />
                 <span>{selectedModel?.startsWith('gemini') ? 'Gnanesh AI' : selectedModel}</span>
               </span>
-              {isGuest && guestQuota && (
+              {isGuest && !allowLocalUnauthed && guestQuota && (
                 <span className="model-indicator" title="Remaining free guest messages today">
                   {guestQuota.remainingToday} free left
                 </span>

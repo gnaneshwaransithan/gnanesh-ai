@@ -63,10 +63,6 @@ export const api = {
     session: () => request('/auth/session'),
     getCsrf: () => request('/auth/csrf'),
     me: () => request('/auth/me'),
-    claimGuest: () =>
-      request('/auth/claim-guest', {
-        method: 'POST',
-      }),
     login: (payload) =>
       request('/auth/login', {
         method: 'POST',
@@ -79,10 +75,15 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       }),
-    logout: () =>
-      request('/auth/logout', {
-        method: 'POST',
-      }),
+    logout: async () => {
+      try {
+        return await request('/auth/logout', {
+          method: 'POST',
+        });
+      } finally {
+        csrfToken = '';
+      }
+    },
   },
 
   getHealth: () => request('/health'),
@@ -114,6 +115,25 @@ export const api = {
     return request('/chat/upload-image', {
       method: 'POST',
       body: formData,
+    });
+  },
+
+  generateImage: ({ prompt, referenceFile = null, signal } = {}) => {
+    if (referenceFile) {
+      const formData = new FormData();
+      formData.append('prompt', prompt);
+      formData.append('referenceImage', referenceFile);
+      return request('/images/generate', {
+        method: 'POST',
+        body: formData,
+        signal,
+      });
+    }
+    return request('/images/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt }),
+      signal,
     });
   },
 
@@ -222,6 +242,65 @@ export const api = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+      }),
+    trackProduct: (payload) =>
+      request('/tools/products/track', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    listTrackedProducts: () => request('/tools/products/tracked'),
+    untrackProduct: (id) =>
+      request(`/tools/products/tracked/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    comparePdfs: (formData) =>
+      request('/tools/compare/pdfs', {
+        method: 'POST',
+        body: formData,
+      }),
+    compareDocuments: (formData) =>
+      request('/tools/compare/documents', {
+        method: 'POST',
+        body: formData,
+      }),
+    convertFiles: (formData) =>
+      request('/tools/convert', {
+        method: 'POST',
+        body: formData,
+      }),
+  },
+  reminders: {
+    parse: (payload) =>
+      request('/reminders/parse', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    list: () => request('/reminders'),
+    create: (payload) =>
+      request('/reminders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    update: (id, payload) =>
+      request(`/reminders/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    complete: (id) =>
+      request(`/reminders/${encodeURIComponent(id)}/complete`, {
+        method: 'POST',
+      }),
+    remove: (id) =>
+      request(`/reminders/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    checkDue: () =>
+      request('/reminders/check-due', {
+        method: 'POST',
       }),
   },
 };

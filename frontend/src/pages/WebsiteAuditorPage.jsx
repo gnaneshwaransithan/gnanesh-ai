@@ -151,7 +151,7 @@ export default function WebsiteAuditorPage() {
                       padding: '3px 8px',
                       borderRadius: 4,
                       background: 'var(--accent-muted)',
-                      color: '#C4B5FD',
+                      color: 'var(--accent-primary)',
                     }}
                   >
                     {audit.mode === 'site' ? 'Website-Wide Crawl' : 'Individual Page Audit'}
@@ -422,7 +422,7 @@ export default function WebsiteAuditorPage() {
                             </div>
                           )}
                           <div style={{ color: 'var(--text-secondary)', overflowWrap: 'anywhere' }}>{issue.detail}</div>
-                          <div style={{ color: '#C4B5FD', overflowWrap: 'anywhere' }}>
+                          <div style={{ color: 'var(--accent-primary)', overflowWrap: 'anywhere' }}>
                             Fix: {issue.recommendation}
                           </div>
                         </div>

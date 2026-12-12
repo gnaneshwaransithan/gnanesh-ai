@@ -13,7 +13,13 @@ import {
 } from '../services/aiService.js';
 import { completeOllamaChat, streamOllamaChat } from '../services/ollamaService.js';
 import { buildImagePromptFromContext } from '../utils/imageIntent.js';
-import { GENERATED_IMAGES_DIR, generateImage } from '../services/imageService.js';
+import { GENERATED_IMAGES_DIR } from '../services/imageService.js';
+import {
+  markUploadImageActive,
+  unmarkUploadImageActive,
+} from '../services/imageCleanupService.js';
+import { generateCloudflareImage } from '../services/cloudflareImageService.js';
+import { directImagePrompt } from '../services/imagePromptDirectorService.js';
 import { routeTask } from '../utils/taskRouter.js';
 import { MAX_CHAT_MESSAGE_CHARS } from '../config/constants.js';
 import { consumeGuestQuota } from '../middleware/auth.js';
@@ -27,41 +33,33 @@ function buildTitleFromMessage(text) {
 
 export async function listConversations(req, res, next) {
   try {
-    const rows = req.isGuest
-      ? await db.query(
-          `SELECT id, title, mode, language_hint, model, created_at, updated_at
-           FROM conversations
-           WHERE guest_id = ? AND user_id IS NULL
-           ORDER BY updated_at DESC
-           LIMIT 50`,
-          [req.guest.id]
-        )
-      : await db.query(
-          `SELECT id, title, mode, language_hint, model, created_at, updated_at
-           FROM conversations
-           WHERE user_id = ?
-           ORDER BY updated_at DESC
-           LIMIT 50`,
-          [req.user.id]
-        );
-    res.json({ conversations: rows });
+    if (req.isGuest) {
+      return res.json({ conversations: [] });
+    }
+    const rows = await db.query(
+      `SELECT id, title, mode, language_hint, model, created_at, updated_at
+       FROM conversations
+       WHERE user_id = ?
+       ORDER BY updated_at DESC
+       LIMIT 50`,
+      [req.user.id]
+    );
+    return res.json({ conversations: rows });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 }
 
 export async function getConversation(req, res, next) {
   try {
+    if (req.isGuest) {
+      return res.status(401).json({ error: 'Authentication required to access saved conversations.' });
+    }
     const { id } = req.params;
-    const conversation = req.isGuest
-      ? await db.queryOne(
-          'SELECT * FROM conversations WHERE id = ? AND guest_id = ? AND user_id IS NULL',
-          [id, req.guest.id]
-        )
-      : await db.queryOne('SELECT * FROM conversations WHERE id = ? AND user_id = ?', [
-          id,
-          req.user.id,
-        ]);
+    const conversation = await db.queryOne('SELECT * FROM conversations WHERE id = ? AND user_id = ?', [
+      id,
+      req.user.id,
+    ]);
     if (!conversation) {
       return res.status(404).json({ error: 'Conversation not found.' });
     }
@@ -87,21 +85,19 @@ export async function getConversation(req, res, next) {
 
 export async function renameConversation(req, res, next) {
   try {
+    if (req.isGuest) {
+      return res.status(401).json({ error: 'Authentication required to modify saved conversations.' });
+    }
     const { id } = req.params;
     const title = String(req.body?.title || '').trim();
     if (!title) {
       return res.status(400).json({ error: 'Title is required.' });
     }
     const now = new Date().toISOString();
-    const result = req.isGuest
-      ? await db.execute(
-          'UPDATE conversations SET title = ?, updated_at = ? WHERE id = ? AND guest_id = ? AND user_id IS NULL',
-          [title.slice(0, 120), now, id, req.guest.id]
-        )
-      : await db.execute(
-          'UPDATE conversations SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?',
-          [title.slice(0, 120), now, id, req.user.id]
-        );
+    const result = await db.execute(
+      'UPDATE conversations SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+      [title.slice(0, 120), now, id, req.user.id]
+    );
 
     if (result.changes === 0) {
       return res.status(404).json({ error: 'Conversation not found.' });
@@ -114,16 +110,14 @@ export async function renameConversation(req, res, next) {
 
 export async function deleteConversation(req, res, next) {
   try {
+    if (req.isGuest) {
+      return res.status(401).json({ error: 'Authentication required to delete saved conversations.' });
+    }
     const { id } = req.params;
-    const result = req.isGuest
-      ? await db.execute(
-          'DELETE FROM conversations WHERE id = ? AND guest_id = ? AND user_id IS NULL',
-          [id, req.guest.id]
-        )
-      : await db.execute('DELETE FROM conversations WHERE id = ? AND user_id = ?', [
-          id,
-          req.user.id,
-        ]);
+    const result = await db.execute('DELETE FROM conversations WHERE id = ? AND user_id = ?', [
+      id,
+      req.user.id,
+    ]);
     if (result.changes === 0) {
       return res.status(404).json({ error: 'Conversation not found.' });
     }
@@ -140,6 +134,7 @@ export async function sendChatMessage(req, res, next) {
       conversationId,
       message,
       attachments = [],
+      history = [],
       model: requestedModel,
       stream = settings.streamResponses,
     } = req.body || {};
@@ -155,7 +150,7 @@ export async function sendChatMessage(req, res, next) {
       });
     }
 
-    if (req.isGuest && Array.isArray(attachments) && attachments.length > 0) {
+    if (req.isGuest && !req.isLocalDevGuest && Array.isArray(attachments) && attachments.length > 0) {
       return res.status(401).json({
         error: 'Sign in or create a free account to attach files or images.',
         code: 'AUTH_REQUIRED',
@@ -163,7 +158,7 @@ export async function sendChatMessage(req, res, next) {
     }
 
     let guestQuota = null;
-    if (req.isGuest) {
+    if (req.isGuest && !req.isLocalDevGuest) {
       guestQuota = await consumeGuestQuota(req.guest.id);
       if (!guestQuota.allowed) {
         return res.status(429).json({
@@ -175,32 +170,8 @@ export async function sendChatMessage(req, res, next) {
     }
 
     const now = new Date().toISOString();
-    let convId = conversationId;
+    let convId = req.isGuest ? null : conversationId;
     let isNewConversation = false;
-
-    if (convId) {
-      const existing = req.isGuest
-        ? await db.queryOne(
-            'SELECT id FROM conversations WHERE id = ? AND guest_id = ? AND user_id IS NULL',
-            [convId, req.guest.id]
-          )
-        : await db.queryOne('SELECT id FROM conversations WHERE id = ? AND user_id = ?', [
-            convId,
-            req.user.id,
-          ]);
-      if (!existing) {
-        return res.status(404).json({ error: 'Conversation not found.' });
-      }
-    } else {
-      convId = crypto.randomUUID();
-      isNewConversation = true;
-      const title = buildTitleFromMessage(userText || attachments[0]?.name || 'Code Review');
-      await db.execute(
-        `INSERT INTO conversations (id, user_id, guest_id, title, mode, language_hint, model, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'chat', 'auto', ?, ?, ?)`,
-        [convId, req.user?.id || null, req.isGuest ? req.guest.id : null, title, model, now, now]
-      );
-    }
 
     const safeAttachments = Array.isArray(attachments)
       ? attachments.slice(0, 15).map((a) => {
@@ -221,35 +192,77 @@ export async function sendChatMessage(req, res, next) {
         })
       : [];
 
-    const userMessageId = crypto.randomUUID();
-    await db.execute(
-      `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
-       VALUES (?, ?, 'user', ?, ?, ?)`,
-      [
-        userMessageId,
-        convId,
-        userText,
-        safeAttachments.length > 0 ? JSON.stringify(safeAttachments) : null,
-        now,
-      ]
-    );
+    let historyRows = [];
 
-    await db.execute(
-      req.isGuest
-        ? 'UPDATE conversations SET updated_at = ?, model = ? WHERE id = ? AND guest_id = ? AND user_id IS NULL'
-        : 'UPDATE conversations SET updated_at = ?, model = ? WHERE id = ? AND user_id = ?',
-      [now, model, convId, req.isGuest ? req.guest.id : req.user.id]
-    );
+    if (req.isGuest) {
+      const priorTurns = Array.isArray(history)
+        ? history
+            .slice(-9)
+            .filter((item) => item && typeof item.content === 'string' && item.content.trim())
+            .map((item) => ({
+              id: crypto.randomUUID(),
+              role: item.role === 'assistant' ? 'assistant' : 'user',
+              content: String(item.content).slice(0, MAX_CHAT_MESSAGE_CHARS),
+              attachments_json: null,
+            }))
+        : [];
+      historyRows = [
+        ...priorTurns,
+        {
+          id: crypto.randomUUID(),
+          role: 'user',
+          content: userText,
+          attachments_json: null,
+        },
+      ];
+    } else {
+      if (convId) {
+        const existing = await db.queryOne(
+          'SELECT id FROM conversations WHERE id = ? AND user_id = ?',
+          [convId, req.user.id]
+        );
+        if (!existing) {
+          return res.status(404).json({ error: 'Conversation not found.' });
+        }
+      } else {
+        convId = crypto.randomUUID();
+        isNewConversation = true;
+        const title = buildTitleFromMessage(userText || attachments[0]?.name || 'Code Review');
+        await db.execute(
+          `INSERT INTO conversations (id, user_id, guest_id, title, mode, language_hint, model, created_at, updated_at)
+           VALUES (?, ?, NULL, ?, 'chat', 'auto', ?, ?, ?)`,
+          [convId, req.user.id, title, model, now, now]
+        );
+      }
 
-    const historyRowsDesc = await db.query(
-      `SELECT id, role, content, attachments_json
-       FROM messages
-       WHERE conversation_id = ?
-       ORDER BY created_at DESC
-       LIMIT 10`,
-      [convId]
-    );
-    const historyRows = [...historyRowsDesc].reverse();
+      const userMessageId = crypto.randomUUID();
+      await db.execute(
+        `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
+         VALUES (?, ?, 'user', ?, ?, ?)`,
+        [
+          userMessageId,
+          convId,
+          userText,
+          safeAttachments.length > 0 ? JSON.stringify(safeAttachments) : null,
+          now,
+        ]
+      );
+
+      await db.execute(
+        'UPDATE conversations SET updated_at = ?, model = ? WHERE id = ? AND user_id = ?',
+        [now, model, convId, req.user.id]
+      );
+
+      const historyRowsDesc = await db.query(
+        `SELECT id, role, content, attachments_json
+         FROM messages
+         WHERE conversation_id = ?
+         ORDER BY created_at DESC
+         LIMIT 10`,
+        [convId]
+      );
+      historyRows = [...historyRowsDesc].reverse();
+    }
 
     const taskRoute = routeTask({
       message: userText,
@@ -258,7 +271,7 @@ export async function sendChatMessage(req, res, next) {
     });
     const imageIntent = taskRoute.imageIntent;
 
-    if (req.isGuest && imageIntent.isImageRequest) {
+    if (req.isGuest && !req.isLocalDevGuest && imageIntent.isImageRequest) {
       return res.status(401).json({
         error: 'Sign in or create a free account to generate or edit images.',
         code: 'AUTH_REQUIRED',
@@ -266,23 +279,69 @@ export async function sendChatMessage(req, res, next) {
     }
 
     const buildImageCaption = (imgResult, lang) => {
-      const baseNote = imgResult.note ? `\n\n_${imgResult.note}_` : '';
       if (lang === 'tanglish') {
-        return `Image ready nanba! (${imgResult.width}x${imgResult.height})${baseNote}`;
+        return `Image ready nanba! (${imgResult.model})`;
       }
       if (lang === 'tamil') {
-        return `உங்கள் படம் உருவாக்கப்பட்டது (${imgResult.width}x${imgResult.height}).${baseNote}`;
+        return `உங்கள் படம் உருவாக்கப்பட்டது (${imgResult.model}).`;
       }
-      return `Generated image (${imgResult.width}x${imgResult.height}).${baseNote}`;
+      return `Generated image using \`${imgResult.model}\`.`;
     };
 
-    const readReferenceImageBase64 = () => {
+    const readReferenceImage = () => {
       const uploadedImg = safeAttachments.find((a) => a.type === 'uploaded-image' && a.filename);
       if (!uploadedImg) return null;
       const safeFile = path.basename(uploadedImg.filename);
       const fullPath = path.join(GENERATED_IMAGES_DIR, safeFile);
-      if (!fs.existsSync(fullPath)) return null;
-      return fs.readFileSync(fullPath).toString('base64');
+      markUploadImageActive(safeFile);
+      try {
+        if (!fs.existsSync(fullPath)) return null;
+        const buffer = fs.readFileSync(fullPath);
+        return {
+          buffer,
+          mimetype: uploadedImg.mimeType || (safeFile.endsWith('.png') ? 'image/png' : 'image/jpeg'),
+          size: buffer.length,
+        };
+      } finally {
+        unmarkUploadImageActive(safeFile);
+      }
+    };
+
+    const generateChatImageWithCloudflare = async ({ prompt, lang, signal, onStage }) => {
+      onStage?.('directing', 'Enhancing prompt with Gemini Art Director...');
+      const directed = await directImagePrompt({
+        prompt,
+        historyRows,
+        signal,
+      });
+      onStage?.(
+        'generating',
+        directed.enhanced
+          ? 'Generating image with enhanced prompt...'
+          : 'Generating image with FLUX.1 Schnell...'
+      );
+      const imgResult = await generateCloudflareImage({
+        prompt: directed.enhancedPrompt,
+        referenceImage: readReferenceImage(),
+        signal,
+      });
+      const ext = imgResult.mimeType === 'image/png' ? 'png' : 'jpg';
+      const imageAttachment = {
+        id: crypto.randomUUID(),
+        type: 'generated-image',
+        name: `gnanesh-ai-image-${Date.now()}.${ext}`,
+        dataUrl: imgResult.dataUrl,
+        url: imgResult.dataUrl,
+        mimeType: imgResult.mimeType,
+        model: imgResult.model,
+        prompt: directed.originalPrompt,
+        enhancedPrompt: directed.enhancedPrompt,
+        promptEnhanced: directed.enhanced,
+      };
+      return {
+        imageAttachment,
+        caption: buildImageCaption(imgResult, lang),
+      };
     };
 
     const compactElementorBlob = (rawText) => {
@@ -370,6 +429,7 @@ export async function sendChatMessage(req, res, next) {
     ];
 
     const recordGeneratedImageOwner = async (filename) => {
+      if (req.isGuest || !req.user?.id) return;
       const mimeType = filename.endsWith('.png') ? 'image/png' : 'image/jpeg';
       await db.execute(
         `INSERT INTO generated_images (filename, user_id, mime_type, created_at)
@@ -381,38 +441,13 @@ export async function sendChatMessage(req, res, next) {
 
     if (imageIntent.isImageRequest && !stream) {
       const detectedLang = detectLatestMessageLanguage(userText);
-      const imagePrompt = await buildImagePromptFromContext({
-        ollamaUrl: settings.ollamaUrl,
-        model,
-        historyRows,
-        latestMessage: userText,
-        isEdit: imageIntent.isEdit,
+
+      const { imageAttachment, caption } = await generateChatImageWithCloudflare({
+        prompt: userText,
+        lang: detectedLang,
       });
 
-      const imgResult = await generateImage({
-        prompt: imagePrompt,
-        width: imageIntent.width,
-        height: imageIntent.height,
-        referenceImageBase64: readReferenceImageBase64(),
-        imageProvider: settings.imageProvider,
-        localSdUrl: settings.localSdUrl,
-      });
-
-      await recordGeneratedImageOwner(imgResult.filename);
-
-      const imageAttachment = {
-        id: crypto.randomUUID(),
-        type: 'generated-image',
-        name: imgResult.filename,
-        url: imgResult.url,
-        prompt: imgResult.prompt,
-        width: imgResult.width,
-        height: imgResult.height,
-        provider: imgResult.provider,
-        edited: imgResult.edited,
-      };
-
-      let assistantText = buildImageCaption(imgResult, detectedLang);
+      let assistantText = caption;
       if (imageIntent.isBoth) {
         const codeReply = await completeAIChat({
           ollamaUrl: settings.ollamaUrl,
@@ -424,21 +459,24 @@ export async function sendChatMessage(req, res, next) {
       }
 
       const assistantMessageId = crypto.randomUUID();
-      await db.execute(
-        `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
-         VALUES (?, ?, 'assistant', ?, ?, ?)`,
-        [
-          assistantMessageId,
-          convId,
-          assistantText,
-          JSON.stringify([imageAttachment]),
-          new Date().toISOString(),
-        ]
-      );
+      if (!req.isGuest && convId) {
+        await db.execute(
+          `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
+           VALUES (?, ?, 'assistant', ?, ?, ?)`,
+          [
+            assistantMessageId,
+            convId,
+            assistantText,
+            JSON.stringify([imageAttachment]),
+            new Date().toISOString(),
+          ]
+        );
+      }
 
       return res.json({
         conversationId: convId,
         isNewConversation,
+        guest: guestQuota,
         message: {
           id: assistantMessageId,
           role: 'assistant',
@@ -509,17 +547,19 @@ export async function sendChatMessage(req, res, next) {
       }
 
       const assistantMessageId = crypto.randomUUID();
-      await db.execute(
-        `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
-         VALUES (?, ?, 'assistant', ?, ?, ?)`,
-        [
-          assistantMessageId,
-          convId,
-          assistantText,
-          urlAttachments.length ? JSON.stringify(urlAttachments) : null,
-          new Date().toISOString(),
-        ]
-      );
+      if (!req.isGuest && convId) {
+        await db.execute(
+          `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
+           VALUES (?, ?, 'assistant', ?, ?, ?)`,
+          [
+            assistantMessageId,
+            convId,
+            assistantText,
+            urlAttachments.length ? JSON.stringify(urlAttachments) : null,
+            new Date().toISOString(),
+          ]
+        );
+      }
 
       return res.json({
         conversationId: convId,
@@ -553,7 +593,13 @@ export async function sendChatMessage(req, res, next) {
       res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
     };
 
-    sendEvent('meta', { conversationId: convId, isNewConversation, model, guest: guestQuota });
+    sendEvent('meta', {
+      conversationId: convId,
+      isNewConversation,
+      model,
+      guest: guestQuota,
+      isGuest: Boolean(req.isGuest),
+    });
 
     try {
       if (imageIntent.isImageRequest) {
@@ -563,46 +609,16 @@ export async function sendChatMessage(req, res, next) {
           message: 'Understanding your image request...',
         });
 
-        const imagePrompt = await buildImagePromptFromContext({
-          ollamaUrl: settings.ollamaUrl,
-          model,
-          historyRows,
-          latestMessage: userText,
-          isEdit: imageIntent.isEdit,
-        });
-
-        sendEvent('image_status', {
-          status: 'generating',
-          message: 'Generating image...',
-        });
-
-        const imgResult = await generateImage({
-          prompt: imagePrompt,
-          width: imageIntent.width,
-          height: imageIntent.height,
-          referenceImageBase64: readReferenceImageBase64(),
-          imageProvider: settings.imageProvider,
-          localSdUrl: settings.localSdUrl,
+        const { imageAttachment, caption } = await generateChatImageWithCloudflare({
+          prompt: userText,
+          lang: detectedLang,
           signal: abortController.signal,
+          onStage: (status, message) => sendEvent('image_status', { status, message }),
         });
-
-        await recordGeneratedImageOwner(imgResult.filename);
-
-        const imageAttachment = {
-          id: crypto.randomUUID(),
-          type: 'generated-image',
-          name: imgResult.filename,
-          url: imgResult.url,
-          prompt: imgResult.prompt,
-          width: imgResult.width,
-          height: imgResult.height,
-          provider: imgResult.provider,
-          edited: imgResult.edited,
-        };
 
         sendEvent('image', { image: imageAttachment });
 
-        let assistantText = buildImageCaption(imgResult, detectedLang);
+        let assistantText = caption;
         sendEvent('token', { token: assistantText });
 
         if (imageIntent.isBoth) {
@@ -619,21 +635,24 @@ export async function sendChatMessage(req, res, next) {
         }
 
         const assistantMessageId = crypto.randomUUID();
-        await db.execute(
-          `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
-           VALUES (?, ?, 'assistant', ?, ?, ?)`,
-          [
-            assistantMessageId,
-            convId,
-            assistantText,
-            JSON.stringify([imageAttachment]),
-            new Date().toISOString(),
-          ]
-        );
+        if (!req.isGuest && convId) {
+          await db.execute(
+            `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
+             VALUES (?, ?, 'assistant', ?, ?, ?)`,
+            [
+              assistantMessageId,
+              convId,
+              assistantText,
+              JSON.stringify([imageAttachment]),
+              new Date().toISOString(),
+            ]
+          );
+        }
 
         sendEvent('done', {
           conversationId: convId,
           messageId: assistantMessageId,
+          guest: guestQuota,
         });
         res.end();
         return;
@@ -716,17 +735,19 @@ export async function sendChatMessage(req, res, next) {
       }
 
       const assistantMessageId = crypto.randomUUID();
-      await db.execute(
-        `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
-         VALUES (?, ?, 'assistant', ?, ?, ?)`,
-        [
-          assistantMessageId,
-          convId,
-          assistantText,
-          urlAttachments.length ? JSON.stringify(urlAttachments) : null,
-          new Date().toISOString(),
-        ]
-      );
+      if (!req.isGuest && convId) {
+        await db.execute(
+          `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
+           VALUES (?, ?, 'assistant', ?, ?, ?)`,
+          [
+            assistantMessageId,
+            convId,
+            assistantText,
+            urlAttachments.length ? JSON.stringify(urlAttachments) : null,
+            new Date().toISOString(),
+          ]
+        );
+      }
 
       sendEvent('done', {
         conversationId: convId,

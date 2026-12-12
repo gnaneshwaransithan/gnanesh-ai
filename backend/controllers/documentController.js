@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import db, { getAllSettings } from '../database/db.js';
+import { safeJsonParse } from './projectController.js';
 import { parseUploadedDocument } from '../services/documentParser.js';
 import { runDocumentAi } from '../services/documentAiService.js';
 import {
@@ -78,7 +79,7 @@ export async function listDocuments(req, res, next) {
       filename: r.filename,
       fileType: r.file_type,
       sizeBytes: r.size_bytes,
-      metadata: r.metadata_json ? JSON.parse(r.metadata_json) : {},
+      metadata: safeJsonParse(r.metadata_json, {}, `documents:${r.id}`),
       preview: r.preview || '',
       createdAt: r.created_at,
     }));
@@ -107,7 +108,7 @@ export async function getDocument(req, res, next) {
         fileType: row.file_type,
         sizeBytes: row.size_bytes,
         extractedText: row.extracted_text,
-        metadata: row.metadata_json ? JSON.parse(row.metadata_json) : {},
+        metadata: safeJsonParse(row.metadata_json, {}, `document:${row.id}`),
         createdAt: row.created_at,
       },
     });
@@ -156,7 +157,7 @@ export async function askDocument(req, res, next) {
       return res.status(404).json({ error: 'Document not found.' });
     }
 
-    const metaA = docA.metadata_json ? JSON.parse(docA.metadata_json) : {};
+    const metaA = safeJsonParse(docA.metadata_json, {}, `askDocument:${docA.id}`);
     if (metaA.isScannedPdf && !docA.extracted_text) {
       return res.status(400).json({
         error:
@@ -339,7 +340,7 @@ export async function listGeneratedDocuments(req, res, next) {
       format: r.format,
       template: r.template,
       sizeBytes: r.size_bytes,
-      contentJson: JSON.parse(r.content_json),
+      contentJson: safeJsonParse(r.content_json, null, `generated_documents:${r.id}`),
       downloadUrl: `/api/documents/generated/${r.id}/download`,
       createdAt: r.created_at,
     }));
@@ -370,7 +371,10 @@ export async function downloadGeneratedDocument(req, res, next) {
       if (!row.content_json) {
         return res.status(404).json({ error: 'Generated file is no longer on disk.' });
       }
-      const parsedContent = JSON.parse(row.content_json);
+      const parsedContent = safeJsonParse(row.content_json, null, `downloadGeneratedDocument:${row.id}`);
+      if (!parsedContent) {
+        return res.status(404).json({ error: 'Generated document content is unavailable.' });
+      }
       const recovered = await renderAndSaveDocument({
         contentJson: parsedContent,
         format: row.format,

@@ -165,7 +165,7 @@ select:focus {
   display: none;
 }
 
-.sidebar-close-btn {
+.sidebar-header .sidebar-close-btn {
   display: none;
   padding: 6px;
   min-width: 36px;
@@ -293,13 +293,14 @@ select:focus {
 }
 
 .conversation-item:hover {
-  background: rgba(255, 255, 255, 0.06);
-  color: #FFFFFF;
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .conversation-item.active {
   background: var(--bg-sidebar-elevated);
-  color: #FFFFFF;
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 .conversation-title {
@@ -322,8 +323,8 @@ select:focus {
 }
 
 .conversation-delete:hover {
-  color: #FCA5A5;
-  background: rgba(239, 68, 68, 0.16);
+  color: var(--error);
+  background: var(--error-bg);
 }
 
 .sidebar-footer {
@@ -609,13 +610,13 @@ select:focus {
   border-radius: 18px;
   padding: 0 36px;
   min-height: 0;
-  background: linear-gradient(115deg, #8B5CF6 0%, #6366F1 36%, #00D2FF 72%, #EC4899 100%);
+  background: #070D1F url('/hero-banner-bg.jpg?v=2') center / cover no-repeat;
   color: #FFFFFF;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 20px;
-  box-shadow: 0 12px 32px rgba(99, 102, 241, 0.24);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.28);
 }
 
 .hero-robot-img {
@@ -1386,7 +1387,17 @@ select:focus {
   }
 }
 
+.image-studio-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
 @media (max-width: 860px) {
+  .image-studio-grid {
+    grid-template-columns: 1fr;
+  }
   .app-shell {
     padding: 0;
     gap: 0;
@@ -1416,7 +1427,7 @@ select:focus {
     backdrop-filter: blur(2px);
   }
 
-  .sidebar-close-btn {
+  .sidebar-header .sidebar-close-btn {
     display: inline-flex;
   }
 

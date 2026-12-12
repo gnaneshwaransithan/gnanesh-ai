@@ -43,11 +43,18 @@ export default function AuthModal({
           : await api.auth.login({ email, password });
 
       if (data?.user) {
-        onAuthenticated(data.user, data.guestChatCount || 0);
+        onAuthenticated(data.user);
         onClose();
       }
     } catch (err) {
-      setError(err.message || 'Authentication failed.');
+      const msg = err.message || 'Authentication failed.';
+      if (msg.includes('DATABASE_URL')) {
+        setError(
+          'Email accounts require PostgreSQL DATABASE_URL in backend/.env. You can close this dialog and continue using all local features as a guest without signing in.'
+        );
+      } else {
+        setError(msg);
+      }
     } finally {
       setLoading(false);
     }
@@ -79,7 +86,7 @@ export default function AuthModal({
           maxHeight: '90dvh',
           overflowY: 'auto',
           padding: 24,
-          background: 'var(--bg-sidebar)',
+          background: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
           position: 'relative',
         }}

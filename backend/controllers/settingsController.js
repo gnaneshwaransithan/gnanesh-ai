@@ -65,7 +65,7 @@ export async function testOllamaConnection(req, res, next) {
         ? req.body.ollamaUrl.trim()
         : settings.ollamaUrl;
     const model = req.body?.defaultModel?.trim() || settings.defaultModel;
-    const result = await checkOllamaHealth(url, model);
+    const result = await checkOllamaHealth(url, model, { bypassCache: true });
     res.json(result);
   } catch (err) {
     next(err);

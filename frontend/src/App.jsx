@@ -1,17 +1,22 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { Bell, Loader2, Menu, Search } from 'lucide-react';
 import Sidebar from './components/Sidebar.jsx';
 import DashboardPage from './pages/DashboardPage.jsx';
-import ChatPage from './pages/ChatPage.jsx';
-import WorkspacePage from './pages/WorkspacePage.jsx';
-import ProjectsPage from './pages/ProjectsPage.jsx';
-import SettingsPage from './pages/SettingsPage.jsx';
-import DocumentStudioPage from './pages/DocumentStudioPage.jsx';
-import WebsiteAuditorPage from './pages/WebsiteAuditorPage.jsx';
-import LanguageWritingPage from './pages/LanguageWritingPage.jsx';
-import ProductComparisonPage from './pages/ProductComparisonPage.jsx';
 import AuthModal from './components/AuthModal.jsx';
 import { api } from './services/api.js';
+
+const ChatPage = lazy(() => import('./pages/ChatPage.jsx'));
+const WorkspacePage = lazy(() => import('./pages/WorkspacePage.jsx'));
+const ProjectsPage = lazy(() => import('./pages/ProjectsPage.jsx'));
+const SettingsPage = lazy(() => import('./pages/SettingsPage.jsx'));
+const DocumentStudioPage = lazy(() => import('./pages/DocumentStudioPage.jsx'));
+const ImageStudioPage = lazy(() => import('./pages/ImageStudioPage.jsx'));
+const WebsiteAuditorPage = lazy(() => import('./pages/WebsiteAuditorPage.jsx'));
+const LanguageWritingPage = lazy(() => import('./pages/LanguageWritingPage.jsx'));
+const ProductComparisonPage = lazy(() => import('./pages/ProductComparisonPage.jsx'));
+const VoiceChatPage = lazy(() => import('./pages/VoiceChatPage.jsx'));
+const ImageToolsStudioPage = lazy(() => import('./pages/ImageToolsStudioPage.jsx'));
+const RemindersPage = lazy(() => import('./pages/RemindersPage.jsx'));
 
 const INITIAL_WORKSPACE_FILES = [
   {
@@ -32,12 +37,12 @@ function calculateTotal(items) {
 
 export default function App() {
   const [user, setUser] = useState(null);
+  const [localDevUnlocked, setLocalDevUnlocked] = useState(false);
   const [guestQuota, setGuestQuota] = useState(null);
   const [googleEnabled, setGoogleEnabled] = useState(false);
   const [authChecking, setAuthChecking] = useState(true);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalReason, setAuthModalReason] = useState('');
-  const [pendingGuestClaim, setPendingGuestClaim] = useState(0);
   const [authBannerError, setAuthBannerError] = useState('');
   const [activePage, setActivePage] = useState('dashboard');
   const [theme, setTheme] = useState('light');
@@ -57,6 +62,9 @@ export default function App() {
   const [workspaceFiles, setWorkspaceFiles] = useState(INITIAL_WORKSPACE_FILES);
   const [activeFileId, setActiveFileId] = useState('starter-1');
   const [projects, setProjects] = useState([]);
+  const [dueReminders, setDueReminders] = useState([]);
+  const [reminderScheduleTick, setReminderScheduleTick] = useState(0);
+  const nextReminderTimerRef = useRef(null);
 
   const loadHealth = useCallback(async () => {
     try {
@@ -98,20 +106,23 @@ export default function App() {
     }
   }, []);
 
+  const allowLocalUnauthed = import.meta.env.DEV && localDevUnlocked;
+
   const refreshSession = useCallback(async () => {
     try {
       const data = await api.auth.session();
       setGoogleEnabled(Boolean(data?.googleEnabled));
+      setLocalDevUnlocked(Boolean(data?.localDevUnlocked));
       if (data?.authenticated && data?.user) {
         setUser(data.user);
         setGuestQuota(null);
-        setPendingGuestClaim(data.guestChatCount || 0);
       } else {
         setUser(null);
         setGuestQuota(data?.guest || null);
       }
     } catch {
       setUser(null);
+      setLocalDevUnlocked(false);
     } finally {
       setAuthChecking(false);
     }
@@ -131,12 +142,117 @@ export default function App() {
 
   useEffect(() => {
     loadHealth();
-    loadConversations();
+  }, [loadHealth]);
+
+  useEffect(() => {
+    if (authChecking) return;
     if (user) {
+      loadConversations();
       loadSettings();
       loadProjects();
+    } else if (allowLocalUnauthed) {
+      loadSettings();
     }
-  }, [user, loadHealth, loadSettings, loadConversations, loadProjects]);
+  }, [authChecking, user, allowLocalUnauthed, loadSettings, loadConversations, loadProjects]);
+
+  useEffect(() => {
+    if (!authChecking && !user && allowLocalUnauthed && activePage === 'projects') {
+      loadProjects();
+    }
+  }, [authChecking, user, allowLocalUnauthed, activePage, loadProjects]);
+
+  useEffect(() => {
+    if (authChecking || (!user && !allowLocalUnauthed)) return undefined;
+    let cancelled = false;
+
+    const triggerNotifications = (dueList) => {
+      if (!dueList.length) return;
+      setDueReminders((prev) => {
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...dueList.filter((d) => !seen.has(d.id))];
+      });
+
+      if (typeof Notification === 'undefined') return;
+      if (Notification.permission === 'granted') {
+        for (const d of dueList) {
+          try {
+            const timeLabel = d.due_at ? new Date(d.due_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+            const notif = new Notification('Gnanesh AI Reminder', {
+              body: timeLabel ? `${d.title} (Scheduled: ${timeLabel})` : d.title,
+              tag: `gnanesh-reminder-${d.id}-${d.due_at}`,
+            });
+            notif.onclick = () => {
+              try {
+                window.focus();
+                setActivePage('reminders');
+                notif.close();
+              } catch {
+                // ignore focus error
+              }
+            };
+          } catch (err) {
+            console.error('[Reminder Notification Error]', err);
+          }
+        }
+      }
+    };
+
+    const scheduleNextTimer = async () => {
+      if (nextReminderTimerRef.current) {
+        clearTimeout(nextReminderTimerRef.current);
+        nextReminderTimerRef.current = null;
+      }
+      try {
+        const listRes = await api.reminders.list();
+        if (cancelled) return;
+        const pending = (listRes?.reminders || []).filter((r) => r.status === 'pending');
+        if (pending.length === 0) return;
+
+        const nowMs = Date.now();
+        const nextDueMs = Math.min(...pending.map((r) => new Date(r.due_at).getTime()).filter(Number.isFinite));
+        const delayMs = Math.max(250, Math.min(2147483647, nextDueMs - nowMs));
+        nextReminderTimerRef.current = setTimeout(() => {
+          pollDue();
+        }, delayMs);
+      } catch (err) {
+        console.error('[Reminder Schedule Error]', err);
+      }
+    };
+
+    const pollDue = async () => {
+      try {
+        const res = await api.reminders.checkDue();
+        if (cancelled) return;
+        const due = Array.isArray(res?.due) ? res.due : [];
+        if (due.length > 0) {
+          triggerNotifications(due);
+        }
+        await scheduleNextTimer();
+      } catch (err) {
+        console.error('[Reminder Poll Error]', err);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' || document.visibilityState === 'hidden') {
+        pollDue();
+      }
+    };
+
+    pollDue();
+    const intervalId = setInterval(pollDue, 15000);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (nextReminderTimerRef.current) {
+        clearTimeout(nextReminderTimerRef.current);
+        nextReminderTimerRef.current = null;
+      }
+    };
+  }, [authChecking, user, allowLocalUnauthed, reminderScheduleTick]);
 
   const handleLogout = async () => {
     try {
@@ -145,34 +261,26 @@ export default function App() {
       // ignore
     } finally {
       setUser(null);
+      setConversations([]);
       setProjects([]);
       setMessages([]);
       setActiveConversationId(null);
-      setPendingGuestClaim(0);
       setActivePage('chat');
-      refreshSession();
+      await refreshSession();
     }
   };
 
-  const handleAuthenticated = (authedUser, guestChatCount = 0) => {
+  const handleAuthenticated = (authedUser) => {
     setUser(authedUser);
     setGuestQuota(null);
-    setPendingGuestClaim(guestChatCount);
     setAuthBannerError('');
-  };
-
-  const handleClaimGuestChats = async () => {
-    try {
-      await api.auth.claimGuest();
-      setPendingGuestClaim(0);
-      loadConversations();
-    } catch (err) {
-      setAuthBannerError(err.message);
-    }
+    setConversations([]);
+    setActiveConversationId(null);
+    setMessages([]);
   };
 
   const handleNavigate = (page) => {
-    if (!user && page !== 'chat' && page !== 'dashboard') {
+    if (!user && !allowLocalUnauthed && page !== 'chat' && page !== 'dashboard' && page !== 'voice') {
       setAuthModalReason(
         'Sign in or create a free account to unlock Coding Workspace, Document Studio, Saved Projects, and Settings.'
       );
@@ -206,9 +314,14 @@ export default function App() {
       ['chat', 'chat', 'ai chat'],
       ['workspace', 'workspace', 'coding', 'code'],
       ['documents', 'document', 'pdf', 'docx'],
+      ['images', 'image', 'photo', 'picture', 'draw', 'studio'],
       ['auditor', 'auditor', 'audit', 'seo'],
       ['writing', 'writing', 'translate', 'grammar', 'email'],
       ['prices', 'price', 'product', 'compare'],
+      ['voice', 'voice', 'speak', 'mic'],
+      ['compare', 'image-tools', 'compress', 'resize', 'watermark', 'background', 'crop'],
+      ['documents', 'document', 'pdf', 'docx', 'zip', 'merge', 'split'],
+      ['reminders', 'reminder', 'alarm', 'schedule'],
       ['projects', 'project', 'saved'],
       ['settings', 'setting', 'ollama', 'config'],
     ];
@@ -248,8 +361,11 @@ export default function App() {
   };
 
   const handleConversationCreated = (newId) => {
+    if (!newId) return;
     setActiveConversationId(newId);
-    loadConversations();
+    if (user) {
+      loadConversations();
+    }
   };
 
   const handleOpenProject = (proj) => {
@@ -283,9 +399,11 @@ export default function App() {
       : [selectedModel || 'qwen2.5-coder:3b'];
 
   const pageTitles = {
+    dashboard: 'Dashboard',
     chat: 'AI Chat Assistant',
     workspace: 'Advanced Coding Workspace',
     documents: 'Document Studio',
+    images: 'Image Studio',
     auditor: 'Website Auditor',
     writing: 'Language & Writing',
     prices: 'Product Price Comparison',
@@ -316,6 +434,7 @@ export default function App() {
     <div className="app-shell">
       <Sidebar
         user={user}
+        hideLocks={allowLocalUnauthed}
         guestQuota={guestQuota}
         onOpenAuth={() => {
           setAuthModalReason('');
@@ -384,7 +503,7 @@ export default function App() {
               value={selectedModel}
               onChange={(e) => setSelectedModel(e.target.value)}
               aria-label="Active AI model"
-              title="Select local Ollama model"
+              title="Select active AI model"
             >
               {modelChoices.map((m) => (
                 <option key={m} value={m}>
@@ -448,99 +567,117 @@ export default function App() {
           </div>
         )}
 
-        {user && pendingGuestClaim > 0 && (
-          <div style={{ padding: '8px 18px 0' }}>
-            <div className="alert alert-success" style={{ justifyContent: 'space-between' }}>
-              <span>
-                You have {pendingGuestClaim} guest conversation(s) from before signing in. Transfer
-                them to your account?
-              </span>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button type="button" className="btn-primary" onClick={handleClaimGuestChats}>
-                  Transfer Chats
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() => setPendingGuestClaim(0)}
-                >
-                  Dismiss
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
         {activePage === 'dashboard' && (
           <DashboardPage
             onNavigate={handleNavigate}
             projectsCount={projects.length}
             conversationsCount={conversations.length}
-            isLocalGuest={false}
+            isLocalGuest={!user && allowLocalUnauthed}
           />
         )}
 
-        {activePage === 'chat' && (
-          <ChatPage
-            isGuest={!user}
-            guestQuota={guestQuota}
-            onGuestQuotaUpdate={(q) => setGuestQuota(q)}
-            onRequireAuth={(reason) => {
-              setAuthModalReason(reason || '');
-              setAuthModalOpen(true);
-            }}
-            conversationId={activeConversationId}
-            messages={messages}
-            setMessages={setMessages}
-            selectedModel={selectedModel}
-            responseLanguage={responseLanguage}
-            onConversationCreated={handleConversationCreated}
-            ollamaConnected={health?.aiConnected ?? health?.ollama?.connected ?? true}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 10,
+                minHeight: 260,
+                color: 'var(--text-secondary)',
+                fontSize: 13.5,
+              }}
+            >
+              <Loader2 size={18} className="spin" />
+              <span>Loading section...</span>
+            </div>
+          }
+        >
+          {activePage === 'chat' && (
+            <ChatPage
+              isGuest={!user}
+              allowLocalUnauthed={allowLocalUnauthed}
+              guestQuota={guestQuota}
+              onGuestQuotaUpdate={(q) => setGuestQuota(q)}
+              onRequireAuth={(reason) => {
+                setAuthModalReason(reason || '');
+                setAuthModalOpen(true);
+              }}
+              conversationId={activeConversationId}
+              messages={messages}
+              setMessages={setMessages}
+              selectedModel={selectedModel}
+              responseLanguage={responseLanguage}
+              onConversationCreated={handleConversationCreated}
+              ollamaConnected={health?.aiConnected ?? health?.ollama?.connected ?? true}
+            />
+          )}
 
-        {activePage === 'workspace' && (
-          <WorkspacePage
-            files={workspaceFiles}
-            setFiles={setWorkspaceFiles}
-            activeFileId={activeFileId}
-            setActiveFileId={setActiveFileId}
-            selectedModel={selectedModel}
-            responseLanguage={responseLanguage}
-            onProjectSaved={loadProjects}
-          />
-        )}
+          {activePage === 'workspace' && (
+            <WorkspacePage
+              files={workspaceFiles}
+              setFiles={setWorkspaceFiles}
+              activeFileId={activeFileId}
+              setActiveFileId={setActiveFileId}
+              selectedModel={selectedModel}
+              responseLanguage={responseLanguage}
+              onProjectSaved={loadProjects}
+            />
+          )}
 
-        {activePage === 'projects' && (
-          <ProjectsPage
-            projects={projects}
-            onOpenProject={handleOpenProject}
-            onDeleteProject={handleDeleteProject}
-          />
-        )}
+          {activePage === 'projects' && (
+            <ProjectsPage
+              projects={projects}
+              onOpenProject={handleOpenProject}
+              onDeleteProject={handleDeleteProject}
+            />
+          )}
 
-        {activePage === 'documents' && (
-          <DocumentStudioPage selectedModel={selectedModel} />
-        )}
+          {activePage === 'documents' && (
+            <DocumentStudioPage selectedModel={selectedModel} />
+          )}
 
-        {activePage === 'auditor' && <WebsiteAuditorPage />}
+          {activePage === 'images' && <ImageStudioPage />}
 
-        {activePage === 'writing' && <LanguageWritingPage />}
+          {activePage === 'auditor' && <WebsiteAuditorPage />}
 
-        {activePage === 'prices' && <ProductComparisonPage />}
+          {activePage === 'writing' && <LanguageWritingPage />}
 
-        {activePage === 'settings' && (
-          <SettingsPage
-            settings={settings}
-            availableModels={availableModels}
-            onSettingsUpdated={(updated) => {
-              setSettings(updated);
-              setSelectedModel(updated.defaultModel);
-              setResponseLanguage(updated.responseLanguage);
-              loadHealth();
-            }}
-          />
-        )}
+          {activePage === 'prices' && <ProductComparisonPage />}
+
+          {activePage === 'voice' && (
+            <VoiceChatPage
+              selectedModel={selectedModel}
+              responseLanguage={responseLanguage}
+            />
+          )}
+
+          {activePage === 'compare' && <ImageToolsStudioPage />}
+
+          {activePage === 'reminders' && (
+            <RemindersPage
+              dueAlerts={dueReminders}
+              onRemindersChanged={() => setReminderScheduleTick((t) => t + 1)}
+              onCompleteDueAlert={(id) =>
+                setDueReminders((prev) => prev.filter((x) => x.id !== id))
+              }
+            />
+          )}
+
+          {activePage === 'settings' && (
+            <SettingsPage
+              settings={settings}
+              availableModels={availableModels}
+              onSettingsUpdated={(updated) => {
+                setSettings(updated);
+                setSelectedModel(updated.defaultModel);
+                setResponseLanguage(updated.responseLanguage);
+                loadHealth();
+              }}
+            />
+          )}
+        </Suspense>
       </main>
 
       <AuthModal

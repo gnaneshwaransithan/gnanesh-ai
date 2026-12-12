@@ -50,14 +50,16 @@ export default function AuthPage({ onAuthenticated }) {
           width: '100%',
           maxWidth: 400,
           padding: 28,
-          background: 'var(--bg-sidebar)',
+          background: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 20 }}>
-          <GnaneshLogo size={36} />
+          <GnaneshLogo size={40} />
           <div>
-            <div style={{ fontSize: 18, fontWeight: 600 }}>Gnanesh AI</div>
+            <div style={{ fontSize: 18, fontWeight: 700 }}>
+              Gnanesh <span className="brand-title-ai">AI</span>
+            </div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
               Your Personal AI Assistant
             </div>

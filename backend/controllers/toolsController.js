@@ -7,7 +7,13 @@ import {
   resolveOllamaFallbackModel,
 } from '../services/aiService.js';
 import { completeOllamaChat } from '../services/ollamaService.js';
-import { compareProductPrices } from '../services/productComparisonService.js';
+import {
+  compareProductPrices,
+  listTrackedProducts,
+  syncTrackedProductCheck,
+  trackProduct,
+  untrackProduct,
+} from '../services/productComparisonService.js';
 import { runWebsiteAudit } from '../services/websiteAuditorService.js';
 
 async function runAiWithFallback({ settings, messages, temperature = 0.2 }) {
@@ -155,11 +161,22 @@ export async function compareProducts(req, res) {
     if (!query) {
       return res.status(400).json({ error: 'Product name, brand, or URL is required.' });
     }
-    if (query.length > 500) {
-      return res.status(400).json({ error: 'Query is too long.' });
+    if (query.length > 2000) {
+      return res.status(400).json({ error: 'Query is too long (max 2000 characters).' });
     }
 
     const comparison = await compareProductPrices(query);
+    const lowestOffer =
+      comparison.offers?.find((o) => o.isLowestVerified) ||
+      comparison.offers?.find((o) => o.currentPrice !== null) ||
+      null;
+    await syncTrackedProductCheck({
+      userId: req.user?.id || 'local-guest',
+      trackedId: req.body?.trackedId || null,
+      productKey: comparison.productKey,
+      lastCheckedAt: comparison.lastCheckedAt,
+      lowestPrice: lowestOffer?.currentPrice ?? null,
+    });
     let aiSummary = '';
     if (req.body?.includeAi !== false && comparison.offers.length > 0) {
       try {
@@ -193,5 +210,68 @@ export async function compareProducts(req, res) {
     return res.json({ comparison, aiSummary });
   } catch (err) {
     return res.status(422).json({ error: err.message || 'Product comparison failed.' });
+  }
+}
+
+export async function trackProductHandler(req, res) {
+  try {
+    const userId = req.user?.id || 'local-guest';
+    const {
+      productKey,
+      productTitle,
+      brand,
+      model,
+      variant,
+      image,
+      productUrl,
+      currentPrice,
+      currency,
+      targetPrice,
+      retailer,
+    } = req.body || {};
+
+    if (!productKey || !productTitle) {
+      return res.status(400).json({ error: 'productKey and productTitle are required.' });
+    }
+
+    const tracked = await trackProduct({
+      userId,
+      productKey,
+      productTitle,
+      brand,
+      model,
+      variant,
+      image,
+      productUrl,
+      currentPrice,
+      currency,
+      targetPrice,
+      retailer,
+    });
+    return res.json({ tracked });
+  } catch (err) {
+    return res.status(400).json({ error: err.message || 'Could not track product.' });
+  }
+}
+
+export async function listTrackedProductsHandler(req, res) {
+  try {
+    const userId = req.user?.id || 'local-guest';
+    const items = await listTrackedProducts(userId);
+    return res.json({ items });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Could not load tracked products.' });
+  }
+}
+
+export async function untrackProductHandler(req, res) {
+  try {
+    const userId = req.user?.id || 'local-guest';
+    const id = String(req.params?.id || '').trim();
+    if (!id) return res.status(400).json({ error: 'Tracked product ID is required.' });
+    const result = await untrackProduct(id, userId);
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Could not remove tracked product.' });
   }
 }

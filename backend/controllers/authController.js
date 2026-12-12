@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
-import db from '../database/db.js';
+import db, { isCentralPostgresConfigured } from '../database/db.js';
 import {
   AUTH_COOKIE_NAME,
   CSRF_COOKIE_NAME,
@@ -8,16 +8,15 @@ import {
   GOOGLE_CLIENT_ID,
   GOOGLE_CLIENT_SECRET,
   GOOGLE_REDIRECT_URI,
-  GUEST_COOKIE_NAME,
   NODE_ENV,
   OAUTH_STATE_COOKIE_NAME,
 } from '../config/constants.js';
 import {
   getAuthCookieOptions,
   getEffectiveJwtSecret,
-  getGuestCookieOptions,
   getOrCreateGuestSession,
   hashPassword,
+  isLocalDevAuthRelaxed,
   signAuthToken,
   verifyPassword,
 } from '../middleware/auth.js';
@@ -33,22 +32,6 @@ export function isGoogleOAuthEnabled() {
   return Boolean(id && secret);
 }
 
-async function countGuestConversationsFromCookie(req) {
-  const raw = req.cookies?.[GUEST_COOKIE_NAME];
-  if (!raw) return 0;
-  try {
-    const decoded = jwt.verify(raw, getEffectiveJwtSecret());
-    if (decoded?.type !== 'guest' || !decoded?.sub) return 0;
-    const row = await db.queryOne(
-      'SELECT COUNT(*) as c FROM conversations WHERE guest_id = ? AND user_id IS NULL',
-      [decoded.sub]
-    );
-    return Number(row?.c || 0);
-  } catch {
-    return 0;
-  }
-}
-
 export function getCsrf(req, res) {
   const existing = req.cookies?.[CSRF_COOKIE_NAME];
   const csrfToken = existing || issueCsrfToken(res);
@@ -62,7 +45,7 @@ export async function getSession(req, res, next) {
     const googleEnabled = isGoogleOAuthEnabled();
 
     const token = req.cookies?.[AUTH_COOKIE_NAME];
-    if (token) {
+    if (token && isCentralPostgresConfigured()) {
       try {
         const payload = jwt.verify(token, getEffectiveJwtSecret());
         const user = await db.queryOne(
@@ -70,11 +53,9 @@ export async function getSession(req, res, next) {
           [payload.sub]
         );
         if (user) {
-          const guestChatCount = await countGuestConversationsFromCookie(req);
           return res.json({
             authenticated: true,
             user,
-            guestChatCount,
             csrfToken,
             googleEnabled,
           });
@@ -87,6 +68,7 @@ export async function getSession(req, res, next) {
     const guest = await getOrCreateGuestSession(req, res);
     return res.json({
       authenticated: false,
+      localDevUnlocked: isLocalDevAuthRelaxed(),
       guest,
       csrfToken,
       googleEnabled,
@@ -136,9 +118,8 @@ export async function register(req, res, next) {
     const token = signAuthToken(user);
     res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
     const csrfToken = issueCsrfToken(res);
-    const guestChatCount = await countGuestConversationsFromCookie(req);
 
-    return res.status(201).json({ user, guestChatCount, csrfToken });
+    return res.status(201).json({ user, csrfToken });
   } catch (err) {
     return next(err);
   }
@@ -173,9 +154,8 @@ export async function login(req, res, next) {
     const token = signAuthToken(user);
     res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
     const csrfToken = issueCsrfToken(res);
-    const guestChatCount = await countGuestConversationsFromCookie(req);
 
-    return res.json({ user, guestChatCount, csrfToken });
+    return res.json({ user, csrfToken });
   } catch (err) {
     return next(err);
   }
@@ -193,45 +173,6 @@ export function me(req, res) {
   const existingCsrf = req.cookies?.[CSRF_COOKIE_NAME];
   const csrfToken = existingCsrf || issueCsrfToken(res);
   return res.json({ user: req.user, csrfToken });
-}
-
-export async function claimGuestData(req, res, next) {
-  try {
-    const rawGuest = req.cookies?.[GUEST_COOKIE_NAME];
-    if (!rawGuest) {
-      return res.json({ claimedCount: 0 });
-    }
-
-    let guestId = null;
-    try {
-      const decoded = jwt.verify(rawGuest, getEffectiveJwtSecret());
-      if (decoded?.type === 'guest' && decoded?.sub) {
-        guestId = decoded.sub;
-      }
-    } catch {
-      return res.status(400).json({ error: 'Invalid guest session.' });
-    }
-
-    if (!guestId) {
-      return res.json({ claimedCount: 0 });
-    }
-
-    let claimedCount = 0;
-    await db.transaction(async (tx) => {
-      const result = await tx.execute(
-        'UPDATE conversations SET user_id = ?, guest_id = NULL WHERE guest_id = ? AND user_id IS NULL',
-        [req.user.id, guestId]
-      );
-      claimedCount = result.changes;
-      await tx.execute('DELETE FROM guest_sessions WHERE id = ?', [guestId]);
-    });
-
-    const guestOpts = getGuestCookieOptions();
-    res.clearCookie(GUEST_COOKIE_NAME, { ...guestOpts, maxAge: undefined });
-    return res.json({ claimedCount });
-  } catch (err) {
-    return next(err);
-  }
 }
 
 export function googleAuthStart(_req, res) {

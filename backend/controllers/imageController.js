@@ -3,6 +3,16 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import db from '../database/db.js';
 import { GENERATED_IMAGES_DIR } from '../services/imageService.js';
+import {
+  markUploadImageActive,
+  unmarkUploadImageActive,
+} from '../services/imageCleanupService.js';
+import {
+  CLOUDFLARE_IMAGE_MODEL,
+  generateCloudflareImage,
+  validateCloudflareImageInput,
+} from '../services/cloudflareImageService.js';
+import { directImagePrompt } from '../services/imagePromptDirectorService.js';
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
 
@@ -20,13 +30,18 @@ export async function uploadChatImage(req, res, next) {
       file.mimetype === 'image/png' ? 'png' : file.mimetype === 'image/webp' ? 'webp' : 'jpg';
     const filename = `upload-${crypto.randomUUID()}.${ext}`;
     const filePath = path.join(GENERATED_IMAGES_DIR, filename);
-    fs.writeFileSync(filePath, file.buffer);
+    markUploadImageActive(filename);
+    try {
+      await fs.promises.writeFile(filePath, file.buffer);
 
-    await db.execute(
-      `INSERT INTO generated_images (filename, user_id, mime_type, created_at)
-       VALUES (?, ?, ?, ?)`,
-      [filename, req.user.id, file.mimetype, new Date().toISOString()]
-    );
+      await db.execute(
+        `INSERT INTO generated_images (filename, user_id, mime_type, created_at)
+         VALUES (?, ?, ?, ?)`,
+        [filename, req.user.id, file.mimetype, new Date().toISOString()]
+      );
+    } finally {
+      unmarkUploadImageActive(filename);
+    }
 
     return res.json({
       image: {
@@ -65,6 +80,51 @@ export async function serveGeneratedImage(req, res, next) {
 
     return res.sendFile(filePath);
   } catch (err) {
+    return next(err);
+  }
+}
+
+/**
+ * Generate an image using Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell).
+ * Does not persist generated images in the database.
+ */
+export async function generateCloudflareImageHandler(req, res, next) {
+  try {
+    const prompt = req.body?.prompt;
+    const referenceImage = req.file || null;
+
+    // Validate prompt & reference image upfront before calling Gemini or Cloudflare
+    const validated = validateCloudflareImageInput({ prompt, referenceImage });
+
+    const directed = await directImagePrompt({ prompt: validated.prompt });
+
+    const result = await generateCloudflareImage({
+      prompt: directed.enhancedPrompt,
+      referenceImage,
+    });
+
+    return res.json({
+      image: {
+        dataUrl: result.dataUrl,
+        mimeType: result.mimeType,
+        text: result.text,
+        model: result.model || CLOUDFLARE_IMAGE_MODEL,
+        prompt: directed.originalPrompt,
+        enhancedPrompt: directed.enhancedPrompt,
+        promptEnhanced: directed.enhanced,
+        directorModel: directed.directorModel,
+        usedReferenceImage: result.usedReferenceImage,
+      },
+    });
+  } catch (err) {
+    if (err.status) {
+      return res.status(err.status).json({
+        error: err.message,
+        code: err.code || 'CLOUDFLARE_IMAGE_ERROR',
+        requiresBilling: Boolean(err.requiresBilling),
+        retryAfterSeconds: err.retryAfterSeconds ?? null,
+      });
+    }
     return next(err);
   }
 }

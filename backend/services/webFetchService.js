@@ -730,7 +730,7 @@ export function extractContentFromHtml(html, finalUrl) {
 }
 
 export async function fetchRawHtmlSecure(rawUrl, signal, options = {}) {
-  const { maxBytes = 3 * 1024 * 1024, allowXml = false } = options;
+  const { maxBytes = 3 * 1024 * 1024, allowXml = false, allowJson = false } = options;
   let currentUrl = rawUrl;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
@@ -765,8 +765,9 @@ export async function fetchRawHtmlSecure(rawUrl, signal, options = {}) {
       contentType.includes('text/plain');
     const isXml =
       allowXml && (contentType.includes('application/xml') || contentType.includes('text/xml'));
+    const isJson = allowJson && contentType.includes('application/json');
 
-    if (!isHtmlOrText && !isXml) {
+    if (!isHtmlOrText && !isXml && !isJson) {
       throw new Error(
         `Unsupported content type "${contentType.split(';')[0]}" for webpage analysis.`
       );

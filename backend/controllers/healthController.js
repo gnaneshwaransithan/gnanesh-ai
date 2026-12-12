@@ -1,4 +1,4 @@
-import { getAllSettings } from '../database/db.js';
+import db, { getAllSettings } from '../database/db.js';
 import { getActiveProvider } from '../services/aiService.js';
 import { checkGeminiHealth } from '../services/geminiService.js';
 import { checkOllamaHealth } from '../services/ollamaService.js';
@@ -14,6 +14,7 @@ export async function getHealth(_req, res, next) {
       return res.json({
         status: 'ok',
         backend: true,
+        database: db.isPostgres ? 'postgresql' : 'sqlite',
         provider: 'gemini',
         aiConnected: gemini.connected,
         activeModel: process.env.GEMINI_MODEL || GEMINI_MODEL,
@@ -29,6 +30,7 @@ export async function getHealth(_req, res, next) {
     return res.json({
       status: 'ok',
       backend: true,
+      database: db.isPostgres ? 'postgresql' : 'sqlite',
       provider: 'ollama',
       aiConnected: ollama.connected,
       activeModel: settings.defaultModel,
