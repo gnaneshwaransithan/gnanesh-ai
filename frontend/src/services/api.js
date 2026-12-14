@@ -75,6 +75,12 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       }),
+    exchangeGoogleHandoff: (code) =>
+      request('/auth/google/exchange', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      }),
     logout: async () => {
       try {
         return await request('/auth/logout', {

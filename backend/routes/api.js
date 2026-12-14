@@ -6,6 +6,7 @@ import {
   getCsrf,
   getSession,
   googleAuthCallback,
+  googleAuthExchange,
   googleAuthStart,
   login,
   logout,
@@ -128,6 +129,7 @@ router.post('/auth/logout', logout);
 router.get('/auth/me', requireAuth, me);
 router.get('/auth/google', requireCentralPostgres, googleAuthStart);
 router.get('/auth/google/callback', requireCentralPostgres, googleAuthCallback);
+router.post('/auth/google/exchange', authRateLimiter, requireCentralPostgres, googleAuthExchange);
 
 // Chat & Conversation history (supports Guest Mode + Registered Users)
 router.post('/chat', requireAuthOrGuest, aiRateLimiter, limitConcurrentAi(2), sendChatMessage);

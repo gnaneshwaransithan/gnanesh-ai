@@ -65,6 +65,7 @@ export default function App() {
   const [dueReminders, setDueReminders] = useState([]);
   const [reminderScheduleTick, setReminderScheduleTick] = useState(0);
   const nextReminderTimerRef = useRef(null);
+  const oauthExchangeStartedRef = useRef(false);
 
   const loadHealth = useCallback(async () => {
     try {
@@ -130,14 +131,41 @@ export default function App() {
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const authParam = params.get('auth');
     const authErr = params.get('auth_error');
+    const handoffCode = params.get('code');
+
     if (authErr) {
       setAuthBannerError(authErr);
     }
-    if (params.has('auth') || params.has('auth_error')) {
+    if (params.has('auth') || params.has('auth_error') || params.has('code')) {
       window.history.replaceState({}, '', window.location.pathname);
     }
-    refreshSession();
+
+    if (authParam === 'google_handoff' && handoffCode) {
+      if (oauthExchangeStartedRef.current) return;
+      oauthExchangeStartedRef.current = true;
+      (async () => {
+        try {
+          const data = await api.auth.exchangeGoogleHandoff(handoffCode);
+          if (data?.authenticated && data?.user) {
+            setUser(data.user);
+            setGuestQuota(null);
+            setAuthBannerError('');
+            setActivePage('dashboard');
+          }
+          await refreshSession();
+        } catch (err) {
+          setAuthBannerError(err.message || 'Google sign-in failed. Please try again.');
+          await refreshSession();
+        }
+      })();
+      return;
+    }
+
+    if (!oauthExchangeStartedRef.current) {
+      refreshSession();
+    }
   }, [refreshSession]);
 
   useEffect(() => {

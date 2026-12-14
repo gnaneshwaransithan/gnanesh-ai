@@ -49,8 +49,13 @@ export function requireCsrf(req, res, next) {
     return res.status(403).json({ error: 'Request origin is not allowed.' });
   }
 
-  // Login and Register do not require a pre-existing CSRF token (protected by Origin + rate limit)
-  if (req.path === '/auth/login' || req.path === '/auth/register') {
+  // Login, Register, and Google OAuth handoff exchange do not require a pre-existing CSRF token
+  // (protected by strict Origin check, rate limit, and single-use hashed handoff code for exchange)
+  if (
+    req.path === '/auth/login' ||
+    req.path === '/auth/register' ||
+    req.path === '/auth/google/exchange'
+  ) {
     return next();
   }
 

@@ -26,6 +26,53 @@ function sanitizeEmail(email) {
   return String(email || '').trim().toLowerCase();
 }
 
+const OAUTH_HANDOFF_TTL_MS = 60 * 1000;
+const MAX_OAUTH_HANDOFFS = 1000;
+const oauthHandoffStore = new Map(); // sha256(code) -> { userId, expiresAt }
+
+function hashHandoffCode(code) {
+  return crypto.createHash('sha256').update(String(code)).digest('hex');
+}
+
+function pruneExpiredHandoffs(now = Date.now()) {
+  for (const [key, entry] of oauthHandoffStore.entries()) {
+    if (!entry || entry.expiresAt <= now) {
+      oauthHandoffStore.delete(key);
+    }
+  }
+}
+
+export function createOAuthHandoff(userId, ttlMs = OAUTH_HANDOFF_TTL_MS) {
+  const now = Date.now();
+  pruneExpiredHandoffs(now);
+  if (oauthHandoffStore.size >= MAX_OAUTH_HANDOFFS) {
+    const oldestKey = oauthHandoffStore.keys().next().value;
+    if (oldestKey) oauthHandoffStore.delete(oldestKey);
+  }
+  const code = crypto.randomBytes(32).toString('base64url');
+  const hash = hashHandoffCode(code);
+  oauthHandoffStore.set(hash, { userId, expiresAt: now + ttlMs });
+  return code;
+}
+
+export function consumeOAuthHandoff(code) {
+  if (typeof code !== 'string' || code.length < 32 || code.length > 128) {
+    return null;
+  }
+  const now = Date.now();
+  const hash = hashHandoffCode(code);
+  const entry = oauthHandoffStore.get(hash);
+  if (!entry) {
+    return null;
+  }
+  // Atomic single-use delete before checking expiry
+  oauthHandoffStore.delete(hash);
+  if (entry.expiresAt <= now) {
+    return null;
+  }
+  return entry.userId;
+}
+
 export function isGoogleOAuthEnabled() {
   const id = (process.env.GOOGLE_CLIENT_ID || GOOGLE_CLIENT_ID || '').trim();
   const secret = (process.env.GOOGLE_CLIENT_SECRET || GOOGLE_CLIENT_SECRET || '').trim();
@@ -313,12 +360,48 @@ export async function googleAuthCallback(req, res) {
       ]);
     }
 
-    const token = signAuthToken(user);
-    res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
-    issueCsrfToken(res);
-
-    return res.redirect(`${frontendUrl}/?auth=google_success`);
+    const handoffCode = createOAuthHandoff(user.id);
+    return res.redirect(
+      `${frontendUrl}/?auth=google_handoff&code=${encodeURIComponent(handoffCode)}`
+    );
   } catch {
     return redirectWithError('Google sign-in failed. Please try again.');
+  }
+}
+
+export async function googleAuthExchange(req, res, next) {
+  try {
+    const code = req.body?.code;
+    const userId = consumeOAuthHandoff(code);
+    if (!userId) {
+      return res.status(401).json({
+        error: 'Invalid or expired Google sign-in code. Please try again.',
+      });
+    }
+
+    const row = await db.queryOne(
+      'SELECT id, name, email, role, auth_provider, created_at FROM users WHERE id = ?',
+      [userId]
+    );
+    if (!row) {
+      return res.status(401).json({ error: 'Account not found.' });
+    }
+
+    const user = {
+      id: row.id,
+      name: row.name,
+      email: row.email,
+      role: row.role,
+      auth_provider: row.auth_provider || 'google',
+      created_at: row.created_at,
+    };
+
+    const token = signAuthToken(user);
+    res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
+    const csrfToken = issueCsrfToken(res);
+
+    return res.json({ authenticated: true, user, csrfToken });
+  } catch (err) {
+    return next(err);
   }
 }
