@@ -16,9 +16,9 @@ import {
   Mic,
   Moon,
   Plus,
-  RefreshCw,
   Settings,
   ShoppingBag,
+  SlidersHorizontal,
   Sun,
   Trash2,
   User,
@@ -95,12 +95,13 @@ export default function Sidebar({
       </div>
 
       <nav className="sidebar-nav" aria-label="Primary Navigation">
+        <div className="sidebar-nav-group-label">Core</div>
         <button
           type="button"
           className={`nav-item ${activePage === 'dashboard' ? 'active' : ''}`}
           onClick={() => handleNav('dashboard')}
         >
-          <Home size={16} />
+          <Home size={15} />
           <span>Dashboard</span>
         </button>
         <button
@@ -108,7 +109,7 @@ export default function Sidebar({
           className={`nav-item ${activePage === 'chat' ? 'active' : ''}`}
           onClick={() => handleNav('chat')}
         >
-          <MessageSquare size={16} />
+          <MessageSquare size={15} />
           <span>AI Chat</span>
         </button>
         <button
@@ -118,11 +119,13 @@ export default function Sidebar({
           style={{ justifyContent: 'space-between' }}
         >
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Code2 size={16} />
+            <Code2 size={15} />
             <span>Coding Workspace</span>
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
+
+        <div className="sidebar-nav-group-label">AI Studios</div>
         <button
           type="button"
           className={`nav-item ${activePage === 'documents' ? 'active' : ''}`}
@@ -130,7 +133,7 @@ export default function Sidebar({
           style={{ justifyContent: 'space-between' }}
         >
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <FileText size={16} />
+            <FileText size={15} />
             <span>Document Studio</span>
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
@@ -142,11 +145,37 @@ export default function Sidebar({
           style={{ justifyContent: 'space-between' }}
         >
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <ImageIcon size={16} />
+            <ImageIcon size={15} />
             <span>Image Studio</span>
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'compare' ? 'active' : ''}`}
+          onClick={() => handleNav('compare')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <SlidersHorizontal size={15} />
+            <span>Image Tools Studio</span>
+          </span>
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
+        </button>
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'voice' ? 'active' : ''}`}
+          onClick={() => handleNav('voice')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Mic size={15} />
+            <span>Voice-to-Voice Chat</span>
+          </span>
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
+        </button>
+
+        <div className="sidebar-nav-group-label">Tools &amp; Workspace</div>
         <button
           type="button"
           className={`nav-item ${activePage === 'auditor' ? 'active' : ''}`}
@@ -154,7 +183,7 @@ export default function Sidebar({
           style={{ justifyContent: 'space-between' }}
         >
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Globe size={16} />
+            <Globe size={15} />
             <span>Website Auditor</span>
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
@@ -166,7 +195,7 @@ export default function Sidebar({
           style={{ justifyContent: 'space-between' }}
         >
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Languages size={16} />
+            <Languages size={15} />
             <span>Language &amp; Writing</span>
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
@@ -178,32 +207,8 @@ export default function Sidebar({
           style={{ justifyContent: 'space-between' }}
         >
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <ShoppingBag size={16} />
+            <ShoppingBag size={15} />
             <span>Product Price Comparison</span>
-          </span>
-          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
-        </button>
-        <button
-          type="button"
-          className={`nav-item ${activePage === 'voice' ? 'active' : ''}`}
-          onClick={() => handleNav('voice')}
-          style={{ justifyContent: 'space-between' }}
-        >
-          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Mic size={16} />
-            <span>Voice-to-Voice Chat</span>
-          </span>
-          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
-        </button>
-        <button
-          type="button"
-          className={`nav-item ${activePage === 'compare' ? 'active' : ''}`}
-          onClick={() => handleNav('compare')}
-          style={{ justifyContent: 'space-between' }}
-        >
-          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <ImageIcon size={16} />
-            <span>Image Tools Studio</span>
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
@@ -214,7 +219,7 @@ export default function Sidebar({
           style={{ justifyContent: 'space-between' }}
         >
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Bell size={16} />
+            <Bell size={15} />
             <span>Smart Reminders</span>
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
@@ -226,7 +231,7 @@ export default function Sidebar({
           style={{ justifyContent: 'space-between' }}
         >
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <FolderGit2 size={16} />
+            <FolderGit2 size={15} />
             <span>Saved Projects</span>
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
@@ -238,7 +243,7 @@ export default function Sidebar({
           style={{ justifyContent: 'space-between' }}
         >
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Settings size={16} />
+            <Settings size={15} />
             <span>Settings</span>
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
@@ -248,7 +253,7 @@ export default function Sidebar({
       <div className="sidebar-section-label">Recent Chats</div>
       <div className="conversation-list">
         {conversations.length === 0 ? (
-          <div style={{ padding: '8px 10px', fontSize: 12, color: 'var(--text-muted)' }}>
+          <div style={{ padding: '6px 10px', fontSize: 12, color: 'var(--text-muted)' }}>
             No conversations yet.
           </div>
         ) : (
@@ -268,7 +273,8 @@ export default function Sidebar({
                 }}
                 title={conv.title}
               >
-                {conv.title}
+                <MessageSquare size={12} style={{ marginRight: 6, flexShrink: 0, opacity: 0.7 }} />
+                <span>{conv.title}</span>
               </button>
               {user && (
                 <button
@@ -290,53 +296,34 @@ export default function Sidebar({
 
       <div className="sidebar-footer">
         {user ? (
-          <div className="status-pill" style={{ justifyContent: 'space-between' }}>
-            <div style={{ minWidth: 0 }}>
-              <div
-                style={{
-                  fontSize: 12,
-                  fontWeight: 600,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {user.name}
-              </div>
-              <div
-                style={{
-                  fontSize: 11,
-                  color: 'var(--text-muted)',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {user.email}
-              </div>
+          <div className="sidebar-user-card">
+            <span className="sidebar-user-avatar">
+              {(user.name?.[0] || 'G').toUpperCase()}
+              <span className="sidebar-user-dot" />
+            </span>
+            <div className="sidebar-user-meta">
+              <strong>{user.name}</strong>
+              <span>{user.email}</span>
             </div>
             <button
               type="button"
               className="btn-ghost"
               onClick={onLogout}
               title="Sign out"
-              style={{ padding: 5 }}
+              style={{ padding: 5, flexShrink: 0 }}
             >
               <LogOut size={14} />
             </button>
           </div>
         ) : (
-          <div
-            className="status-pill"
-            style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <span style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 500 }}>
+          <div className="sidebar-guest-card">
+            <div className="sidebar-guest-top">
+              <span className="sidebar-guest-name">
                 <User size={14} color="var(--text-secondary)" />
                 <span>Guest User</span>
               </span>
               {guestQuota && (
-                <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                <span className="sidebar-guest-quota">
                   {guestQuota.remainingToday}/{guestQuota.dailyLimit} free
                 </span>
               )}
@@ -355,43 +342,6 @@ export default function Sidebar({
             </button>
           </div>
         )}
-        <div className="status-pill">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-            <span
-              className={`status-dot ${
-                health?.aiConnected ?? health?.ollama?.connected ? 'online' : 'offline'
-              }`}
-            />
-            <span
-              style={{
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-                color:
-                  health?.aiConnected ?? health?.ollama?.connected
-                    ? 'var(--text-primary)'
-                    : 'var(--error)',
-              }}
-            >
-              {health?.aiConnected ?? health?.ollama?.connected
-                ? health?.provider === 'gemini'
-                  ? 'Gnanesh AI: Online'
-                  : `Ollama: ${health.activeModel || 'Connected'}`
-                : health?.provider === 'gemini'
-                  ? 'Gnanesh AI Offline'
-                  : 'Ollama Offline'}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="btn-ghost"
-            onClick={onRefreshHealth}
-            title="Refresh Ollama status"
-            style={{ padding: 4 }}
-          >
-            <RefreshCw size={13} />
-          </button>
-        </div>
 
         <div className="theme-toggle-pill" role="group" aria-label="Theme mode">
           <button

@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
-import { Bell, Loader2, Menu, Search } from 'lucide-react';
+import { Bell, HelpCircle, Loader2, Menu, Moon, Search, Sun } from 'lucide-react';
 import Sidebar from './components/Sidebar.jsx';
+import TopbarAccountMenu from './components/TopbarAccountMenu.jsx';
 import DashboardPage from './pages/DashboardPage.jsx';
 import AuthModal from './components/AuthModal.jsx';
 import { api } from './services/api.js';
@@ -227,8 +228,31 @@ export default function App() {
     if (authChecking || (!user && !allowLocalUnauthed)) return undefined;
     let cancelled = false;
 
+    const playReminderChime = () => {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(660, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.14);
+        gain.gain.setValueAtTime(0.08, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.36);
+        setTimeout(() => ctx.close().catch(() => {}), 500);
+      } catch {
+        // ignore audio context restrictions
+      }
+    };
+
     const triggerNotifications = (dueList) => {
       if (!dueList.length) return;
+      playReminderChime();
       setDueReminders((prev) => {
         const seen = new Set(prev.map((x) => x.id));
         return [...prev, ...dueList.filter((d) => !seen.has(d.id))];
@@ -242,6 +266,7 @@ export default function App() {
             const notif = new Notification('Gnanesh AI Reminder', {
               body: timeLabel ? `${d.title} (Scheduled: ${timeLabel})` : d.title,
               tag: `gnanesh-reminder-${d.id}-${d.due_at}`,
+              requireInteraction: true,
             });
             notif.onclick = () => {
               try {
@@ -283,7 +308,22 @@ export default function App() {
 
     const pollDue = async () => {
       try {
-        const res = await api.reminders.checkDue();
+        let targets = null;
+        try {
+          const rawMeta = localStorage.getItem('gnanesh_ai_reminder_meta_v1');
+          const parsedMeta = rawMeta ? JSON.parse(rawMeta) : null;
+          if (parsedMeta && typeof parsedMeta === 'object') {
+            targets = {};
+            for (const [id, m] of Object.entries(parsedMeta)) {
+              if (m?.phone || m?.email) {
+                targets[id] = { phone: m.phone || '', email: m.email || '' };
+              }
+            }
+          }
+        } catch {
+          targets = null;
+        }
+        const res = await api.reminders.checkDue(targets);
         if (cancelled) return;
         const due = Array.isArray(res?.due) ? res.due : [];
         if (due.length > 0) {
@@ -569,57 +609,53 @@ export default function App() {
               </span>
             </span>
 
-            <select
-              className="select-compact"
-              value={selectedModel}
-              onChange={(e) => setSelectedModel(e.target.value)}
-              aria-label="Active AI model"
-              title="Select active AI model"
-            >
-              {modelChoices.map((m) => (
-                <option key={m} value={m}>
-                  {m.startsWith('gemini') ? 'Gnanesh AI' : m}
-                </option>
-              ))}
-            </select>
-
             <button
               type="button"
-              className="btn-ghost"
+              className="topbar-icon-btn"
               aria-label="Notifications"
-              onClick={() => handleNavigate('dashboard')}
-              style={{ padding: 6 }}
+              onClick={() => handleNavigate('reminders')}
+              title={dueReminders.length > 0 ? `${dueReminders.length} due reminder(s)` : 'Smart Reminders'}
             >
-              <Bell size={16} />
+              <Bell size={17} />
+              {dueReminders.length > 0 && (
+                <span className="topbar-bell-badge">{dueReminders.length}</span>
+              )}
             </button>
 
             <button
               type="button"
-              onClick={() => {
-                if (!user) {
-                  setAuthModalReason('');
-                  setAuthModalOpen(true);
-                } else {
-                  handleNavigate('settings');
-                }
-              }}
-              title={user ? `${user.name} (${user.email})` : 'Guest User — Sign in'}
-              style={{
-                width: 32,
-                height: 32,
-                borderRadius: '50%',
-                background: 'var(--accent-gradient)',
-                color: '#FFFFFF',
-                fontWeight: 700,
-                fontSize: 13,
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexShrink: 0,
-              }}
+              className="topbar-icon-btn"
+              aria-label="Help & Guides"
+              onClick={() => handleNavigate('settings')}
+              title="Help & Settings"
             >
-              {(user?.name?.[0] || 'G').toUpperCase()}
+              <HelpCircle size={17} />
             </button>
+
+            <button
+              type="button"
+              className="topbar-icon-btn"
+              aria-label="Toggle theme"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+            >
+              {theme === 'dark' ? <Moon size={17} /> : <Sun size={17} />}
+            </button>
+
+            <TopbarAccountMenu
+              user={user}
+              projects={projects}
+              theme={theme}
+              onChangeTheme={setTheme}
+              responseLanguage={responseLanguage}
+              onNavigate={handleNavigate}
+              onOpenAuth={() => {
+                setAuthModalReason('');
+                setAuthModalOpen(true);
+              }}
+              onLogout={handleLogout}
+              onRefreshHealth={loadHealth}
+            />
           </div>
         </header>
 
@@ -634,6 +670,46 @@ export default function App() {
               >
                 Dismiss
               </button>
+            </div>
+          </div>
+        )}
+
+        {dueReminders.length > 0 && activePage !== 'reminders' && (
+          <div style={{ padding: '8px 18px 0' }}>
+            <div
+              className="alert"
+              style={{
+                justifyContent: 'space-between',
+                background: 'rgba(245, 158, 11, 0.12)',
+                border: '1px solid rgba(217, 119, 6, 0.35)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <Bell size={15} color="#D97706" />
+                <span>
+                  <strong>Reminder Due:</strong> {dueReminders[0].title}
+                  {dueReminders.length > 1 ? ` (+${dueReminders.length - 1} more)` : ''}
+                </span>
+              </span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ padding: '4px 10px', fontSize: 12 }}
+                  onClick={() => handleNavigate('reminders')}
+                >
+                  Open Reminders
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ padding: '4px 8px', fontSize: 12 }}
+                  onClick={() => setDueReminders([])}
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -740,6 +816,11 @@ export default function App() {
             <SettingsPage
               settings={settings}
               availableModels={availableModels}
+              user={user}
+              theme={theme}
+              onChangeTheme={setTheme}
+              projects={projects}
+              health={health}
               onSettingsUpdated={(updated) => {
                 setSettings(updated);
                 setSelectedModel(updated.defaultModel);

@@ -183,6 +183,16 @@ export const api = {
     },
     list: () => request('/documents'),
     get: (id) => request(`/documents/${id}`),
+    fetchFileBlob: async (id) => {
+      const res = await fetch(`${API_BASE}/documents/${encodeURIComponent(id)}/file`, {
+        credentials: 'include',
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        throw new Error(errData?.error || 'Original document file unavailable.');
+      }
+      return res.blob();
+    },
     remove: (id) => request(`/documents/${id}`, { method: 'DELETE' }),
     plan: (payload) =>
       request('/documents/generate/plan', {
@@ -304,9 +314,15 @@ export const api = {
       request(`/reminders/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       }),
-    checkDue: () =>
+    checkDue: (targets = null) =>
       request('/reminders/check-due', {
         method: 'POST',
+        ...(targets
+          ? {
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ targets }),
+            }
+          : {}),
       }),
   },
 };

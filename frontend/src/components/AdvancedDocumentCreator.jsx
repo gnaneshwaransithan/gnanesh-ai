@@ -303,7 +303,6 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported, pre
             >
               <option value="auto">Auto Detect</option>
               <option value="english">English</option>
-              <option value="tanglish">Tanglish</option>
               <option value="tamil">Tamil</option>
             </select>
           </div>

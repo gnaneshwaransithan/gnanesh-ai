@@ -317,7 +317,7 @@ export function extractProductFromHtml(html, pageUrl, options = {}) {
     ...$('h1')
       .map((_, el) => cleanText($(el).text()))
       .get(),
-    cleanText($('title').first().text()).replace(/\s*[:|\-]\s*(Amazon\.in|Flipkart\.com|Croma|Reliance Digital).*$/i, ''),
+    cleanText($('title').first().text()).replace(/\s*[:|\-]\s*(Amazon\.in|Flipkart\.com|Croma|Reliance Digital|Myntra|Tata CLiQ).*$/i, ''),
   ];
   const ogTitle = titleCandidates.find((t) => !isGenericUiTitle(t)) || '';
   const ogImage =
@@ -956,6 +956,36 @@ export async function searchAcrossPublicEngines(
       name: 'Bing Search',
       host: 'bing.com',
       url: `https://www.bing.com/search?q=${encodeURIComponent(`${query} buy price`)}`,
+      timeoutMs: searchTimeoutMs,
+    },
+    {
+      name: 'Bing (Amazon India)',
+      host: 'bing.com',
+      url: `https://www.bing.com/search?q=${encodeURIComponent(`site:amazon.in/dp ${query}`)}`,
+      timeoutMs: searchTimeoutMs,
+    },
+    {
+      name: 'Bing (Croma)',
+      host: 'bing.com',
+      url: `https://www.bing.com/search?q=${encodeURIComponent(`site:croma.com ${query} price`)}`,
+      timeoutMs: searchTimeoutMs,
+    },
+    {
+      name: 'Bing (Reliance Digital)',
+      host: 'bing.com',
+      url: `https://www.bing.com/search?q=${encodeURIComponent(`site:reliancedigital.in ${query} price`)}`,
+      timeoutMs: searchTimeoutMs,
+    },
+    {
+      name: 'Bing (Myntra)',
+      host: 'bing.com',
+      url: `https://www.bing.com/search?q=${encodeURIComponent(`site:myntra.com ${query} buy`)}`,
+      timeoutMs: searchTimeoutMs,
+    },
+    {
+      name: 'Bing (Tata CLiQ)',
+      host: 'bing.com',
+      url: `https://www.bing.com/search?q=${encodeURIComponent(`site:tatacliq.com ${query}`)}`,
       timeoutMs: searchTimeoutMs,
     },
     {
@@ -1608,16 +1638,53 @@ export async function compareProductPrices(queryOrUrl, signal, options = {}) {
   if (parsedInput.mode === 'multi_url') {
     await Promise.all(parsedInput.urls.map((u) => processUrl(u)));
   } else if (parsedInput.mode === 'url') {
-    const seedOffer = await processUrl(parsedInput.urls[0], { isSeedUrl: true });
-    if (seedOffer && !skipCrossRetailerSearch) {
-      const crossQuery = cleanText(
-        [seedOffer.brand, seedOffer.model || seedOffer.title, seedOffer.variant]
-          .filter(Boolean)
-          .join(' ')
-      ).slice(0, 120);
+    const seedUrl = parsedInput.urls[0];
+    const seedOffer = await processUrl(seedUrl, { isSeedUrl: true });
+    if (!skipCrossRetailerSearch) {
+      let crossQuery = '';
+      if (seedOffer?.title) {
+        const cleanedTitle = cleanText(seedOffer.title)
+          .replace(/\s*[:|\-]\s*(Buy\b.*|Amazon\.in|Flipkart\.com|Croma|Reliance Digital|Myntra|Tata CLiQ).*$/i, '')
+          .replace(/[()[\]{}]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const words = cleanedTitle.split(' ').filter(Boolean).slice(0, 9);
+        if (seedOffer.brand && !words.some((w) => w.toLowerCase() === seedOffer.brand.toLowerCase())) {
+          words.unshift(seedOffer.brand);
+        }
+        const colour = seedOffer.specs?.colour;
+        if (colour && !words.some((w) => w.toLowerCase() === colour.toLowerCase())) {
+          words.push(colour);
+        }
+        crossQuery = words.join(' ').slice(0, 120);
+      } else {
+        try {
+          const slugParts = new URL(seedUrl).pathname
+            .split('/')
+            .filter((seg) => seg && !/^(dp|gp|product|p|buy|itm[a-z0-9]+|p-[a-z0-9]+|b0[a-z0-9]{8}|\d+)$/i.test(seg));
+          const longestSeg = slugParts.sort((a, b) => b.length - a.length)[0] || '';
+          crossQuery = cleanText(longestSeg.replace(/[-_]+/g, ' ')).split(' ').slice(0, 9).join(' ');
+        } catch {
+          crossQuery = '';
+        }
+      }
+
       if (crossQuery) {
         const searchRes = await searchAcrossPublicEngines(crossQuery, signal, fetchHtmlFn);
-        const seedHost = seedOffer.retailer;
+        for (const errItem of searchRes.engineErrors) {
+          blockedOrFailed.push(errItem);
+          const classified = classifyStatusSource(errItem.source, '', '');
+          if (classified) {
+            retailerStatuses.push({
+              retailer: classified.displayName,
+              category: classified.category,
+              url: null,
+              status: errItem.status,
+              message: errItem.reason,
+            });
+          }
+        }
+        const seedHost = seedOffer?.retailer || new URL(seedUrl).hostname.replace(/^www\./, '');
         const otherUrls = searchRes.urls.filter((u) => {
           try {
             return new URL(u).hostname.replace(/^www\./, '').toLowerCase() !== seedHost.toLowerCase();
@@ -1625,7 +1692,7 @@ export async function compareProductPrices(queryOrUrl, signal, options = {}) {
             return false;
           }
         });
-        await Promise.all(otherUrls.slice(0, 5).map((u) => processUrl(u, { relevanceQuery: crossQuery })));
+        await Promise.all(otherUrls.slice(0, 12).map((u) => processUrl(u, { relevanceQuery: crossQuery })));
       }
     }
   } else {

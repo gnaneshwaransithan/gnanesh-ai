@@ -1,16 +1,51 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Bell,
   BellRing,
+  Calendar,
   Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Edit3,
+  Globe,
   Loader2,
-  Plus,
+  Mail,
+  MessageCircle,
+  Sparkles,
+  Tag,
   Trash2,
 } from 'lucide-react';
 import { api } from '../services/api.js';
+
+const REMINDER_META_KEY = 'gnanesh_ai_reminder_meta_v1';
+
+const PRIORITIES = [
+  { id: 'high', label: 'High Priority', color: '#DC2626', bg: 'rgba(220, 38, 38, 0.12)' },
+  { id: 'medium', label: 'Medium Priority', color: '#D97706', bg: 'rgba(217, 119, 6, 0.12)' },
+  { id: 'normal', label: 'Normal Priority', color: '#16A34A', bg: 'rgba(22, 163, 74, 0.12)' },
+];
+
+const CATEGORIES = [
+  'Coding',
+  'Website Auditor',
+  'Document Studio',
+  'Weekly Review',
+  'Personal',
+  'General',
+];
+
+function loadReminderMeta() {
+  try {
+    const raw = localStorage.getItem(REMINDER_META_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 function toLocalDateTimeInputs(isoStr) {
   const d = isoStr ? new Date(isoStr) : new Date();
@@ -22,16 +57,45 @@ function toLocalDateTimeInputs(isoStr) {
   };
 }
 
+function formatRelativeDue(dueIso) {
+  const due = new Date(dueIso);
+  if (Number.isNaN(due.getTime())) return '';
+  const diffMs = due.getTime() - Date.now();
+  const formatted = due.toLocaleString([], {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  if (diffMs <= 0) return `Due Now (${formatted})`;
+  const mins = Math.round(diffMs / 60000);
+  if (mins < 60) return `In ${mins}m (${formatted})`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 24) return `In ${hrs} Hours (${formatted})`;
+  return formatted;
+}
+
 export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRemindersChanged }) {
   const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
   const [naturalText, setNaturalText] = useState('');
   const [title, setTitle] = useState('');
   const [dateVal, setDateVal] = useState(() => toLocalDateTimeInputs().date);
-  const [timeVal, setTimeVal] = useState('09:00');
+  const [timeVal, setTimeVal] = useState('10:00');
   const [recurrence, setRecurrence] = useState('once');
+  const [priority, setPriority] = useState('high');
+  const [category, setCategory] = useState('Coding');
+  const [notes, setNotes] = useState('');
+  const [notifyPhone, setNotifyPhone] = useState('');
+  const [notifyEmail, setNotifyEmail] = useState('');
   const [editingId, setEditingId] = useState(null);
 
   const [reminders, setReminders] = useState([]);
+  const [metaMap, setMetaMap] = useState(loadReminderMeta);
+  const [rightTab, setRightTab] = useState('upcoming'); // 'upcoming' | 'completed' | 'categories'
+  const [selectedCategoryFilter, setSelectedCategoryFilter] = useState('All');
+  const [showCompletedCollapse, setShowCompletedCollapse] = useState(true);
+
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [parsing, setParsing] = useState(false);
@@ -39,6 +103,14 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
   const [notifPermission, setNotifPermission] = useState(
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
   );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(REMINDER_META_KEY, JSON.stringify(metaMap));
+    } catch {
+      // ignore
+    }
+  }, [metaMap]);
 
   const loadReminders = async () => {
     try {
@@ -54,6 +126,32 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
   useEffect(() => {
     loadReminders();
   }, []);
+
+  const applyQuickSuggestion = (preset) => {
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    if (preset === 'tomorrow10') {
+      const d = new Date(now.getTime() + 86400000);
+      setDateVal(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`);
+      setTimeVal('10:00');
+      setRecurrence('once');
+    } else if (preset === 'today18') {
+      setDateVal(`${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`);
+      setTimeVal('18:00');
+      setRecurrence('once');
+    } else if (preset === 'weekdays9') {
+      setDateVal(`${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`);
+      setTimeVal('09:00');
+      setRecurrence('weekdays');
+    } else if (preset === 'nextmon930') {
+      const day = now.getDay();
+      const daysUntilMon = (8 - day) % 7 || 7;
+      const d = new Date(now.getTime() + daysUntilMon * 86400000);
+      setDateVal(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`);
+      setTimeVal('09:30');
+      setRecurrence('once');
+    }
+  };
 
   const handleParseNatural = async () => {
     if (!naturalText.trim() || parsing) return;
@@ -77,6 +175,18 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
     }
   };
 
+  const clearForm = () => {
+    setEditingId(null);
+    setNaturalText('');
+    setTitle('');
+    setNotes('');
+    setNotifyPhone('');
+    setNotifyEmail('');
+    setRecurrence('once');
+    setPriority('high');
+    setCategory('Coding');
+  };
+
   const handleSaveReminder = async (e) => {
     e.preventDefault();
     if (!title.trim() || !dateVal || !timeVal || saving) return;
@@ -96,15 +206,26 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
         timezone: localTimezone,
         recurrence,
       };
+      let savedId = editingId;
       if (editingId) {
         await api.reminders.update(editingId, payload);
       } else {
-        await api.reminders.create(payload);
+        const res = await api.reminders.create(payload);
+        savedId = res?.reminder?.id || null;
       }
-      setEditingId(null);
-      setNaturalText('');
-      setTitle('');
-      setRecurrence('once');
+      if (savedId) {
+        setMetaMap((prev) => ({
+          ...prev,
+          [savedId]: {
+            priority,
+            category,
+            notes: notes.trim(),
+            phone: notifyPhone.trim(),
+            email: notifyEmail.trim(),
+          },
+        }));
+      }
+      clearForm();
       await loadReminders();
       onRemindersChanged?.();
     } catch (err) {
@@ -125,6 +246,22 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
     }
   };
 
+  const handleSnooze15 = async (r) => {
+    try {
+      const nextDue = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+      await api.reminders.update(r.id, {
+        title: r.title,
+        dueAt: nextDue,
+        timezone: r.timezone || localTimezone,
+        recurrence: r.recurrence || 'once',
+      });
+      await loadReminders();
+      onRemindersChanged?.();
+    } catch (err) {
+      setError(err.message || 'Could not snooze reminder.');
+    }
+  };
+
   const handleDelete = async (id) => {
     try {
       await api.reminders.remove(id);
@@ -137,319 +274,601 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
 
   const startEdit = (r) => {
     const dt = toLocalDateTimeInputs(r.due_at);
+    const meta = metaMap[r.id] || {};
     setEditingId(r.id);
     setTitle(r.title);
     setDateVal(dt.date);
     setTimeVal(dt.time);
     setRecurrence(r.recurrence || 'once');
+    setPriority(meta.priority || 'normal');
+    setCategory(meta.category || 'General');
+    setNotes(meta.notes || '');
+    setNotifyPhone(meta.phone || '');
+    setNotifyEmail(meta.email || '');
   };
 
   const requestNotifications = async () => {
-    if (typeof Notification === 'undefined') return;
+    if (typeof Notification === 'undefined') {
+      setError('This browser does not support system notifications.');
+      return;
+    }
+    setError('');
     try {
       const perm = await Notification.requestPermission();
       setNotifPermission(perm);
+      if (perm === 'granted') {
+        new Notification('Gnanesh AI Notifications Enabled', {
+          body: 'System notifications are now active for your Smart Reminders.',
+          tag: 'gnanesh-notif-test',
+        });
+      } else if (perm === 'denied') {
+        setError('Browser notifications are blocked. Allow notifications in your browser site settings.');
+      }
     } catch {
       // ignore
     }
   };
 
-  const upcoming = reminders.filter((r) => r.status === 'pending');
-  const completed = reminders.filter((r) => r.status === 'completed');
+  const upcoming = useMemo(() => reminders.filter((r) => r.status === 'pending'), [reminders]);
+  const completed = useMemo(() => reminders.filter((r) => r.status === 'completed'), [reminders]);
+  const dueTodayCount = useMemo(() => {
+    const todayStr = toLocalDateTimeInputs().date;
+    return upcoming.filter((r) => {
+      const dueStr = toLocalDateTimeInputs(r.due_at).date;
+      return dueStr <= todayStr;
+    }).length;
+  }, [upcoming]);
+
+  const filteredUpcoming = useMemo(() => {
+    if (selectedCategoryFilter === 'All') return upcoming;
+    return upcoming.filter((r) => (metaMap[r.id]?.category || 'General') === selectedCategoryFilter);
+  }, [upcoming, selectedCategoryFilter, metaMap]);
 
   return (
     <div className="page-scroll">
-      <div className="page-container" style={{ maxWidth: 940 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 10 }}>
-          <div>
-            <h2 style={{ fontSize: 20, fontWeight: 700, marginBottom: 4 }}>Smart Reminders</h2>
-            <p style={{ color: 'var(--text-secondary)', fontSize: 13.5 }}>
-              Create reminders naturally or manually. Times shown in your local timezone:{' '}
-              <strong>{localTimezone}</strong>.
-            </p>
-          </div>
-          {notifPermission === 'default' && (
-            <button type="button" className="btn-secondary" onClick={requestNotifications}>
-              <Bell size={14} />
-              <span>Enable Browser Notifications</span>
-            </button>
-          )}
-          {notifPermission === 'denied' && (
-            <span className="feature-pill" style={{ color: 'var(--error)' }}>
-              Notifications Blocked (Enable in Browser Settings)
-            </span>
-          )}
-          {notifPermission === 'granted' && (
-            <span className="feature-pill">
-              <BellRing size={12} style={{ marginRight: 4 }} />
-              Browser Notifications Enabled
-            </span>
-          )}
-        </div>
-
-        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-          Note: In-app alerts and browser notifications trigger while Gnanesh AI is open in your
-          browser. Closed-browser delivery requires Web Push (VAPID keys + Service Worker).
-        </div>
-
-        {dueAlerts.length > 0 && (
-          <div className="card" style={{ borderColor: 'var(--accent-primary)', display: 'grid', gap: 8 }}>
-            <div className="card-title" style={{ marginBottom: 0, display: 'flex', alignItems: 'center', gap: 6 }}>
-              <BellRing size={15} color="var(--accent-primary)" />
-              <span>Due Reminder Alert{dueAlerts.length > 1 ? 's' : ''}</span>
+      <div className="reminders-shell">
+        {/* Header */}
+        <header className="reminders-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <div
+              className="feature-icon-badge"
+              style={{ background: 'linear-gradient(135deg, #6366F1, #8B5CF6)' }}
+            >
+              <Bell size={19} color="#FFFFFF" />
             </div>
-            {dueAlerts.map((a) => (
-              <div
-                key={a.id}
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  gap: 10,
-                  flexWrap: 'wrap',
-                  fontSize: 13,
-                }}
-              >
-                <span>
-                  <strong>{a.title}</strong> ({new Date(a.due_at).toLocaleString()})
-                </span>
+            <div>
+              <h1 className="card-title" style={{ fontSize: 19, marginBottom: 2 }}>
+                Smart Reminders
+              </h1>
+              <p style={{ color: 'var(--text-secondary)', fontSize: 13, margin: 0 }}>
+                Create reminders naturally or manually. Times shown in your local timezone:{' '}
+                {localTimezone}.
+              </p>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ padding: '6px 12px', fontSize: 12 }}
+              onClick={requestNotifications}
+            >
+              <BellRing size={13} color={notifPermission === 'granted' ? '#16A34A' : undefined} />
+              <span>
+                {notifPermission === 'granted'
+                  ? 'Browser Push Notifications: Enabled'
+                  : 'Enable Browser Notifications'}
+              </span>
+            </button>
+            <span className="reminders-tz-pill">
+              <Globe size={13} />
+              <span>Timezone: {localTimezone}</span>
+            </span>
+          </div>
+        </header>
+
+        {/* Due Alerts Banner (if any) */}
+        {dueAlerts.length > 0 && (
+          <div className="card reminders-due-banner">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13, color: '#D97706' }}>
+              <BellRing size={15} />
+              <span>Due Now ({dueAlerts.length})</span>
+            </div>
+            <div style={{ display: 'grid', gap: 6 }}>
+              {dueAlerts.map((a) => (
+                <div key={a.id} className="audit-history-item">
+                  <strong style={{ fontSize: 13 }}>{a.title}</strong>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    style={{ padding: '4px 10px', fontSize: 12 }}
+                    onClick={() => handleComplete(a.id)}
+                  >
+                    <Check size={12} /> Mark Done
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Two-Column Main Workspace */}
+        <div className="reminders-grid">
+          {/* LEFT COLUMN: Create New Smart Reminder */}
+          <form className="card reminders-form-card" onSubmit={handleSaveReminder}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h2 style={{ fontSize: 15.5, fontWeight: 700, margin: 0 }}>
+                {editingId ? 'Edit Smart Reminder' : 'Create New Smart Reminder'}
+              </h2>
+              <span className="feature-pill">
+                <Sparkles size={12} /> AI NLP
+              </span>
+            </div>
+
+            {/* Natural Language Quick Input */}
+            <div className="form-field">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <label className="form-label" htmlFor="rem-nlp">
+                  Natural Language Quick Input (Optional)
+                </label>
                 <button
                   type="button"
-                  className="btn-primary"
-                  style={{ padding: '5px 10px', fontSize: 12 }}
-                  onClick={() => handleComplete(a.id)}
+                  className="btn-ghost"
+                  style={{ fontSize: 11.5, color: 'var(--accent-primary)', padding: '2px 6px' }}
+                  disabled={!naturalText.trim() || parsing}
+                  onClick={handleParseNatural}
                 >
-                  <Check size={13} />
-                  <span>Mark Complete</span>
+                  {parsing ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
+                  <span>Parse with AI</span>
                 </button>
               </div>
-            ))}
-          </div>
-        )}
-
-        {error && (
-          <div className="alert alert-error">
-            <AlertCircle size={15} />
-            <span>{error}</span>
-          </div>
-        )}
-
-        {/* Natural Language + Editable Form */}
-        <form className="card" onSubmit={handleSaveReminder} style={{ display: 'grid', gap: 12 }}>
-          <div className="form-field">
-            <label className="form-label">Natural Language Quick Input (Optional)</label>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <input
-                type="text"
+              <textarea
+                id="rem-nlp"
+                rows={2}
                 className="form-input"
-                style={{ flex: 1, minWidth: 220 }}
-                placeholder='e.g. "Remind me tomorrow at 8 AM to call my manager"'
+                placeholder='e.g., "Remind me tomorrow at 10 AM to review the project"'
                 value={naturalText}
                 onChange={(e) => setNaturalText(e.target.value)}
               />
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={!naturalText.trim() || parsing}
-                onClick={handleParseNatural}
-              >
-                {parsing ? <Loader2 size={14} className="spin" /> : <Clock size={14} />}
-                <span>Parse</span>
-              </button>
             </div>
-          </div>
 
-          <div className="responsive-two-col">
+            {/* AI Suggestions */}
+            <div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 6 }}>
+                AI Suggestions
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {[
+                  { id: 'tomorrow10', label: 'Tomorrow 10:00 AM' },
+                  { id: 'today18', label: 'Later Today at 6 PM' },
+                  { id: 'weekdays9', label: 'Every Weekday at 9 AM' },
+                  { id: 'nextmon930', label: 'Next Monday 9:30 AM' },
+                ].map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className="img-studio-preset-pill"
+                    style={{ fontSize: 11.5 }}
+                    onClick={() => applyQuickSuggestion(s.id)}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Reminder Title */}
             <div className="form-field">
-              <label className="form-label">Reminder Title</label>
+              <label className="form-label" htmlFor="rem-title">
+                Reminder Title
+              </label>
               <input
+                id="rem-title"
                 type="text"
                 className="form-input"
-                placeholder="Call my manager"
+                placeholder="Enter reminder title..."
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 required
               />
             </div>
+
+            {/* Recurrence & Priority */}
+            <div className="responsive-two-col">
+              <div className="form-field">
+                <label className="form-label" htmlFor="rem-recurrence">
+                  Recurrence
+                </label>
+                <select
+                  id="rem-recurrence"
+                  className="form-input"
+                  value={recurrence}
+                  onChange={(e) => setRecurrence(e.target.value)}
+                >
+                  <option value="once">One-time</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekdays">Weekdays</option>
+                  <option value="weekly">Weekly</option>
+                  <option value="monthly">Monthly</option>
+                </select>
+              </div>
+              <div className="form-field">
+                <label className="form-label" htmlFor="rem-priority">
+                  Priority
+                </label>
+                <select
+                  id="rem-priority"
+                  className="form-input"
+                  value={priority}
+                  onChange={(e) => setPriority(e.target.value)}
+                >
+                  {PRIORITIES.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Date & Time (Local) */}
+            <div className="responsive-two-col">
+              <div className="form-field">
+                <label className="form-label" htmlFor="rem-date">
+                  Date (Local)
+                </label>
+                <input
+                  id="rem-date"
+                  type="date"
+                  className="form-input"
+                  value={dateVal}
+                  onChange={(e) => setDateVal(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="form-field">
+                <label className="form-label" htmlFor="rem-time">
+                  Time (Local)
+                </label>
+                <input
+                  id="rem-time"
+                  type="time"
+                  className="form-input"
+                  value={timeVal}
+                  onChange={(e) => setTimeVal(e.target.value)}
+                  required
+                />
+              </div>
+            </div>
+
+            {/* Category / Label */}
             <div className="form-field">
-              <label className="form-label">Recurrence</label>
+              <label className="form-label" htmlFor="rem-category">
+                Category / Label
+              </label>
               <select
+                id="rem-category"
                 className="form-input"
-                value={recurrence}
-                onChange={(e) => setRecurrence(e.target.value)}
+                value={category}
+                onChange={(e) => setCategory(e.target.value)}
               >
-                <option value="once">One-time</option>
-                <option value="daily">Daily</option>
-                <option value="weekly">Weekly</option>
+                {CATEGORIES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
               </select>
             </div>
-          </div>
 
-          <div className="responsive-two-col">
+            {/* WhatsApp & Email Notification Targets */}
+            <div className="responsive-two-col">
+              <div className="form-field">
+                <label className="form-label" htmlFor="rem-phone">
+                  WhatsApp Number (Optional)
+                </label>
+                <input
+                  id="rem-phone"
+                  type="tel"
+                  className="form-input"
+                  placeholder="+91 9876543210"
+                  value={notifyPhone}
+                  onChange={(e) => setNotifyPhone(e.target.value)}
+                />
+              </div>
+              <div className="form-field">
+                <label className="form-label" htmlFor="rem-email">
+                  Notification Email (Optional)
+                </label>
+                <input
+                  id="rem-email"
+                  type="email"
+                  className="form-input"
+                  placeholder="you@example.com"
+                  value={notifyEmail}
+                  onChange={(e) => setNotifyEmail(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {/* Notes / Description */}
             <div className="form-field">
-              <label className="form-label">Date (Local)</label>
-              <input
-                type="date"
+              <label className="form-label" htmlFor="rem-notes">
+                Notes / Description (Optional)
+              </label>
+              <textarea
+                id="rem-notes"
+                rows={2}
                 className="form-input"
-                value={dateVal}
-                onChange={(e) => setDateVal(e.target.value)}
-                required
+                placeholder="Additional context, links, or notes..."
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
               />
             </div>
-            <div className="form-field">
-              <label className="form-label">Time (Local)</label>
-              <input
-                type="time"
-                className="form-input"
-                value={timeVal}
-                onChange={(e) => setTimeVal(e.target.value)}
-                required
-              />
-            </div>
-          </div>
 
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button type="submit" className="btn-primary" disabled={saving || !title.trim()}>
-              {saving ? <Loader2 size={14} className="spin" /> : <Plus size={14} />}
-              <span>{editingId ? 'Update Reminder' : 'Save Reminder'}</span>
-            </button>
-            {editingId && (
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => {
-                  setEditingId(null);
-                  setTitle('');
-                }}
-              >
-                Cancel
-              </button>
-            )}
-          </div>
-        </form>
-
-        {/* Lists */}
-        <div className="responsive-two-col">
-          <div className="card" style={{ display: 'grid', gap: 10 }}>
-            <div className="card-title" style={{ marginBottom: 0 }}>
-              Upcoming &amp; Due ({upcoming.length})
-            </div>
-            {loading ? (
-              <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>Loading...</span>
-            ) : upcoming.length === 0 ? (
-              <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                No upcoming reminders.
-              </span>
-            ) : (
-              <div style={{ display: 'grid', gap: 8 }}>
-                {upcoming.map((r) => (
-                  <div
-                    key={r.id}
-                    style={{
-                      padding: 10,
-                      border: r.isMissed
-                        ? '1px solid var(--warning)'
-                        : '1px solid var(--border-subtle)',
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'var(--bg-root)',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 8,
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <div style={{ minWidth: 160, flex: 1 }}>
-                      <div style={{ fontWeight: 600, fontSize: 13 }}>
-                        {r.title}{' '}
-                        {r.isMissed && (
-                          <span style={{ fontSize: 11, color: 'var(--warning)' }}>(Missed)</span>
-                        )}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                        {new Date(r.due_at).toLocaleString()} • {r.recurrence}
-                      </div>
-                    </div>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        style={{ padding: '4px 8px', fontSize: 11.5 }}
-                        onClick={() => handleComplete(r.id)}
-                        title="Complete"
-                      >
-                        <Check size={12} />
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        style={{ padding: '4px 8px', fontSize: 11.5 }}
-                        onClick={() => startEdit(r)}
-                        title="Edit"
-                      >
-                        <Edit3 size={12} />
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        style={{ padding: '4px 8px', fontSize: 11.5 }}
-                        onClick={() => handleDelete(r.id)}
-                        title="Delete"
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+            {error && (
+              <div className="alert alert-error">
+                <AlertCircle size={15} />
+                <span>{error}</span>
               </div>
             )}
-          </div>
 
-          <div className="card" style={{ display: 'grid', gap: 10 }}>
-            <div className="card-title" style={{ marginBottom: 0 }}>
-              Completed ({completed.length})
+            <div style={{ display: 'flex', gap: 10 }}>
+              <button
+                type="submit"
+                className="btn-primary"
+                style={{ flex: 1, justifyContent: 'center' }}
+                disabled={saving || !title.trim()}
+              >
+                {saving ? <Loader2 size={15} className="spin" /> : <Sparkles size={15} />}
+                <span>
+                  {saving
+                    ? 'Saving...'
+                    : editingId
+                    ? 'Update Smart Reminder'
+                    : 'Save Smart Reminder'}
+                </span>
+              </button>
+              <button type="button" className="btn-secondary" onClick={clearForm}>
+                <Trash2 size={14} />
+                <span>Clear</span>
+              </button>
             </div>
-            {completed.length === 0 ? (
-              <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                No completed reminders yet.
-              </span>
-            ) : (
-              <div style={{ display: 'grid', gap: 8 }}>
-                {completed.map((r) => (
-                  <div
-                    key={r.id}
-                    style={{
-                      padding: 10,
-                      border: '1px solid var(--border-subtle)',
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'var(--bg-root)',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 8,
-                    }}
-                  >
-                    <div style={{ opacity: 0.75 }}>
-                      <div style={{ fontWeight: 600, fontSize: 13, textDecoration: 'line-through' }}>
-                        {r.title}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                        Completed {r.completed_at ? new Date(r.completed_at).toLocaleString() : ''}
-                      </div>
+          </form>
+
+          {/* RIGHT COLUMN: 3 KPI Cards + Tabs + Reminders List */}
+          <div className="reminders-right-col">
+            <div className="reminders-kpi-grid">
+              <div className="card reminders-kpi-card">
+                <span>Upcoming</span>
+                <strong>{upcoming.length} Reminders</strong>
+              </div>
+              <div className="card reminders-kpi-card">
+                <span>Completed</span>
+                <strong>{completed.length} Reminders</strong>
+              </div>
+              <div className="card reminders-kpi-card">
+                <span>Active Today</span>
+                <strong>{dueTodayCount} Due</strong>
+              </div>
+            </div>
+
+            <section className="card reminders-list-card">
+              <nav className="doc-studio-tabs">
+                <button
+                  type="button"
+                  className={`doc-studio-tab ${rightTab === 'upcoming' ? 'active' : ''}`}
+                  onClick={() => setRightTab('upcoming')}
+                >
+                  <Calendar size={13} />
+                  <span>Upcoming &amp; Due ({upcoming.length})</span>
+                </button>
+                <button
+                  type="button"
+                  className={`doc-studio-tab ${rightTab === 'completed' ? 'active' : ''}`}
+                  onClick={() => setRightTab('completed')}
+                >
+                  <CheckCircle2 size={13} />
+                  <span>Completed ({completed.length})</span>
+                </button>
+                <button
+                  type="button"
+                  className={`doc-studio-tab ${rightTab === 'categories' ? 'active' : ''}`}
+                  onClick={() => setRightTab('categories')}
+                >
+                  <Tag size={13} />
+                  <span>Categories / Tags</span>
+                </button>
+              </nav>
+
+              <div className="reminders-list-body">
+                {rightTab === 'categories' && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 6 }}>
+                    {['All', ...CATEGORIES].map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        className={`img-studio-preset-pill ${selectedCategoryFilter === cat ? 'active' : ''}`}
+                        onClick={() => {
+                          setSelectedCategoryFilter(cat);
+                          setRightTab('upcoming');
+                        }}
+                      >
+                        {cat}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {loading ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: 20, color: 'var(--text-secondary)' }}>
+                    <Loader2 size={16} className="spin" />
+                    <span>Loading reminders...</span>
+                  </div>
+                ) : rightTab === 'completed' ? (
+                  completed.length === 0 ? (
+                    <div style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 28 }}>
+                      No completed reminders yet.
                     </div>
+                  ) : (
+                    completed.map((r) => (
+                      <div key={r.id} className="reminders-item-card completed">
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ fontWeight: 600, fontSize: 13.5, textDecoration: 'line-through' }}>
+                            {r.title}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                            Completed • {new Date(r.completed_at || r.updated_at || r.due_at).toLocaleString()}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ padding: 5 }}
+                          onClick={() => handleDelete(r.id)}
+                          title="Delete reminder"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    ))
+                  )
+                ) : filteredUpcoming.length === 0 ? (
+                  <div style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 28 }}>
+                    No upcoming reminders. Create one on the left!
+                  </div>
+                ) : (
+                  filteredUpcoming.map((r) => {
+                    const meta = metaMap[r.id] || {};
+                    const prio =
+                      PRIORITIES.find((p) => p.id === meta.priority) || PRIORITIES[2];
+                    const catLabel = meta.category || 'General';
+                    return (
+                      <div key={r.id} className="reminders-item-card">
+                        <div style={{ minWidth: 0, flex: 1, display: 'grid', gap: 4 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <span
+                              className="reminders-prio-pill"
+                              style={{ color: prio.color, background: prio.bg }}
+                            >
+                              ● {prio.label}
+                            </span>
+                            <span className="feature-pill" style={{ fontSize: 11 }}>
+                              {catLabel}
+                            </span>
+                            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                              {formatRelativeDue(r.due_at)}
+                              {r.recurrence && r.recurrence !== 'once'
+                                ? ` • Recurring (${r.recurrence})`
+                                : ''}
+                            </span>
+                          </div>
+                          <div style={{ fontWeight: 700, fontSize: 14 }}>{r.title}</div>
+                          {meta.notes && (
+                            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                              {meta.notes}
+                            </div>
+                          )}
+                          {(meta.phone || meta.email) && (
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11, color: 'var(--text-muted)' }}>
+                              {meta.phone && <span>WhatsApp: {meta.phone}</span>}
+                              {meta.email && <span>Email: {meta.email}</span>}
+                            </div>
+                          )}
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            style={{ padding: '5px 10px', fontSize: 12 }}
+                            onClick={() => handleComplete(r.id)}
+                          >
+                            <Check size={13} color="#16A34A" />
+                            <span>Done</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            style={{ padding: '5px 10px', fontSize: 12 }}
+                            onClick={() => handleSnooze15(r)}
+                          >
+                            <Clock size={12} />
+                            <span>Snooze 15m</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            style={{ padding: '5px 9px', fontSize: 12 }}
+                            onClick={() => startEdit(r)}
+                          >
+                            <Edit3 size={12} />
+                            <span>Edit</span>
+                          </button>
+                          <a
+                            href={`https://wa.me/${(meta.phone || '').replace(/[^\d]/g, '')}?text=${encodeURIComponent(
+                              `Gnanesh AI Reminder: ${r.title} (${new Date(r.due_at).toLocaleString()})`
+                            )}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="btn-secondary"
+                            style={{ padding: '5px 8px', fontSize: 12, textDecoration: 'none' }}
+                            title="Send reminder via WhatsApp"
+                          >
+                            <MessageCircle size={12} color="#16A34A" />
+                          </a>
+                          <a
+                            href={`mailto:${encodeURIComponent(meta.email || '')}?subject=${encodeURIComponent(
+                              `Reminder: ${r.title}`
+                            )}&body=${encodeURIComponent(
+                              `Reminder: ${r.title}\nScheduled: ${new Date(r.due_at).toLocaleString()}`
+                            )}`}
+                            className="btn-secondary"
+                            style={{ padding: '5px 8px', fontSize: 12, textDecoration: 'none' }}
+                            title="Send reminder via Email"
+                          >
+                            <Mail size={12} color="#2563EB" />
+                          </a>
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ padding: 5, color: '#DC2626' }}
+                            onClick={() => handleDelete(r.id)}
+                            title="Delete"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+
+                {/* Collapsible Completed Reminders footer inside Upcoming tab */}
+                {rightTab === 'upcoming' && completed.length > 0 && (
+                  <div className="reminders-completed-footer">
                     <button
                       type="button"
-                      className="btn-secondary"
-                      style={{ padding: '4px 8px', fontSize: 11.5 }}
-                      onClick={() => handleDelete(r.id)}
-                      title="Delete"
+                      className="reminders-completed-toggle"
+                      onClick={() => setShowCompletedCollapse((v) => !v)}
                     >
-                      <Trash2 size={12} />
+                      <span>Completed Reminders ({completed.length})</span>
+                      {showCompletedCollapse ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                     </button>
+                    {showCompletedCollapse && (
+                      <div style={{ display: 'grid', gap: 6, marginTop: 8 }}>
+                        {completed.slice(0, 5).map((c) => (
+                          <div key={c.id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                            <Check size={13} color="#16A34A" />
+                            <span style={{ textDecoration: 'line-through' }}>{c.title}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                ))}
+                )}
               </div>
-            )}
+            </section>
           </div>
         </div>
       </div>

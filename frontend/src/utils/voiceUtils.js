@@ -50,6 +50,7 @@ export function speakText({
   text,
   voiceURI = '',
   rate = 1,
+  pitch = 1,
   muted = false,
   onStart,
   onEnd,
@@ -69,6 +70,7 @@ export function speakText({
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(clean);
     utter.rate = Number.isFinite(Number(rate)) ? Math.min(2, Math.max(0.5, Number(rate))) : 1;
+    utter.pitch = Number.isFinite(Number(pitch)) ? Math.min(2, Math.max(0.5, Number(pitch))) : 1;
     if (voiceURI) {
       const voices = listSpeechVoices();
       const match = voices.find((v) => v.voiceURI === voiceURI);

@@ -45,6 +45,7 @@ import {
   exportGeneratedDocument,
   generateAdvancedDocumentHandler,
   getDocument,
+  getDocumentFile,
   listDocuments,
   listGeneratedDocuments,
   planGeneratedDocument,
@@ -203,6 +204,7 @@ router.post(
   regenerateDocumentSectionHandler
 );
 router.post('/documents/ask', requireAuth, aiRateLimiter, limitConcurrentAi(2), askDocument);
+router.get('/documents/:id/file', requireAuth, getDocumentFile);
 router.get('/documents/:id', requireAuth, getDocument);
 router.delete('/documents/:id', requireAuth, deleteDocument);
 

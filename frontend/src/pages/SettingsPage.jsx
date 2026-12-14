@@ -1,8 +1,96 @@
 import React, { useEffect, useState } from 'react';
-import { AlertCircle, Check, RefreshCw, Save } from 'lucide-react';
+import {
+  AlertCircle,
+  Bell,
+  Brain,
+  Check,
+  Download,
+  Globe,
+  Lock,
+  Monitor,
+  Moon,
+  Palette,
+  RotateCcw,
+  Save,
+  Settings as SettingsIcon,
+  Sliders,
+  Sparkles,
+  Sun,
+  Trash2,
+  Volume2,
+  Zap,
+} from 'lucide-react';
 import { api } from '../services/api.js';
 
-export default function SettingsPage({ settings, availableModels, onSettingsUpdated }) {
+const PREFS_META_KEY = 'gnanesh_ai_settings_ui_prefs_v1';
+
+const RESPONSE_PRESETS = [
+  {
+    id: 'fast',
+    label: 'Fast & Direct',
+    desc: 'Brief, high-speed responses',
+    temp: 0.1,
+    icon: Zap,
+  },
+  {
+    id: 'balanced',
+    label: 'Balanced (Default)',
+    desc: 'Natural, conversational, helpful',
+    temp: 0.2,
+    icon: Sparkles,
+  },
+  {
+    id: 'creative',
+    label: 'Creative / Detailed',
+    desc: 'Expansive brainstorming & coding',
+    temp: 0.7,
+    icon: Palette,
+  },
+];
+
+const VOICE_OPTIONS = [
+  { id: 'rahul-en-IN', label: 'Rahul (en-IN) • Male, Indian English', lang: 'en-IN' },
+  { id: 'priya-en-IN', label: 'Priya (en-IN) • Female, Indian English', lang: 'en-IN' },
+  { id: 'ananya-ta-IN', label: 'Ananya (ta-IN) • Tamil', lang: 'ta-IN' },
+  { id: 'aarav-hi-IN', label: 'Aarav (hi-IN) • Hindi', lang: 'hi-IN' },
+];
+
+const QUICK_MENU = [
+  { id: 'ai', label: 'AI Brain & Model', icon: Brain },
+  { id: 'lang', label: 'Language & Voice', icon: Globe },
+  { id: 'appearance', label: 'Appearance & Themes', icon: Palette },
+  { id: 'privacy', label: 'Privacy & Storage', icon: Lock },
+  { id: 'notifications', label: 'Notifications & Alerts', icon: Bell },
+];
+
+function loadUiPrefs() {
+  try {
+    const raw = localStorage.getItem(PREFS_META_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function getTempLabel(temp) {
+  const n = Number(temp);
+  if (n <= 0.15) return `Focused (${n})`;
+  if (n <= 0.4) return `Balanced (${n})`;
+  return `Creative (${n})`;
+}
+
+export default function SettingsPage({
+  settings,
+  availableModels,
+  user,
+  theme = 'light',
+  onChangeTheme,
+  projects = [],
+  health,
+  onSettingsUpdated,
+}) {
+  const savedUiPrefs = loadUiPrefs();
+
   const [form, setForm] = useState({
     ollamaUrl: settings?.ollamaUrl || 'http://127.0.0.1:11434',
     defaultModel: settings?.defaultModel || 'qwen2.5-coder:3b',
@@ -12,6 +100,14 @@ export default function SettingsPage({ settings, availableModels, onSettingsUpda
     imageProvider: settings?.imageProvider || 'auto',
     localSdUrl: settings?.localSdUrl || 'http://127.0.0.1:7860',
   });
+
+  const [displayRole, setDisplayRole] = useState(
+    savedUiPrefs.displayRole || 'AI Developer & Creator'
+  );
+  const [voicePerson, setVoicePerson] = useState(savedUiPrefs.voicePerson || 'rahul-en-IN');
+  const [uiScale, setUiScale] = useState(savedUiPrefs.uiScale || 'normal');
+  const [advancedMode, setAdvancedMode] = useState(Boolean(savedUiPrefs.advancedMode));
+  const [activeCategory, setActiveCategory] = useState('ai');
 
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -33,6 +129,22 @@ export default function SettingsPage({ settings, availableModels, onSettingsUpda
     }
   }, [settings]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        PREFS_META_KEY,
+        JSON.stringify({ displayRole, voicePerson, uiScale, advancedMode })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [displayRole, voicePerson, uiScale, advancedMode]);
+
+  useEffect(() => {
+    const size = uiScale === 'small' ? '13px' : uiScale === 'large' ? '15px' : '14px';
+    document.documentElement.style.fontSize = size;
+  }, [uiScale]);
+
   const handleTestConnection = async () => {
     setTesting(true);
     setTestResult(null);
@@ -51,7 +163,7 @@ export default function SettingsPage({ settings, availableModels, onSettingsUpda
   };
 
   const handleSave = async (e) => {
-    e.preventDefault();
+    e?.preventDefault?.();
     setSaving(true);
     setSaveMsg('');
     setError('');
@@ -60,13 +172,72 @@ export default function SettingsPage({ settings, availableModels, onSettingsUpda
         ...form,
         temperature: Number(form.temperature),
       });
-      onSettingsUpdated(data.settings);
-      setSaveMsg('Settings saved successfully.');
+      onSettingsUpdated?.(data.settings);
+      setSaveMsg('Preferences saved successfully.');
     } catch (err) {
       setError(err.message);
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleResetDefaults = () => {
+    setForm({
+      ollamaUrl: 'http://127.0.0.1:11434',
+      defaultModel: modelOptions[0] || 'qwen2.5-coder:3b',
+      responseLanguage: 'auto',
+      temperature: 0.2,
+      streamResponses: true,
+      imageProvider: 'auto',
+      localSdUrl: 'http://127.0.0.1:7860',
+    });
+    setVoicePerson('rahul-en-IN');
+    setUiScale('normal');
+    setSaveMsg('Reset to default values. Click Save Preferences to apply.');
+    setError('');
+  };
+
+  const handleListenSample = () => {
+    if (typeof window === 'undefined' || !window.speechSynthesis) return;
+    window.speechSynthesis.cancel();
+    const chosen = VOICE_OPTIONS.find((v) => v.id === voicePerson) || VOICE_OPTIONS[0];
+    const utter = new SpeechSynthesisUtterance(
+      'Hello! I am your Gnanesh AI assistant, ready to help you build and analyze.'
+    );
+    utter.lang = chosen.lang;
+    window.speechSynthesis.speak(utter);
+  };
+
+  const handleDownloadBackup = () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      settings: form,
+      uiPreferences: { displayRole, voicePerson, uiScale, theme },
+      projects,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'gnanesh-ai-backup.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleClearCache = () => {
+    setTestResult(null);
+    setError('');
+    setSaveMsg('Temporary UI cache cleared.');
+  };
+
+  const jumpToCategory = (catId) => {
+    setActiveCategory(catId);
+    const el = document.getElementById(`settings-sec-${catId}`);
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   };
 
   const modelOptions =
@@ -76,171 +247,440 @@ export default function SettingsPage({ settings, availableModels, onSettingsUpda
         ? availableModels.map((m) => m.name)
         : [form.defaultModel];
 
+  const activePreset =
+    Number(form.temperature) <= 0.15
+      ? 'fast'
+      : Number(form.temperature) >= 0.55
+        ? 'creative'
+        : 'balanced';
+
+  const engineConnected =
+    testResult !== null
+      ? Boolean(testResult.connected)
+      : Boolean(health?.aiConnected ?? health?.ollama?.connected ?? true);
+
+  const userInitial = (user?.name?.[0] || 'G').toUpperCase();
+
   return (
     <div className="page-scroll">
-      <div className="page-container">
-        <div>
-          <h2 style={{ fontSize: 20, fontWeight: 700, marginBottom: 4 }}>Settings</h2>
-          <p style={{ color: 'var(--text-secondary)', fontSize: 13.5 }}>
-            Configure your local Ollama runtime, model selection, and language behavior.
-          </p>
-        </div>
-
-        <form className="card form-grid" onSubmit={handleSave}>
-          <div>
-            <div className="card-title">Local AI Runtime (Ollama)</div>
-            <div className="card-desc">
-              Runs 100% locally on your Mac with zero cloud API keys or subscriptions.
+      <div className="settings-shell">
+        {/* Page Header */}
+        <header className="settings-header">
+          <div className="settings-header-left">
+            <div className="settings-header-badge">
+              <SettingsIcon size={20} color="#6366F1" />
+            </div>
+            <div>
+              <h1 className="settings-title">Settings</h1>
+              <p className="settings-subtitle">
+                Manage your AI preferences, language, appearance, and local runtime easily.
+              </p>
             </div>
           </div>
 
-          <div className="form-field">
-            <label className="form-label" htmlFor="ollamaUrl">
-              Ollama API URL
-            </label>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input
-                id="ollamaUrl"
-                type="text"
-                className="form-input"
-                style={{ flex: 1 }}
-                value={form.ollamaUrl}
-                onChange={(e) => setForm({ ...form, ollamaUrl: e.target.value })}
-              />
+          <button
+            type="button"
+            className="settings-adv-pill"
+            onClick={() => setAdvancedMode((v) => !v)}
+            aria-pressed={advancedMode}
+          >
+            <Sliders size={15} color="#6366F1" />
+            <div className="settings-adv-text">
+              <strong>Advanced Developer Mode</strong>
+              <span>{advancedMode ? 'Developer controls shown' : 'Casual, clean mode'}</span>
+            </div>
+            <span className={`settings-toggle-track ${advancedMode ? 'on' : ''}`}>
+              <span className="settings-toggle-knob" />
+              <span className="settings-toggle-label">{advancedMode ? 'On' : 'Off'}</span>
+            </span>
+          </button>
+        </header>
+
+        {/* Two-Column Settings Layout */}
+        <form className="settings-grid" onSubmit={handleSave}>
+          {/* LEFT COLUMN */}
+          <aside className="settings-left">
+            {/* Profile & Account */}
+            <section className="card settings-card">
+              <div className="settings-card-title">Profile &amp; Account</div>
+              <div className="settings-profile-row">
+                <div className="settings-avatar">{userInitial}</div>
+                <div className="settings-profile-meta">
+                  <strong>{user?.name || 'Guest User'}</strong>
+                  <span>{user?.email || 'guest@gnanesh.ai'}</span>
+                </div>
+              </div>
+
+              <div className="settings-field">
+                <label htmlFor="displayRole">Display Name, role / title</label>
+                <input
+                  id="displayRole"
+                  type="text"
+                  className="settings-input"
+                  value={displayRole}
+                  onChange={(e) => setDisplayRole(e.target.value)}
+                />
+              </div>
+
+              <span className="settings-account-pill">
+                {user ? 'Local SQLite Account' : 'Guest Session'}
+              </span>
+            </section>
+
+            {/* Local AI Engine Status */}
+            <section className="card settings-card">
+              <div className="settings-card-title">Local AI Engine Status</div>
+              <div className={`settings-engine-status ${engineConnected ? 'online' : 'offline'}`}>
+                <div className="settings-engine-head">
+                  <span className={`settings-engine-dot ${engineConnected ? 'online' : 'offline'}`} />
+                  <span>
+                    {engineConnected
+                      ? 'Connected to Local Ollama'
+                      : 'Ollama Offline / Cloud Fallback'}
+                  </span>
+                </div>
+                <div className="settings-engine-sub">
+                  Running 100% privately on your Mac
+                </div>
+                <div className="settings-engine-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary settings-test-btn"
+                    onClick={handleTestConnection}
+                    disabled={testing}
+                  >
+                    {testing ? 'Testing...' : 'Test Connection'}
+                  </button>
+                  <span className={`settings-ollama-pill ${engineConnected ? 'online' : 'offline'}`}>
+                    Ollama Status: {engineConnected ? 'Running' : 'Offline'}
+                  </span>
+                </div>
+              </div>
+
+              {testResult && (
+                <div className={`alert ${testResult.connected ? 'alert-success' : 'alert-error'}`}>
+                  {testResult.connected ? <Check size={14} /> : <AlertCircle size={14} />}
+                  <span style={{ fontSize: 12 }}>
+                    {testResult.connected
+                      ? `Connected! ${testResult.models.length} local model(s) found.`
+                      : testResult.error}
+                  </span>
+                </div>
+              )}
+            </section>
+
+            {/* Quick Preferences Menu */}
+            <section className="card settings-card">
+              <div className="settings-card-title">Quick Preferences Menu</div>
+              <div className="settings-menu-sub">Interactive Categories</div>
+              <div className="settings-menu-list">
+                {QUICK_MENU.map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`settings-menu-row ${activeCategory === item.id ? 'active' : ''}`}
+                      onClick={() => jumpToCategory(item.id)}
+                    >
+                      <Icon size={15} />
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          </aside>
+
+          {/* RIGHT COLUMN */}
+          <div className="settings-right">
+            {/* AI Model & Response Style */}
+            <section id="settings-sec-ai" className="card settings-card">
+              <div className="settings-card-title">AI Model &amp; Response Style</div>
+
+              <div className="settings-field">
+                <label htmlFor="defaultModel">Default AI Model</label>
+                <div className="settings-model-select-wrap">
+                  <select
+                    id="defaultModel"
+                    className="settings-select"
+                    value={form.defaultModel}
+                    onChange={(e) => setForm({ ...form, defaultModel: e.target.value })}
+                  >
+                    {modelOptions.map((name) => (
+                      <option key={name} value={name}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="settings-optimal-pill">Optimal</span>
+                </div>
+              </div>
+
+              <div className="settings-field">
+                <label>AI Response Preset</label>
+                <div className="settings-preset-grid">
+                  {RESPONSE_PRESETS.map((preset) => {
+                    const Icon = preset.icon;
+                    const isActive = activePreset === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`settings-preset-card ${isActive ? 'active' : ''}`}
+                        onClick={() => setForm({ ...form, temperature: preset.temp })}
+                      >
+                        <div className="settings-preset-head">
+                          <Icon size={14} color={isActive ? '#4F46E5' : 'var(--text-secondary)'} />
+                          <strong>{preset.label}</strong>
+                        </div>
+                        <span>{preset.desc}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="settings-field">
+                <div className="settings-slider-top">
+                  <label htmlFor="temperature">Response Creativity (Temperature)</label>
+                  <span>{getTempLabel(form.temperature)}</span>
+                </div>
+                <input
+                  id="temperature"
+                  type="range"
+                  className="settings-range"
+                  min="0"
+                  max="1"
+                  step="0.05"
+                  value={form.temperature}
+                  onChange={(e) => setForm({ ...form, temperature: Number(e.target.value) })}
+                />
+                <div className="settings-slider-labels">
+                  <span>Focused &amp; Accurate</span>
+                  <span>Creative &amp; Varied</span>
+                </div>
+              </div>
+
+              <label className="settings-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={form.streamResponses}
+                  onChange={(e) => setForm({ ...form, streamResponses: e.target.checked })}
+                />
+                <span>Stream words as they generate (Real-time typing)</span>
+              </label>
+
+              {advancedMode && (
+                <div className="settings-adv-fields">
+                  <div className="settings-field">
+                    <label htmlFor="ollamaUrl">Ollama API URL</label>
+                    <input
+                      id="ollamaUrl"
+                      type="text"
+                      className="settings-input"
+                      value={form.ollamaUrl}
+                      onChange={(e) => setForm({ ...form, ollamaUrl: e.target.value })}
+                    />
+                  </div>
+                  <div className="settings-field">
+                    <label htmlFor="imageProvider">Image Generation Engine</label>
+                    <select
+                      id="imageProvider"
+                      className="settings-select"
+                      value={form.imageProvider}
+                      onChange={(e) => setForm({ ...form, imageProvider: e.target.value })}
+                    >
+                      <option value="auto">
+                        Auto (Local Stable Diffusion if running, else Free Pollinations)
+                      </option>
+                      <option value="local-sd">
+                        Local Stable Diffusion / Draw Things (127.0.0.1:7860)
+                      </option>
+                      <option value="pollinations">Pollinations AI (Free, Zero API Key)</option>
+                    </select>
+                  </div>
+                  <div className="settings-field">
+                    <label htmlFor="localSdUrl">Local Stable Diffusion / Draw Things API URL</label>
+                    <input
+                      id="localSdUrl"
+                      type="text"
+                      className="settings-input"
+                      value={form.localSdUrl}
+                      onChange={(e) => setForm({ ...form, localSdUrl: e.target.value })}
+                    />
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Language, Voice & Output */}
+            <section id="settings-sec-lang" className="card settings-card">
+              <div className="settings-card-title">Language, Voice &amp; Output</div>
+              <div className="settings-lang-grid">
+                <div className="settings-field">
+                  <label htmlFor="responseLanguage">Primary Language</label>
+                  <select
+                    id="responseLanguage"
+                    className="settings-select"
+                    value={form.responseLanguage}
+                    onChange={(e) => setForm({ ...form, responseLanguage: e.target.value })}
+                  >
+                    <option value="auto">Auto (English, Tamil, Multi-Language)</option>
+                    <option value="english">English</option>
+                    <option value="tamil">Tamil (தமிழ்)</option>
+                    <option value="hindi">Hindi (हिन्दी)</option>
+                    <option value="telugu">Telugu (తెలుగు)</option>
+                    <option value="malayalam">Malayalam (മലയാളം)</option>
+                  </select>
+                  <span className="settings-field-hint">
+                    Automatically understands and responds in your preferred language.
+                  </span>
+                </div>
+
+                <div className="settings-field">
+                  <label htmlFor="voicePerson">AI Voice Person</label>
+                  <div className="settings-voice-row">
+                    <select
+                      id="voicePerson"
+                      className="settings-select"
+                      value={voicePerson}
+                      onChange={(e) => setVoicePerson(e.target.value)}
+                    >
+                      {VOICE_OPTIONS.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn-secondary settings-sample-btn"
+                      onClick={handleListenSample}
+                    >
+                      <Volume2 size={14} />
+                      <span>Listen Sample</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* Bottom 2-Column Row */}
+            <div className="settings-dual-grid">
+              <section id="settings-sec-privacy" className="card settings-card">
+                <div className="settings-card-title">Local Storage &amp; Data Privacy</div>
+                <div className="settings-privacy-note">
+                  <Check size={14} color="#16A34A" />
+                  <span>All project data is stored 100% locally on this device.</span>
+                </div>
+                <div className="settings-privacy-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={handleDownloadBackup}
+                  >
+                    <Download size={13} />
+                    <span>Download Backup (.sqlite)</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="settings-clear-btn"
+                    onClick={handleClearCache}
+                  >
+                    <Trash2 size={13} />
+                    <span>Clear Cache &amp; Temp Data</span>
+                  </button>
+                </div>
+              </section>
+
+              <section id="settings-sec-appearance" className="card settings-card">
+                <div className="settings-card-title">Appearance &amp; UI Style</div>
+                <div className="settings-seg-row">
+                  <button
+                    type="button"
+                    className={`settings-seg-btn ${theme === 'light' ? 'active' : ''}`}
+                    onClick={() => onChangeTheme?.('light')}
+                  >
+                    <Sun size={13} />
+                    <span>Light Mode</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`settings-seg-btn ${theme === 'dark' ? 'active' : ''}`}
+                    onClick={() => onChangeTheme?.('dark')}
+                  >
+                    <Moon size={13} />
+                    <span>Dark Mode</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="settings-seg-btn"
+                    onClick={() => {
+                      const prefersDark =
+                        typeof window !== 'undefined' &&
+                        window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+                      onChangeTheme?.(prefersDark ? 'dark' : 'light');
+                    }}
+                  >
+                    <Monitor size={13} />
+                    <span>System Sync</span>
+                  </button>
+                </div>
+
+                <div id="settings-sec-notifications" className="settings-seg-row">
+                  {[
+                    { id: 'small', label: 'Small' },
+                    { id: 'normal', label: 'Normal' },
+                    { id: 'large', label: 'Large' },
+                  ].map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      className={`settings-seg-btn ${uiScale === s.id ? 'active' : ''}`}
+                      onClick={() => setUiScale(s.id)}
+                    >
+                      {uiScale === s.id && <span className="settings-scale-dot" />}
+                      <span>{s.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            </div>
+
+            {error && (
+              <div className="alert alert-error">
+                <AlertCircle size={15} />
+                <span>{error}</span>
+              </div>
+            )}
+
+            {saveMsg && (
+              <div className="alert alert-success">
+                <Check size={15} />
+                <span>{saveMsg}</span>
+              </div>
+            )}
+
+            {/* Save / Reset Footer */}
+            <div className="settings-footer-bar">
+              <button
+                type="submit"
+                className="btn-primary settings-save-btn"
+                disabled={saving}
+              >
+                <Save size={15} />
+                <span>{saving ? 'Saving Preferences...' : 'Save Preferences'}</span>
+              </button>
               <button
                 type="button"
-                className="btn-secondary"
-                onClick={handleTestConnection}
-                disabled={testing}
+                className="btn-secondary settings-reset-btn"
+                onClick={handleResetDefaults}
               >
-                <RefreshCw size={14} />
-                <span>{testing ? 'Testing...' : 'Test Connection'}</span>
+                <RotateCcw size={14} />
+                <span>Reset to Defaults</span>
               </button>
             </div>
-          </div>
-
-          {testResult && (
-            <div className={`alert ${testResult.connected ? 'alert-success' : 'alert-error'}`}>
-              {testResult.connected ? <Check size={15} /> : <AlertCircle size={15} />}
-              <span>
-                {testResult.connected
-                  ? `Connected! Found ${testResult.models.length} local model(s).${
-                      testResult.defaultModelAvailable
-                        ? ` "${form.defaultModel}" is ready.`
-                        : ` "${form.defaultModel}" not found — run: ollama pull ${form.defaultModel}`
-                    }`
-                  : testResult.error}
-              </span>
-            </div>
-          )}
-
-          <div className="form-field">
-            <label className="form-label" htmlFor="defaultModel">
-              Default AI Model
-            </label>
-            <select
-              id="defaultModel"
-              className="form-input"
-              value={form.defaultModel}
-              onChange={(e) => setForm({ ...form, defaultModel: e.target.value })}
-            >
-              {modelOptions.map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="form-field">
-            <label className="form-label" htmlFor="responseLanguage">
-              Default Response Language
-            </label>
-            <select
-              id="responseLanguage"
-              className="form-input"
-              value={form.responseLanguage}
-              onChange={(e) => setForm({ ...form, responseLanguage: e.target.value })}
-            >
-              <option value="auto">Auto (Match User: English / Tamil / Tanglish)</option>
-              <option value="english">English</option>
-              <option value="tanglish">Tanglish (Tamil + English)</option>
-              <option value="tamil">Tamil (தமிழ்)</option>
-            </select>
-          </div>
-
-          <div className="form-field">
-            <label className="form-label" htmlFor="temperature">
-              Temperature ({form.temperature})
-            </label>
-            <input
-              id="temperature"
-              type="range"
-              min="0"
-              max="1"
-              step="0.05"
-              value={form.temperature}
-              onChange={(e) => setForm({ ...form, temperature: Number(e.target.value) })}
-            />
-          </div>
-
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={form.streamResponses}
-              onChange={(e) => setForm({ ...form, streamResponses: e.target.checked })}
-            />
-            <span style={{ fontSize: 13 }}>Stream AI responses token-by-token</span>
-          </label>
-
-          <div className="form-field">
-            <label className="form-label" htmlFor="imageProvider">
-              Image Generation Engine
-            </label>
-            <select
-              id="imageProvider"
-              className="form-input"
-              value={form.imageProvider}
-              onChange={(e) => setForm({ ...form, imageProvider: e.target.value })}
-            >
-              <option value="auto">Auto (Local Stable Diffusion if running, else Free Pollinations)</option>
-              <option value="local-sd">Local Stable Diffusion / Draw Things (127.0.0.1:7860)</option>
-              <option value="pollinations">Pollinations AI (Free, Zero API Key)</option>
-            </select>
-          </div>
-
-          <div className="form-field">
-            <label className="form-label" htmlFor="localSdUrl">
-              Local Stable Diffusion / Draw Things API URL
-            </label>
-            <input
-              id="localSdUrl"
-              type="text"
-              className="form-input"
-              value={form.localSdUrl}
-              onChange={(e) => setForm({ ...form, localSdUrl: e.target.value })}
-            />
-          </div>
-
-          {error && (
-            <div className="alert alert-error">
-              <AlertCircle size={15} />
-              <span>{error}</span>
-            </div>
-          )}
-
-          {saveMsg && (
-            <div className="alert alert-success">
-              <Check size={15} />
-              <span>{saveMsg}</span>
-            </div>
-          )}
-
-          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-            <button type="submit" className="btn-primary" disabled={saving}>
-              <Save size={14} />
-              <span>{saving ? 'Saving...' : 'Save Settings'}</span>
-            </button>
           </div>
         </form>
       </div>

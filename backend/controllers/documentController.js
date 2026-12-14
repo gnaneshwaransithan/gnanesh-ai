@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import mammoth from 'mammoth';
 import db, { getAllSettings } from '../database/db.js';
 import { safeJsonParse } from './projectController.js';
 import { parseUploadedDocument } from '../services/documentParser.js';
@@ -26,6 +27,29 @@ const DOWNLOAD_MIME_TYPES = {
   md: 'text/markdown; charset=utf-8',
 };
 
+const UPLOADED_DOCS_DIR = path.resolve(path.dirname(GENERATED_DOCS_DIR), 'uploaded-docs');
+fs.mkdirSync(UPLOADED_DOCS_DIR, { recursive: true });
+
+function getUploadedDocPath(id, fileType) {
+  const safeId = path.basename(String(id || '')).replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeExt = String(fileType || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!safeId || !safeExt) return null;
+  return path.join(UPLOADED_DOCS_DIR, `${safeId}.${safeExt}`);
+}
+
+async function buildDocxHtmlPreview(buffer) {
+  if (!buffer) return '';
+  try {
+    const result = await mammoth.convertToHtml({ buffer });
+    const rawHtml = String(result?.value || '');
+    return rawHtml
+      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
+      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  } catch {
+    return '';
+  }
+}
+
 export async function uploadDocument(req, res, next) {
   try {
     const parsed = await parseUploadedDocument(req.file);
@@ -47,6 +71,16 @@ export async function uploadDocument(req, res, next) {
       ]
     );
 
+    const filePath = getUploadedDocPath(id, parsed.fileType);
+    if (filePath && req.file?.buffer) {
+      await fs.promises.writeFile(filePath, req.file.buffer);
+    }
+
+    const htmlPreview =
+      parsed.fileType === 'docx' && req.file?.buffer
+        ? await buildDocxHtmlPreview(req.file.buffer)
+        : '';
+
     return res.status(201).json({
       document: {
         id,
@@ -55,6 +89,9 @@ export async function uploadDocument(req, res, next) {
         sizeBytes: parsed.sizeBytes,
         metadata: parsed.metadata,
         preview: parsed.extractedText.slice(0, 1200),
+        hasOriginalFile: Boolean(filePath),
+        fileUrl: filePath ? `/api/documents/${id}/file` : '',
+        htmlPreview,
         createdAt: now,
       },
     });
@@ -101,6 +138,18 @@ export async function getDocument(req, res, next) {
     if (!row) {
       return res.status(404).json({ error: 'Document not found.' });
     }
+    const filePath = getUploadedDocPath(row.id, row.file_type);
+    const hasOriginalFile = Boolean(filePath && fs.existsSync(filePath));
+    let htmlPreview = '';
+    if (row.file_type === 'docx' && hasOriginalFile) {
+      try {
+        const buffer = await fs.promises.readFile(filePath);
+        htmlPreview = await buildDocxHtmlPreview(buffer);
+      } catch {
+        htmlPreview = '';
+      }
+    }
+
     return res.json({
       document: {
         id: row.id,
@@ -109,6 +158,9 @@ export async function getDocument(req, res, next) {
         sizeBytes: row.size_bytes,
         extractedText: row.extracted_text,
         metadata: safeJsonParse(row.metadata_json, {}, `document:${row.id}`),
+        hasOriginalFile,
+        fileUrl: hasOriginalFile ? `/api/documents/${row.id}/file` : '',
+        htmlPreview,
         createdAt: row.created_at,
       },
     });
@@ -117,14 +169,49 @@ export async function getDocument(req, res, next) {
   }
 }
 
+export async function getDocumentFile(req, res, next) {
+  try {
+    const row = await db.queryOne(
+      `SELECT id, filename, file_type
+       FROM documents
+       WHERE id = ? AND user_id = ?`,
+      [req.params.id, req.user.id]
+    );
+    if (!row) {
+      return res.status(404).json({ error: 'Document not found.' });
+    }
+    const filePath = getUploadedDocPath(row.id, row.file_type);
+    if (!filePath || !fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Original document file is not available on disk.' });
+    }
+    const mimeType = DOWNLOAD_MIME_TYPES[row.file_type] || 'application/octet-stream';
+    const safeFilename = path.basename(String(row.filename || `document.${row.file_type}`)).replace(/["\r\n]/g, '_');
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Content-Disposition', `inline; filename="${safeFilename}"`);
+    return res.sendFile(filePath);
+  } catch (err) {
+    return next(err);
+  }
+}
+
 export async function deleteDocument(req, res, next) {
   try {
+    const existing = await db.queryOne(
+      'SELECT id, file_type FROM documents WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
     const result = await db.execute('DELETE FROM documents WHERE id = ? AND user_id = ?', [
       req.params.id,
       req.user.id,
     ]);
     if (result.changes === 0) {
       return res.status(404).json({ error: 'Document not found.' });
+    }
+    if (existing) {
+      const filePath = getUploadedDocPath(existing.id, existing.file_type);
+      if (filePath) {
+        fs.promises.unlink(filePath).catch(() => {});
+      }
     }
     return res.json({ deleted: true, id: req.params.id });
   } catch (err) {

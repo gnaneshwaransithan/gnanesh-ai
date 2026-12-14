@@ -90,13 +90,13 @@ export const RETAILER_ADAPTERS = [
       const $ = cheerio.load(html);
       const urls = [];
       const seen = new Set();
-      $('a[href*="/dp/"]').each((_, el) => {
+      $('a[href*="/dp/"], a[href*="/gp/product/"]').each((_, el) => {
         if (urls.length >= 2) return;
         const href = cleanText($(el).attr('href'));
         if (!href) return;
         try {
           const abs = new URL(href, 'https://www.amazon.in');
-          const m = abs.pathname.match(/\/dp\/([A-Z0-9]{10})/i);
+          const m = abs.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})/i);
           if (!m) return;
           const cleanUrl = `https://www.amazon.in/dp/${m[1].toUpperCase()}`;
           if (!seen.has(cleanUrl)) {
@@ -142,12 +142,61 @@ export const RETAILER_ADAPTERS = [
     extractSearchUrls(html) {
       const $ = cheerio.load(html);
       const urls = [];
-      $('a[href*="/p/"]').each((_, el) => {
+      $('a[href*="/p/"], a[href*="/product/"]').each((_, el) => {
         if (urls.length >= 2) return;
         const href = cleanText($(el).attr('href'));
         if (!href) return;
         try {
           const abs = new URL(href, 'https://www.reliancedigital.in');
+          abs.search = '';
+          abs.hash = '';
+          if (!urls.includes(abs.href)) urls.push(abs.href);
+        } catch {
+          // ignore
+        }
+      });
+      return urls;
+    },
+  },
+  {
+    id: 'myntra',
+    name: 'Myntra',
+    domains: ['myntra.com'],
+    searchUrl: (q) => `https://www.myntra.com/${encodeURIComponent(cleanText(q).replace(/\s+/g, '-'))}`,
+    extractSearchUrls(html) {
+      const $ = cheerio.load(html);
+      const urls = [];
+      $('a[href*="/buy"]').each((_, el) => {
+        if (urls.length >= 2) return;
+        const href = cleanText($(el).attr('href'));
+        if (!href) return;
+        try {
+          const abs = new URL(href, 'https://www.myntra.com');
+          abs.search = '';
+          abs.hash = '';
+          if (!urls.includes(abs.href)) urls.push(abs.href);
+        } catch {
+          // ignore
+        }
+      });
+      return urls;
+    },
+  },
+  {
+    id: 'tatacliq',
+    name: 'Tata CLiQ',
+    domains: ['tatacliq.com'],
+    searchUrl: (q) =>
+      `https://www.tatacliq.com/search/?searchCategory=all&text=${encodeURIComponent(q)}`,
+    extractSearchUrls(html) {
+      const $ = cheerio.load(html);
+      const urls = [];
+      $('a[href*="/p-"]').each((_, el) => {
+        if (urls.length >= 2) return;
+        const href = cleanText($(el).attr('href'));
+        if (!href) return;
+        try {
+          const abs = new URL(href, 'https://www.tatacliq.com');
           abs.search = '';
           abs.hash = '';
           if (!urls.includes(abs.href)) urls.push(abs.href);

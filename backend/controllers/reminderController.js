@@ -7,6 +7,10 @@ import {
   parseNaturalReminder,
   updateReminder,
 } from '../services/reminderService.js';
+import {
+  dispatchEmailReminder,
+  dispatchWhatsAppReminder,
+} from '../services/reminderDispatchService.js';
 
 export function parseReminderHandler(req, res) {
   const text = String(req.body?.text || '').trim();
@@ -81,7 +85,27 @@ export async function deleteReminderHandler(req, res, next) {
 export async function checkDueRemindersHandler(req, res, next) {
   try {
     const due = await getDueAndMarkNotified(req.user?.id || 'local-dev-guest');
-    return res.json({ due });
+    const targets = req.body?.targets && typeof req.body.targets === 'object' ? req.body.targets : {};
+    const delivery = [];
+    for (const item of due) {
+      const itemTarget = targets[item.id] || {};
+      const [waRes, emailRes] = await Promise.all([
+        dispatchWhatsAppReminder({
+          to: itemTarget.phone || '',
+          title: item.title,
+          dueAt: item.due_at,
+          timezone: item.timezone,
+        }).catch((e) => ({ sent: false, provider: 'whatsapp', reason: e.message })),
+        dispatchEmailReminder({
+          to: itemTarget.email || req.user?.email || '',
+          title: item.title,
+          dueAt: item.due_at,
+          timezone: item.timezone,
+        }).catch((e) => ({ sent: false, provider: 'email', reason: e.message })),
+      ]);
+      delivery.push({ id: item.id, whatsapp: waRes, email: emailRes });
+    }
+    return res.json({ due, delivery });
   } catch (err) {
     return next(err);
   }
