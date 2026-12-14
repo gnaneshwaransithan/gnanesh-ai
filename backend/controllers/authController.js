@@ -247,6 +247,24 @@ export async function googleAuthCallback(req, res) {
     });
 
     if (!tokenRes.ok) {
+      const errorPayload = await tokenRes.json().catch(() => null);
+      const rawError = typeof errorPayload?.error === 'string' ? errorPayload.error : '';
+      const rawDescription =
+        typeof errorPayload?.error_description === 'string' ? errorPayload.error_description : '';
+      const safeError = rawError.replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 64) || 'unknown';
+      const safeDescription = rawDescription
+        .replace(/[\r\n\t]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .replace(/["'`]/g, '')
+        .trim()
+        .slice(0, 160);
+
+      console.error('[Google OAuth Token Exchange Failed]', {
+        status: tokenRes.status,
+        error: safeError,
+        errorDescription: safeDescription,
+      });
+
       return redirectWithError('Failed to exchange Google authorization code.');
     }
     const tokenData = await tokenRes.json();
