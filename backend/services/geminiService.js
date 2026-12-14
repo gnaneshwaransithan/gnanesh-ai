@@ -96,9 +96,53 @@ export function buildGeminiError(res, errBody, targetModel) {
     return err;
   }
 
+  if (res.status === 503) {
+    const err = new Error('AI service is temporarily busy. Please try again in a moment.');
+    err.status = 503;
+    err.upstreamStatus = 503;
+    return err;
+  }
+
   const err = new Error(`Gemini error (${res.status}): ${rawMsg}`);
   err.status = res.status >= 400 && res.status < 500 ? 400 : 502;
+  err.upstreamStatus = res.status;
   return err;
+}
+
+const GEMINI_503_RETRY_DELAY_MS = 800;
+
+function sleepWithAbort(ms, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+async function fetchGeminiWithSingle503Retry(
+  url,
+  fetchInit,
+  signal,
+  retryDelayMs = GEMINI_503_RETRY_DELAY_MS
+) {
+  const res = await fetch(url, { ...fetchInit, signal });
+  if (res.status !== 503) {
+    return res;
+  }
+
+  // Drain/cancel first 503 body before waiting to retry once
+  await res.body?.cancel?.().catch(() => {});
+  await sleepWithAbort(retryDelayMs, signal);
+  return fetch(url, { ...fetchInit, signal });
 }
 
 /**
@@ -111,28 +155,33 @@ export async function streamGeminiChat({
   maxTokens = 2048,
   signal,
   onToken,
+  retryDelayMs = GEMINI_503_RETRY_DELAY_MS,
 }) {
   const apiKey = getApiKeyOrThrow();
   const targetModel = (model && model.startsWith('gemini') ? model : GEMINI_MODEL).trim();
   const { systemInstruction, contents } = formatMessagesForGemini(messages);
 
   const url = `${GEMINI_API_BASE}/${encodeURIComponent(targetModel)}:streamGenerateContent?alt=sse`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
+  const res = await fetchGeminiWithSingle503Retry(
+    url,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        ...(systemInstruction ? { systemInstruction } : {}),
+        contents,
+        generationConfig: {
+          temperature,
+          maxOutputTokens: maxTokens,
+        },
+      }),
     },
     signal,
-    body: JSON.stringify({
-      ...(systemInstruction ? { systemInstruction } : {}),
-      contents,
-      generationConfig: {
-        temperature,
-        maxOutputTokens: maxTokens,
-      },
-    }),
-  });
+    retryDelayMs
+  );
 
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
@@ -195,28 +244,35 @@ export async function completeGeminiChat({
   temperature = 0.2,
   maxTokens = 2048,
   signal,
+  retryDelayMs = GEMINI_503_RETRY_DELAY_MS,
 }) {
   const apiKey = getApiKeyOrThrow();
   const targetModel = (model && model.startsWith('gemini') ? model : GEMINI_MODEL).trim();
   const { systemInstruction, contents } = formatMessagesForGemini(messages);
 
   const url = `${GEMINI_API_BASE}/${encodeURIComponent(targetModel)}:generateContent`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    signal,
-    body: JSON.stringify({
-      ...(systemInstruction ? { systemInstruction } : {}),
-      contents,
-      generationConfig: {
-        temperature,
-        maxOutputTokens: maxTokens,
+  const timeoutSignal = AbortSignal.timeout(45000);
+  const effectiveSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  const res = await fetchGeminiWithSingle503Retry(
+    url,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
       },
-    }),
-  });
+      body: JSON.stringify({
+        ...(systemInstruction ? { systemInstruction } : {}),
+        contents,
+        generationConfig: {
+          temperature,
+          maxOutputTokens: maxTokens,
+        },
+      }),
+    },
+    effectiveSignal,
+    retryDelayMs
+  );
 
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));

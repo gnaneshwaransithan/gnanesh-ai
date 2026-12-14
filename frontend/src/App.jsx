@@ -4,6 +4,12 @@ import Sidebar from './components/Sidebar.jsx';
 import DashboardPage from './pages/DashboardPage.jsx';
 import AuthModal from './components/AuthModal.jsx';
 import { api } from './services/api.js';
+import {
+  normalizePageId,
+  persistPage,
+  readPersistedPage,
+  resolveAccessiblePage,
+} from './utils/navigationUtils.js';
 
 const ChatPage = lazy(() => import('./pages/ChatPage.jsx'));
 const WorkspacePage = lazy(() => import('./pages/WorkspacePage.jsx'));
@@ -44,7 +50,9 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalReason, setAuthModalReason] = useState('');
   const [authBannerError, setAuthBannerError] = useState('');
-  const [activePage, setActivePage] = useState('dashboard');
+  const [activePage, setActivePage] = useState(() =>
+    readPersistedPage(typeof window !== 'undefined' ? window.localStorage : null)
+  );
   const [theme, setTheme] = useState('light');
   const [quickSearch, setQuickSearch] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -79,9 +87,11 @@ export default function App() {
   const loadConversations = useCallback(async () => {
     try {
       const data = await api.listConversations();
-      setConversations(data.conversations || []);
+      const list = data.conversations || [];
+      setConversations(list);
+      return list;
     } catch {
-      // ignore initial load failure
+      return [];
     }
   }, []);
 
@@ -107,7 +117,7 @@ export default function App() {
     }
   }, []);
 
-  const allowLocalUnauthed = import.meta.env.DEV && localDevUnlocked;
+  const allowLocalUnauthed = false;
 
   const refreshSession = useCallback(async () => {
     try {
@@ -174,14 +184,38 @@ export default function App() {
 
   useEffect(() => {
     if (authChecking) return;
+    const accessible = resolveAccessiblePage(activePage, {
+      isAuthenticated: Boolean(user),
+      allowLocalUnauthed,
+    });
+    if (accessible !== activePage) {
+      setActivePage(accessible);
+      return;
+    }
+    persistPage(typeof window !== 'undefined' ? window.localStorage : null, accessible);
+  }, [authChecking, user, allowLocalUnauthed, activePage]);
+
+  useEffect(() => {
+    if (authChecking) return;
     if (user) {
       loadConversations();
       loadSettings();
       loadProjects();
-    } else if (allowLocalUnauthed) {
-      loadSettings();
+    } else {
+      (async () => {
+        const guestConvs = await loadConversations();
+        if (guestConvs.length > 0 && !activeConversationId) {
+          try {
+            const data = await api.getConversation(guestConvs[0].id);
+            setActiveConversationId(guestConvs[0].id);
+            setMessages(data.messages || []);
+          } catch {
+            // ignore
+          }
+        }
+      })();
     }
-  }, [authChecking, user, allowLocalUnauthed, loadSettings, loadConversations, loadProjects]);
+  }, [authChecking, user, loadSettings, loadConversations, loadProjects]);
 
   useEffect(() => {
     if (!authChecking && !user && allowLocalUnauthed && activePage === 'projects') {
@@ -298,24 +332,23 @@ export default function App() {
     }
   };
 
-  const handleAuthenticated = (authedUser) => {
+  const handleAuthenticated = async (authedUser) => {
     setUser(authedUser);
     setGuestQuota(null);
     setAuthBannerError('');
-    setConversations([]);
-    setActiveConversationId(null);
-    setMessages([]);
+    await loadConversations();
   };
 
   const handleNavigate = (page) => {
-    if (!user && !allowLocalUnauthed && page !== 'chat' && page !== 'dashboard' && page !== 'voice') {
+    const target = normalizePageId(page);
+    if (!user && !allowLocalUnauthed && target !== 'chat' && target !== 'dashboard') {
       setAuthModalReason(
-        'Sign in or create a free account to unlock Coding Workspace, Document Studio, Saved Projects, and Settings.'
+        'Sign in or create a free account to unlock Coding Workspace, Document Studio, Image Studio, Voice AI, Saved Projects, and Settings.'
       );
       setAuthModalOpen(true);
       return;
     }
-    setActivePage(page);
+    setActivePage(target);
   };
 
   useEffect(() => {
@@ -359,6 +392,13 @@ export default function App() {
   };
 
   const handleNewChat = () => {
+    if (!user && !allowLocalUnauthed && conversations.length > 0) {
+      setAuthModalReason(
+        'Guest users are limited to one chat conversation. Sign in with Google or email to start a new chat.'
+      );
+      setAuthModalOpen(true);
+      return;
+    }
     setActiveConversationId(null);
     setMessages([]);
     setActivePage('chat');
@@ -435,6 +475,9 @@ export default function App() {
     auditor: 'Website Auditor',
     writing: 'Language & Writing',
     prices: 'Product Price Comparison',
+    voice: 'Voice-to-Voice Chat',
+    compare: 'Image Tools Studio',
+    reminders: 'Smart Reminders',
     projects: 'Saved Projects',
     settings: 'Settings',
   };

@@ -375,6 +375,8 @@ export async function initDatabase() {
     );
   }
 
+  await runMigration003SingleGuestConversation(db);
+
   const now = new Date().toISOString();
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
     await db.execute(
@@ -386,6 +388,50 @@ export async function initDatabase() {
   }
 
   initialized = true;
+}
+
+export async function runMigration003SingleGuestConversation(executor = db) {
+  const mig003 = await executor.queryOne(
+    'SELECT version FROM schema_migrations WHERE version = ?',
+    ['003_single_guest_conversation']
+  );
+  if (mig003) {
+    return { applied: false, alreadyApplied: true };
+  }
+
+  const duplicates = await executor.query(
+    `SELECT guest_id, COUNT(*) AS conversation_count
+     FROM conversations
+     WHERE guest_id IS NOT NULL AND user_id IS NULL
+     GROUP BY guest_id
+     HAVING COUNT(*) > 1`
+  );
+
+  if (Array.isArray(duplicates) && duplicates.length > 0) {
+    const summary = duplicates
+      .slice(0, 10)
+      .map((d) => `${d.guest_id} (count=${Number(d.conversation_count)})`)
+      .join(', ');
+    const extra = duplicates.length > 10 ? ` (+${duplicates.length - 10} more)` : '';
+    const err = new Error(
+      `[Migration 003] Cannot create unique guest conversation index because duplicate guest conversations exist: ${summary}${extra}. Resolve duplicate guest rows manually before re-running migration 003.`
+    );
+    err.code = 'MIGRATION_003_DUPLICATE_GUEST_CONVERSATIONS';
+    err.duplicates = duplicates;
+    throw err;
+  }
+
+  await executor.execute(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_single_guest
+     ON conversations(guest_id)
+     WHERE guest_id IS NOT NULL AND user_id IS NULL`
+  );
+  await executor.execute(
+    'INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+    ['003_single_guest_conversation', new Date().toISOString()]
+  );
+
+  return { applied: true, alreadyApplied: false };
 }
 
 await initDatabase();

@@ -1,4 +1,4 @@
-const API_ORIGIN = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+const API_ORIGIN = (import.meta.env?.VITE_API_URL || '').replace(/\/+$/, '');
 const API_BASE = API_ORIGIN ? `${API_ORIGIN}/api` : '/api';
 
 let csrfToken = '';
@@ -389,7 +389,11 @@ export async function streamPost(
         onDone?.(data);
       } else if (eventType === 'error') {
         receivedTerminalEvent = true;
-        onError?.(new Error(data.error || 'AI error'));
+        const sseErr = new Error(data.error || 'AI error');
+        if (data.guest) {
+          sseErr.guest = data.guest;
+        }
+        onError?.(sseErr);
       }
     }
   }

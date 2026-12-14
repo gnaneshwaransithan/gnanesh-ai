@@ -8,12 +8,14 @@ import {
   GOOGLE_CLIENT_ID,
   GOOGLE_CLIENT_SECRET,
   GOOGLE_REDIRECT_URI,
+  GUEST_COOKIE_NAME,
   NODE_ENV,
   OAUTH_STATE_COOKIE_NAME,
 } from '../config/constants.js';
 import {
   getAuthCookieOptions,
   getEffectiveJwtSecret,
+  getGuestCookieOptions,
   getOrCreateGuestSession,
   hashPassword,
   isLocalDevAuthRelaxed,
@@ -21,6 +23,32 @@ import {
   verifyPassword,
 } from '../middleware/auth.js';
 import { getCsrfCookieOptions, issueCsrfToken } from '../middleware/csrf.js';
+
+async function migrateGuestConversationToUser(req, res, userId) {
+  const rawGuestCookie = req?.cookies?.[GUEST_COOKIE_NAME];
+  if (!rawGuestCookie || !userId) return;
+
+  let guestId = null;
+  try {
+    const decoded = jwt.verify(rawGuestCookie, getEffectiveJwtSecret());
+    if (decoded?.type === 'guest' && decoded?.sub) {
+      guestId = String(decoded.sub);
+    }
+  } catch {
+    return;
+  }
+  if (!guestId) return;
+
+  await db.execute(
+    'UPDATE conversations SET user_id = ?, guest_id = NULL WHERE guest_id = ? AND user_id IS NULL',
+    [userId, guestId]
+  );
+
+  if (res && typeof res.clearCookie === 'function') {
+    const guestOpts = getGuestCookieOptions();
+    res.clearCookie(GUEST_COOKIE_NAME, { ...guestOpts, maxAge: undefined });
+  }
+}
 
 function sanitizeEmail(email) {
   return String(email || '').trim().toLowerCase();
@@ -162,6 +190,8 @@ export async function register(req, res, next) {
       [user.id, user.name, user.email, passwordHash, user.role, user.created_at]
     );
 
+    await migrateGuestConversationToUser(req, res, user.id);
+
     const token = signAuthToken(user);
     res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
     const csrfToken = issueCsrfToken(res);
@@ -197,6 +227,8 @@ export async function login(req, res, next) {
       auth_provider: row.auth_provider || 'local',
       created_at: row.created_at,
     };
+
+    await migrateGuestConversationToUser(req, res, user.id);
 
     const token = signAuthToken(user);
     res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
@@ -395,6 +427,8 @@ export async function googleAuthExchange(req, res, next) {
       auth_provider: row.auth_provider || 'google',
       created_at: row.created_at,
     };
+
+    await migrateGuestConversationToUser(req, res, user.id);
 
     const token = signAuthToken(user);
     res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());

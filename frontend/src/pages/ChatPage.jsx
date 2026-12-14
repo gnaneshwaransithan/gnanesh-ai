@@ -391,6 +391,9 @@ export default function ChatPage({
             }
             tokenBufferRef.current = '';
             setImageStatus('');
+            if (err?.guest) {
+              onGuestQuotaUpdate?.(err.guest);
+            }
             setError(err.message);
             setMessages((prev) =>
               prev.filter((m) => !(m.id === assistantMsgId && !m.content))
@@ -424,6 +427,9 @@ export default function ChatPage({
       handleSend();
     }
   };
+
+  const guestLimitReached =
+    Boolean(isGuest && !allowLocalUnauthed && guestQuota && guestQuota.remainingToday <= 0);
 
   return (
     <div className="chat-page">
@@ -610,6 +616,45 @@ export default function ChatPage({
       </div>
 
       <div className="chat-composer-wrap">
+        {guestLimitReached && (
+          <div className="chat-container" style={{ marginBottom: 10 }}>
+            <div
+              className="alert alert-error"
+              style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}
+            >
+              <span>
+                You&apos;ve used all {guestQuota.dailyLimit} free messages. Sign in to continue chatting.
+              </span>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ padding: '5px 10px', fontSize: 12 }}
+                  onClick={() =>
+                    onRequireAuth?.(
+                      `You've used all ${guestQuota.dailyLimit} free messages. Sign in to continue chatting.`
+                    )
+                  }
+                >
+                  Google Login
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ padding: '5px 10px', fontSize: 12 }}
+                  onClick={() =>
+                    onRequireAuth?.(
+                      `You've used all ${guestQuota.dailyLimit} free messages. Sign in to continue chatting.`
+                    )
+                  }
+                >
+                  Email Login
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {error && (
           <div className="chat-container" style={{ marginBottom: 10 }}>
             <div className="alert alert-error">
@@ -670,10 +715,13 @@ export default function ChatPage({
           <textarea
             className="chat-textarea"
             rows={3}
+            disabled={guestLimitReached}
             placeholder={
-              imageMode
-                ? 'Describe the image to generate with @cf/black-forest-labs/flux-1-schnell...'
-                : 'Ask anything about coding, projects, or ideas...'
+              guestLimitReached
+                ? `You've used all ${guestQuota?.dailyLimit || 15} free messages. Sign in to continue chatting.`
+                : imageMode
+                  ? 'Describe the image to generate with @cf/black-forest-labs/flux-1-schnell...'
+                  : 'Ask anything about coding, projects, or ideas...'
             }
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -787,8 +835,8 @@ export default function ChatPage({
                 <span>{selectedModel?.startsWith('gemini') ? 'Gnanesh AI' : selectedModel}</span>
               </span>
               {isGuest && !allowLocalUnauthed && guestQuota && (
-                <span className="model-indicator" title="Remaining free guest messages today">
-                  {guestQuota.remainingToday} free left
+                <span className="model-indicator" title="Remaining free guest messages">
+                  {guestQuota.remainingToday} / {guestQuota.dailyLimit} free messages remaining
                 </span>
               )}
             </div>
@@ -803,7 +851,7 @@ export default function ChatPage({
                 type="button"
                 className="btn-primary"
                 onClick={() => handleSend()}
-                disabled={!input.trim() && attachments.length === 0}
+                disabled={guestLimitReached || (!input.trim() && attachments.length === 0)}
               >
                 <Send size={14} />
                 <span>Send</span>

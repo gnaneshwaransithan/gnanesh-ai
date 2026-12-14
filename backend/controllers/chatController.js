@@ -22,7 +22,7 @@ import { generateCloudflareImage } from '../services/cloudflareImageService.js';
 import { directImagePrompt } from '../services/imagePromptDirectorService.js';
 import { routeTask } from '../utils/taskRouter.js';
 import { MAX_CHAT_MESSAGE_CHARS } from '../config/constants.js';
-import { consumeGuestQuota } from '../middleware/auth.js';
+import { consumeGuestQuota, refundGuestQuota } from '../middleware/auth.js';
 import { buildLocalWebsiteFallbackReport, fetchAndAnalyzeUrl } from '../services/webFetchService.js';
 
 function buildTitleFromMessage(text) {
@@ -31,10 +31,40 @@ function buildTitleFromMessage(text) {
   return cleaned.length > 52 ? `${cleaned.slice(0, 52)}...` : cleaned;
 }
 
+async function deleteFailedGuestUserMessage(messageId) {
+  if (!messageId) return;
+  try {
+    await db.execute('DELETE FROM messages WHERE id = ?', [messageId]);
+  } catch (delErr) {
+    console.error('[Chat] Failed to clean up orphan user message after 503:', delErr.message);
+  }
+}
+
+export function safeParseAttachments(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err) {
+    console.warn('[Chat] Malformed attachments_json ignored:', err.message);
+    return [];
+  }
+}
+
 export async function listConversations(req, res, next) {
   try {
     if (req.isGuest) {
-      return res.json({ conversations: [] });
+      const rows = await db.query(
+        `SELECT id, title, mode, language_hint, model, created_at, updated_at
+         FROM conversations
+         WHERE guest_id = ? AND user_id IS NULL
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+        [req.guest.id]
+      );
+      return res.json({ conversations: rows });
     }
     const rows = await db.query(
       `SELECT id, title, mode, language_hint, model, created_at, updated_at
@@ -52,14 +82,16 @@ export async function listConversations(req, res, next) {
 
 export async function getConversation(req, res, next) {
   try {
-    if (req.isGuest) {
-      return res.status(401).json({ error: 'Authentication required to access saved conversations.' });
-    }
     const { id } = req.params;
-    const conversation = await db.queryOne('SELECT * FROM conversations WHERE id = ? AND user_id = ?', [
-      id,
-      req.user.id,
-    ]);
+    const conversation = req.isGuest
+      ? await db.queryOne(
+          'SELECT * FROM conversations WHERE id = ? AND guest_id = ? AND user_id IS NULL',
+          [id, req.guest.id]
+        )
+      : await db.queryOne('SELECT * FROM conversations WHERE id = ? AND user_id = ?', [
+          id,
+          req.user.id,
+        ]);
     if (!conversation) {
       return res.status(404).json({ error: 'Conversation not found.' });
     }
@@ -74,7 +106,7 @@ export async function getConversation(req, res, next) {
 
     const messages = rawMessages.map((m) => ({
       ...m,
-      attachments: m.attachments_json ? JSON.parse(m.attachments_json) : [],
+      attachments: safeParseAttachments(m.attachments_json),
     }));
 
     return res.json({ conversation, messages });
@@ -129,16 +161,14 @@ export async function deleteConversation(req, res, next) {
 
 export async function sendChatMessage(req, res, next) {
   try {
-    const settings = await getAllSettings(req.user?.id || null);
     const {
       conversationId,
       message,
       attachments = [],
       history = [],
       model: requestedModel,
-      stream = settings.streamResponses,
+      stream: requestedStream,
     } = req.body || {};
-    const model = resolveModelForProvider(requestedModel, settings.defaultModel);
 
     const userText = String(message || '').trim();
     if (!userText && (!Array.isArray(attachments) || attachments.length === 0)) {
@@ -150,28 +180,41 @@ export async function sendChatMessage(req, res, next) {
       });
     }
 
-    if (req.isGuest && !req.isLocalDevGuest && Array.isArray(attachments) && attachments.length > 0) {
+    if (req.isGuest && Array.isArray(attachments) && attachments.length > 0) {
       return res.status(401).json({
         error: 'Sign in or create a free account to attach files or images.',
         code: 'AUTH_REQUIRED',
       });
     }
 
-    let guestQuota = null;
-    if (req.isGuest && !req.isLocalDevGuest) {
-      guestQuota = await consumeGuestQuota(req.guest.id);
-      if (!guestQuota.allowed) {
-        return res.status(429).json({
-          error: `Daily free guest limit reached (${guestQuota.dailyLimit}/${guestQuota.dailyLimit}). Sign in or create a free account to continue.`,
-          code: 'GUEST_LIMIT_REACHED',
-          guest: guestQuota,
+    const now = new Date().toISOString();
+    let convId = conversationId || null;
+    let isNewConversation = false;
+
+    const [settings, existingGuestConv] = await Promise.all([
+      getAllSettings(req.user?.id || null),
+      req.isGuest
+        ? db.queryOne(
+            'SELECT id FROM conversations WHERE guest_id = ? AND user_id IS NULL ORDER BY created_at ASC LIMIT 1',
+            [req.guest.id]
+          )
+        : Promise.resolve(null),
+    ]);
+
+    const stream = requestedStream !== undefined ? requestedStream : settings.streamResponses;
+    const model = resolveModelForProvider(requestedModel, settings.defaultModel);
+
+    if (req.isGuest) {
+      if (convId && (!existingGuestConv || convId !== existingGuestConv.id)) {
+        return res.status(403).json({
+          error: 'Guest users are limited to one chat conversation. Sign in to start additional chats.',
+          code: 'GUEST_ONE_CONVERSATION',
         });
       }
+      if (!convId && existingGuestConv) {
+        convId = existingGuestConv.id;
+      }
     }
-
-    const now = new Date().toISOString();
-    let convId = req.isGuest ? null : conversationId;
-    let isNewConversation = false;
 
     const safeAttachments = Array.isArray(attachments)
       ? attachments.slice(0, 15).map((a) => {
@@ -194,65 +237,24 @@ export async function sendChatMessage(req, res, next) {
 
     let historyRows = [];
 
-    if (req.isGuest) {
-      const priorTurns = Array.isArray(history)
-        ? history
-            .slice(-9)
-            .filter((item) => item && typeof item.content === 'string' && item.content.trim())
-            .map((item) => ({
-              id: crypto.randomUUID(),
-              role: item.role === 'assistant' ? 'assistant' : 'user',
-              content: String(item.content).slice(0, MAX_CHAT_MESSAGE_CHARS),
-              attachments_json: null,
-            }))
-        : [];
-      historyRows = [
-        ...priorTurns,
-        {
-          id: crypto.randomUUID(),
-          role: 'user',
-          content: userText,
-          attachments_json: null,
-        },
-      ];
-    } else {
-      if (convId) {
-        const existing = await db.queryOne(
-          'SELECT id FROM conversations WHERE id = ? AND user_id = ?',
-          [convId, req.user.id]
-        );
-        if (!existing) {
-          return res.status(404).json({ error: 'Conversation not found.' });
-        }
-      } else {
-        convId = crypto.randomUUID();
-        isNewConversation = true;
-        const title = buildTitleFromMessage(userText || attachments[0]?.name || 'Code Review');
-        await db.execute(
-          `INSERT INTO conversations (id, user_id, guest_id, title, mode, language_hint, model, created_at, updated_at)
-           VALUES (?, ?, NULL, ?, 'chat', 'auto', ?, ?, ?)`,
-          [convId, req.user.id, title, model, now, now]
-        );
+    if (req.isGuest && convId) {
+      const historyRowsDesc = await db.query(
+        `SELECT id, role, content, attachments_json
+         FROM messages
+         WHERE conversation_id = ?
+         ORDER BY created_at DESC
+         LIMIT 10`,
+        [convId]
+      );
+      historyRows = [...historyRowsDesc].reverse();
+    } else if (!req.isGuest && convId) {
+      const existing = await db.queryOne(
+        'SELECT id FROM conversations WHERE id = ? AND user_id = ?',
+        [convId, req.user.id]
+      );
+      if (!existing) {
+        return res.status(404).json({ error: 'Conversation not found.' });
       }
-
-      const userMessageId = crypto.randomUUID();
-      await db.execute(
-        `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
-         VALUES (?, ?, 'user', ?, ?, ?)`,
-        [
-          userMessageId,
-          convId,
-          userText,
-          safeAttachments.length > 0 ? JSON.stringify(safeAttachments) : null,
-          now,
-        ]
-      );
-
-      await db.execute(
-        'UPDATE conversations SET updated_at = ?, model = ? WHERE id = ? AND user_id = ?',
-        [now, model, convId, req.user.id]
-      );
-
       const historyRowsDesc = await db.query(
         `SELECT id, role, content, attachments_json
          FROM messages
@@ -267,16 +269,94 @@ export async function sendChatMessage(req, res, next) {
     const taskRoute = routeTask({
       message: userText,
       attachments: safeAttachments,
-      historyRows,
+      historyRows: [
+        ...historyRows,
+        { id: 'pending', role: 'user', content: userText, attachments_json: null },
+      ],
     });
     const imageIntent = taskRoute.imageIntent;
 
-    if (req.isGuest && !req.isLocalDevGuest && imageIntent.isImageRequest) {
+    if (req.isGuest && imageIntent.isImageRequest) {
       return res.status(401).json({
         error: 'Sign in or create a free account to generate or edit images.',
         code: 'AUTH_REQUIRED',
       });
     }
+
+    let guestQuota = null;
+    if (req.isGuest) {
+      guestQuota = await consumeGuestQuota(req.guest.id);
+      if (!guestQuota.allowed) {
+        return res.status(429).json({
+          error: "You've used all 15 free messages. Sign in to continue chatting.",
+          code: 'GUEST_LIMIT_REACHED',
+          guest: guestQuota,
+        });
+      }
+    }
+
+    const userMessageId = crypto.randomUUID();
+    const insertUserMsgPromise = (targetConvId) =>
+      db.execute(
+        `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
+         VALUES (?, ?, 'user', ?, ?, ?)`,
+        [
+          userMessageId,
+          targetConvId,
+          userText,
+          safeAttachments.length > 0 ? JSON.stringify(safeAttachments) : null,
+          now,
+        ]
+      );
+
+    if (!convId) {
+      convId = crypto.randomUUID();
+      isNewConversation = true;
+      const title = buildTitleFromMessage(userText || attachments[0]?.name || 'Code Review');
+      if (req.isGuest) {
+        try {
+          await db.execute(
+            `INSERT INTO conversations (id, user_id, guest_id, title, mode, language_hint, model, created_at, updated_at)
+             VALUES (?, NULL, ?, ?, 'chat', 'auto', ?, ?, ?)`,
+            [convId, req.guest.id, title, model, now, now]
+          );
+        } catch (insertErr) {
+          const existing = await db.queryOne(
+            'SELECT id FROM conversations WHERE guest_id = ? AND user_id IS NULL ORDER BY created_at ASC LIMIT 1',
+            [req.guest.id]
+          );
+          if (!existing) throw insertErr;
+          convId = existing.id;
+          isNewConversation = false;
+        }
+      } else {
+        await db.execute(
+          `INSERT INTO conversations (id, user_id, guest_id, title, mode, language_hint, model, created_at, updated_at)
+           VALUES (?, ?, NULL, ?, 'chat', 'auto', ?, ?, ?)`,
+          [convId, req.user.id, title, model, now, now]
+        );
+      }
+      await insertUserMsgPromise(convId);
+    } else {
+      await Promise.all([
+        db.execute(
+          req.isGuest
+            ? 'UPDATE conversations SET updated_at = ?, model = ? WHERE id = ? AND guest_id = ? AND user_id IS NULL'
+            : 'UPDATE conversations SET updated_at = ?, model = ? WHERE id = ? AND user_id = ?',
+          req.isGuest ? [now, model, convId, req.guest.id] : [now, model, convId, req.user.id]
+        ),
+        insertUserMsgPromise(convId),
+      ]);
+    }
+    historyRows = [
+      ...historyRows,
+      {
+        id: userMessageId,
+        role: 'user',
+        content: userText,
+        attachments_json: safeAttachments.length > 0 ? JSON.stringify(safeAttachments) : null,
+      },
+    ];
 
     const buildImageCaption = (imgResult, lang) => {
       if (lang === 'tanglish') {
@@ -397,7 +477,7 @@ export async function sendChatMessage(req, res, next) {
       ...historyRows.map((row, idx) => {
         let content = compactElementorBlob(row.content);
         if (row.attachments_json) {
-          const files = JSON.parse(row.attachments_json);
+          const files = safeParseAttachments(row.attachments_json);
           const isLatestMessage = idx === historyRows.length - 1;
           const filesText = files
             .map((f) => {
@@ -459,7 +539,7 @@ export async function sendChatMessage(req, res, next) {
       }
 
       const assistantMessageId = crypto.randomUUID();
-      if (!req.isGuest && convId) {
+      if (convId) {
         await db.execute(
           `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
            VALUES (?, ?, 'assistant', ?, ?, ?)`,
@@ -542,12 +622,17 @@ export async function sendChatMessage(req, res, next) {
             throw aiErr;
           }
         } else {
+          if (req.isGuest && guestQuota && (aiErr?.status === 503 || aiErr?.upstreamStatus === 503)) {
+            guestQuota = await refundGuestQuota(req.guest.id);
+            await deleteFailedGuestUserMessage(userMessageId);
+            return res.status(503).json({ error: aiErr.message, guest: guestQuota });
+          }
           throw aiErr;
         }
       }
 
       const assistantMessageId = crypto.randomUUID();
-      if (!req.isGuest && convId) {
+      if (convId) {
         await db.execute(
           `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
            VALUES (?, ?, 'assistant', ?, ?, ?)`,
@@ -601,6 +686,8 @@ export async function sendChatMessage(req, res, next) {
       isGuest: Boolean(req.isGuest),
     });
 
+    let streamedTokensCount = 0;
+
     try {
       if (imageIntent.isImageRequest) {
         const detectedLang = detectLatestMessageLanguage(userText);
@@ -635,7 +722,7 @@ export async function sendChatMessage(req, res, next) {
         }
 
         const assistantMessageId = crypto.randomUUID();
-        if (!req.isGuest && convId) {
+        if (convId) {
           await db.execute(
             `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
              VALUES (?, ?, 'assistant', ?, ?, ?)`,
@@ -682,7 +769,6 @@ export async function sendChatMessage(req, res, next) {
       }
 
       let assistantText;
-      let streamedTokensCount = 0;
       try {
         assistantText = await streamAIChat({
           ollamaUrl: settings.ollamaUrl,
@@ -735,7 +821,7 @@ export async function sendChatMessage(req, res, next) {
       }
 
       const assistantMessageId = crypto.randomUUID();
-      if (!req.isGuest && convId) {
+      if (convId) {
         await db.execute(
           `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
            VALUES (?, ?, 'assistant', ?, ?, ?)`,
@@ -759,7 +845,19 @@ export async function sendChatMessage(req, res, next) {
         res.end();
         return;
       }
-      sendEvent('error', { error: streamErr.message || 'AI streaming failed.' });
+      if (
+        req.isGuest &&
+        guestQuota &&
+        streamedTokensCount === 0 &&
+        (streamErr?.status === 503 || streamErr?.upstreamStatus === 503)
+      ) {
+        guestQuota = await refundGuestQuota(req.guest.id);
+        await deleteFailedGuestUserMessage(userMessageId);
+      }
+      sendEvent('error', {
+        error: streamErr.message || 'AI streaming failed.',
+        ...(guestQuota ? { guest: guestQuota } : {}),
+      });
       res.end();
     }
   } catch (err) {

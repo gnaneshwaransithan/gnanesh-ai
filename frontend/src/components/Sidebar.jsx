@@ -89,8 +89,8 @@ export default function Sidebar({
             onCloseMobile?.();
           }}
         >
-          <Plus size={15} />
-          <span>New Chat</span>
+          {!user && !hideLocks && conversations.length > 0 ? <Lock size={14} /> : <Plus size={15} />}
+          <span>{!user && !hideLocks && conversations.length > 0 ? 'Sign in for New Chat' : 'New Chat'}</span>
         </button>
       </div>
 
@@ -193,6 +193,7 @@ export default function Sidebar({
             <Mic size={16} />
             <span>Voice-to-Voice Chat</span>
           </span>
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
         <button
           type="button"
@@ -269,17 +270,19 @@ export default function Sidebar({
               >
                 {conv.title}
               </button>
-              <button
-                type="button"
-                className="conversation-delete"
-                title="Delete conversation"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDeleteConversation(conv.id);
-                }}
-              >
-                <Trash2 size={13} />
-              </button>
+              {user && (
+                <button
+                  type="button"
+                  className="conversation-delete"
+                  title="Delete conversation"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDeleteConversation(conv.id);
+                  }}
+                >
+                  <Trash2 size={13} />
+                </button>
+              )}
             </div>
           ))
         )}
