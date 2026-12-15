@@ -5,6 +5,39 @@ export const CLOUDFLARE_API_BASE = 'https://api.cloudflare.com/client/v4/account
 export const CLOUDFLARE_IMAGE_TIMEOUT_MS = 30000;
 export const MAX_IMAGE_PROMPT_CHARS = 2048;
 export const MAX_REFERENCE_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MB
+
+function cleanCredential(value) {
+  return String(value ?? '')
+    .trim()
+    .replace(/^(['"])(.*)\1$/, '$2')
+    .trim();
+}
+
+export function resolveCloudflareCredentials({
+  accountIdOverride = null,
+  apiTokenOverride = null,
+} = {}) {
+  const accountId = cleanCredential(
+    accountIdOverride ??
+      (process.env.CLOUDFLARE_ACCOUNT_ID ||
+        process.env.CF_ACCOUNT_ID ||
+        CLOUDFLARE_ACCOUNT_ID ||
+        '')
+  );
+  const apiToken = cleanCredential(
+    apiTokenOverride ??
+      (process.env.CLOUDFLARE_API_TOKEN ||
+        process.env.CF_API_TOKEN ||
+        CLOUDFLARE_API_TOKEN ||
+        '')
+  );
+  return { accountId, apiToken };
+}
+
+export function isCloudflareImageConfigured() {
+  const { accountId, apiToken } = resolveCloudflareCredentials();
+  return Boolean(accountId && apiToken);
+}
 export const ALLOWED_REFERENCE_IMAGE_MIMES = new Set([
   'image/png',
   'image/jpeg',
@@ -125,7 +158,7 @@ export function buildCloudflareImageError(res, errBody, targetModel = CLOUDFLARE
 
   if (res.status === 401 || res.status === 403) {
     const err = new Error(
-      `Cloudflare Workers AI authentication failed (${res.status}). Check CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN on the server.`
+      `Image generation authentication failed on the server (${res.status}). Normal AI text chat is still working.`
     );
     err.status = res.status;
     err.code = 'CLOUDFLARE_AUTH_ERROR';
@@ -165,22 +198,14 @@ export async function generateCloudflareImage({
     throw err;
   }
 
-  const accountId = (
-    accountIdOverride ??
-    process.env.CLOUDFLARE_ACCOUNT_ID ??
-    CLOUDFLARE_ACCOUNT_ID ??
-    ''
-  ).trim();
-  const apiToken = (
-    apiTokenOverride ??
-    process.env.CLOUDFLARE_API_TOKEN ??
-    CLOUDFLARE_API_TOKEN ??
-    ''
-  ).trim();
+  const { accountId, apiToken } = resolveCloudflareCredentials({
+    accountIdOverride,
+    apiTokenOverride,
+  });
 
   if (!accountId || !apiToken) {
     const err = new Error(
-      'CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be configured on the backend server.'
+      'Image generation is currently unavailable on this server. Normal AI text chat is still working.'
     );
     err.status = 503;
     err.code = 'CLOUDFLARE_CREDENTIALS_MISSING';

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import db, { isCentralPostgresConfigured } from '../database/db.js';
+import { getUserStorageUsage } from '../services/storageService.js';
 import {
   AUTH_COOKIE_NAME,
   CSRF_COOKIE_NAME,
@@ -435,6 +436,15 @@ export async function googleAuthExchange(req, res, next) {
     const csrfToken = issueCsrfToken(res);
 
     return res.json({ authenticated: true, user, csrfToken });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function getAuthStorage(req, res, next) {
+  try {
+    const usage = await getUserStorageUsage(req.user.id);
+    return res.json(usage);
   } catch (err) {
     return next(err);
   }

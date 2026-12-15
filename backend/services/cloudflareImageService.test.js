@@ -4,6 +4,8 @@ import {
   CLOUDFLARE_IMAGE_MODEL,
   MAX_REFERENCE_IMAGE_BYTES,
   generateCloudflareImage,
+  isCloudflareImageConfigured,
+  resolveCloudflareCredentials,
   validateCloudflareImageInput,
 } from './cloudflareImageService.js';
 
@@ -153,7 +155,7 @@ test('generateCloudflareImage surfaces 429 free-allowance error without paid fal
   );
 });
 
-test('generateCloudflareImage requires server credentials', async () => {
+test('generateCloudflareImage requires server credentials and returns user-friendly error', async () => {
   await assert.rejects(
     () =>
       generateCloudflareImage({
@@ -161,6 +163,39 @@ test('generateCloudflareImage requires server credentials', async () => {
         accountIdOverride: '',
         apiTokenOverride: '',
       }),
-    (err) => err.status === 503 && err.code === 'CLOUDFLARE_CREDENTIALS_MISSING'
+    (err) =>
+      err.status === 503 &&
+      err.code === 'CLOUDFLARE_CREDENTIALS_MISSING' &&
+      !err.message.includes('CLOUDFLARE_ACCOUNT_ID') &&
+      !err.message.includes('CLOUDFLARE_API_TOKEN') &&
+      err.message.includes('Image generation is currently unavailable')
   );
+});
+
+test('resolveCloudflareCredentials trims quotes/whitespace and supports CF_* aliases', () => {
+  const prevAcc = process.env.CLOUDFLARE_ACCOUNT_ID;
+  const prevTok = process.env.CLOUDFLARE_API_TOKEN;
+  const prevCfAcc = process.env.CF_ACCOUNT_ID;
+  const prevCfTok = process.env.CF_API_TOKEN;
+
+  try {
+    process.env.CLOUDFLARE_ACCOUNT_ID = '';
+    process.env.CLOUDFLARE_API_TOKEN = '';
+    process.env.CF_ACCOUNT_ID = ' "cf-acct-999" ';
+    process.env.CF_API_TOKEN = " 'cf-tok-888' ";
+
+    const creds = resolveCloudflareCredentials();
+    assert.equal(creds.accountId, 'cf-acct-999');
+    assert.equal(creds.apiToken, 'cf-tok-888');
+    assert.equal(isCloudflareImageConfigured(), true);
+  } finally {
+    if (prevAcc === undefined) delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    else process.env.CLOUDFLARE_ACCOUNT_ID = prevAcc;
+    if (prevTok === undefined) delete process.env.CLOUDFLARE_API_TOKEN;
+    else process.env.CLOUDFLARE_API_TOKEN = prevTok;
+    if (prevCfAcc === undefined) delete process.env.CF_ACCOUNT_ID;
+    else process.env.CF_ACCOUNT_ID = prevCfAcc;
+    if (prevCfTok === undefined) delete process.env.CF_API_TOKEN;
+    else process.env.CF_API_TOKEN = prevCfTok;
+  }
 });

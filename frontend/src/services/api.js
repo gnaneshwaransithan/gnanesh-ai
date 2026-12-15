@@ -63,6 +63,7 @@ export const api = {
     session: () => request('/auth/session'),
     getCsrf: () => request('/auth/csrf'),
     me: () => request('/auth/me'),
+    storage: () => request('/auth/storage'),
     login: (payload) =>
       request('/auth/login', {
         method: 'POST',

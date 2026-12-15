@@ -3,6 +3,7 @@ import multer from 'multer';
 import { MAX_FILE_SIZE_BYTES, MAX_FILES_PER_UPLOAD } from '../config/constants.js';
 import { getHealth } from '../controllers/healthController.js';
 import {
+  getAuthStorage,
   getCsrf,
   getSession,
   googleAuthCallback,
@@ -128,6 +129,7 @@ router.post('/auth/register', authRateLimiter, requireCentralPostgres, register)
 router.post('/auth/login', authRateLimiter, requireCentralPostgres, login);
 router.post('/auth/logout', logout);
 router.get('/auth/me', requireAuth, me);
+router.get('/auth/storage', requireAuth, getAuthStorage);
 router.get('/auth/google', requireCentralPostgres, googleAuthStart);
 router.get('/auth/google/callback', requireCentralPostgres, googleAuthCallback);
 router.post('/auth/google/exchange', authRateLimiter, requireCentralPostgres, googleAuthExchange);
