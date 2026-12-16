@@ -76,6 +76,17 @@ function formatRelativeDue(dueIso) {
   return formatted;
 }
 
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
 export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRemindersChanged }) {
   const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
   const [naturalText, setNaturalText] = useState('');
@@ -88,6 +99,14 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
   const [notes, setNotes] = useState('');
   const [notifyPhone, setNotifyPhone] = useState('');
   const [notifyEmail, setNotifyEmail] = useState('');
+  const [enabledChannels, setEnabledChannels] = useState({
+    inApp: true,
+    push: true,
+    email: true,
+    whatsapp: false,
+  });
+  const [channelStatus, setChannelStatus] = useState(null);
+  const [pushBusy, setPushBusy] = useState(false);
   const [editingId, setEditingId] = useState(null);
 
   const [reminders, setReminders] = useState([]);
@@ -123,8 +142,18 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
     }
   };
 
+  const loadChannelStatus = async () => {
+    try {
+      const status = await api.reminders.channelsStatus();
+      setChannelStatus(status?.channels || null);
+    } catch {
+      // ignore if guest or unavailable
+    }
+  };
+
   useEffect(() => {
     loadReminders();
+    loadChannelStatus();
   }, []);
 
   const applyQuickSuggestion = (preset) => {
@@ -182,6 +211,7 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
     setNotes('');
     setNotifyPhone('');
     setNotifyEmail('');
+    setEnabledChannels({ inApp: true, push: true, email: true, whatsapp: false });
     setRecurrence('once');
     setPriority('high');
     setCategory('Coding');
@@ -205,6 +235,9 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
         dueAt: localDateTime.toISOString(),
         timezone: localTimezone,
         recurrence,
+        notifyEmail: notifyEmail.trim(),
+        notifyPhone: notifyPhone.trim(),
+        channels: enabledChannels,
       };
       let savedId = editingId;
       if (editingId) {
@@ -283,8 +316,11 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
     setPriority(meta.priority || 'normal');
     setCategory(meta.category || 'General');
     setNotes(meta.notes || '');
-    setNotifyPhone(meta.phone || '');
-    setNotifyEmail(meta.email || '');
+    setNotifyPhone(r.notify_phone || meta.phone || '');
+    setNotifyEmail(r.notify_email || meta.email || '');
+    setEnabledChannels(
+      r.channels || { inApp: true, push: true, email: true, whatsapp: false }
+    );
   };
 
   const requestNotifications = async () => {
@@ -293,10 +329,29 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
       return;
     }
     setError('');
+    setPushBusy(true);
     try {
       const perm = await Notification.requestPermission();
       setNotifPermission(perm);
       if (perm === 'granted') {
+        if (
+          typeof navigator !== 'undefined' &&
+          'serviceWorker' in navigator &&
+          'PushManager' in window &&
+          channelStatus?.push?.configured &&
+          channelStatus?.push?.publicKey
+        ) {
+          const reg = await navigator.serviceWorker.register('/sw.js');
+          let sub = await reg.pushManager.getSubscription();
+          if (!sub) {
+            sub = await reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: urlBase64ToUint8Array(channelStatus.push.publicKey),
+            });
+          }
+          await api.reminders.subscribePush(sub.toJSON());
+          await loadChannelStatus();
+        }
         new Notification('Gnanesh AI Notifications Enabled', {
           body: 'System notifications are now active for your Smart Reminders.',
           tag: 'gnanesh-notif-test',
@@ -304,8 +359,32 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
       } else if (perm === 'denied') {
         setError('Browser notifications are blocked. Allow notifications in your browser site settings.');
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      setError(err?.message || 'Could not enable Web Push notifications.');
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleUnsubscribePush = async () => {
+    setPushBusy(true);
+    setError('');
+    try {
+      let endpoint = '';
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+        const sub = await reg?.pushManager?.getSubscription();
+        if (sub) {
+          endpoint = sub.endpoint;
+          await sub.unsubscribe();
+        }
+      }
+      await api.reminders.unsubscribePush(endpoint);
+      await loadChannelStatus();
+    } catch (err) {
+      setError(err?.message || 'Could not unsubscribe push notifications.');
+    } finally {
+      setPushBusy(false);
     }
   };
 
@@ -352,13 +431,27 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
               type="button"
               className="btn-secondary"
               style={{ padding: '6px 12px', fontSize: 12 }}
-              onClick={requestNotifications}
+              disabled={pushBusy}
+              onClick={
+                channelStatus?.push?.subscribed ? handleUnsubscribePush : requestNotifications
+              }
             >
-              <BellRing size={13} color={notifPermission === 'granted' ? '#16A34A' : undefined} />
+              <BellRing
+                size={13}
+                color={
+                  channelStatus?.push?.subscribed || notifPermission === 'granted'
+                    ? '#16A34A'
+                    : undefined
+                }
+              />
               <span>
-                {notifPermission === 'granted'
-                  ? 'Browser Push Notifications: Enabled'
-                  : 'Enable Browser Notifications'}
+                {channelStatus?.push?.subscribed
+                  ? 'Closed-Tab Web Push: Subscribed (Unsubscribe)'
+                  : notifPermission === 'granted'
+                    ? channelStatus?.push?.configured
+                      ? 'Enable Closed-Tab Web Push'
+                      : 'Browser Notifications: Enabled'
+                    : 'Enable Browser Notifications'}
               </span>
             </button>
             <span className="reminders-tz-pill">
@@ -591,6 +684,57 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
               </div>
             </div>
 
+            {/* Notification Channel Toggles */}
+            <div className="form-field">
+              <span className="form-label">Notification Channels</span>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {[
+                  { key: 'inApp', label: 'In-App' },
+                  {
+                    key: 'push',
+                    label: channelStatus?.push?.configured ? 'Web Push' : 'Web Push (Setup Needed)',
+                  },
+                  {
+                    key: 'email',
+                    label: channelStatus?.email?.configured ? 'Email' : 'Email (Setup Needed)',
+                  },
+                  {
+                    key: 'whatsapp',
+                    label: channelStatus?.whatsapp?.configured
+                      ? 'WhatsApp'
+                      : 'WhatsApp (Disabled)',
+                  },
+                ].map((ch) => (
+                  <label
+                    key={ch.key}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      padding: '4px 9px',
+                      borderRadius: 7,
+                      border: '1px solid var(--border-subtle)',
+                      background: 'var(--bg-surface-elevated)',
+                      fontSize: 11.5,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(enabledChannels[ch.key])}
+                      onChange={(e) =>
+                        setEnabledChannels((prev) => ({
+                          ...prev,
+                          [ch.key]: e.target.checked,
+                        }))
+                      }
+                    />
+                    <span>{ch.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+
             {/* Notes / Description */}
             <div className="form-field">
               <label className="form-label" htmlFor="rem-notes">
@@ -769,10 +913,41 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
                               {meta.notes}
                             </div>
                           )}
-                          {(meta.phone || meta.email) && (
+                          {(r.notify_phone || r.notify_email || meta.phone || meta.email) && (
                             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11, color: 'var(--text-muted)' }}>
-                              {meta.phone && <span>WhatsApp: {meta.phone}</span>}
-                              {meta.email && <span>Email: {meta.email}</span>}
+                              {(r.notify_phone || meta.phone) && (
+                                <span>WhatsApp: {r.notify_phone || meta.phone}</span>
+                              )}
+                              {(r.notify_email || meta.email) && (
+                                <span>Email: {r.notify_email || meta.email}</span>
+                              )}
+                            </div>
+                          )}
+                          {r.deliveryStatus && (
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                              {[
+                                { label: 'In-App', val: r.deliveryStatus.inApp },
+                                { label: 'Push', val: r.deliveryStatus.push },
+                                { label: 'Email', val: r.deliveryStatus.email },
+                                { label: 'WhatsApp', val: r.deliveryStatus.whatsapp },
+                              ].map((st) => {
+                                if (!st.val) return null;
+                                const s = st.val.status || (st.val.sent ? 'sent' : 'pending');
+                                const ok = s === 'sent' || s === 'queued';
+                                return (
+                                  <span
+                                    key={st.label}
+                                    className="feature-pill"
+                                    style={{
+                                      fontSize: 10.5,
+                                      color: ok ? '#16A34A' : 'var(--text-muted)',
+                                    }}
+                                    title={st.val.reason || s}
+                                  >
+                                    {st.label}: {s}
+                                  </span>
+                                );
+                              })}
                             </div>
                           )}
                         </div>

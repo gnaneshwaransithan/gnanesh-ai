@@ -9,6 +9,7 @@ import { errorHandler } from './middleware/errorHandler.js';
 import { getAllSettings } from './database/db.js';
 import { warmupOllamaModel } from './services/ollamaService.js';
 import { getActiveProvider } from './services/aiService.js';
+import { startReminderScheduler } from './services/reminderScheduler.js';
 import { getHealth } from './controllers/healthController.js';
 import { apiRateLimiter } from './middleware/auth.js';
 import { isOriginAllowed, requireCsrf } from './middleware/csrf.js';
@@ -58,6 +59,7 @@ app.use(errorHandler);
 app.listen(PORT, '0.0.0.0', async () => {
   const provider = getActiveProvider();
   console.log(`Gnanesh AI backend listening on http://0.0.0.0:${PORT} (provider=${provider})`);
+  startReminderScheduler(30000);
   if (provider === 'ollama') {
     const settings = await getAllSettings();
     warmupOllamaModel(settings.ollamaUrl, settings.defaultModel);

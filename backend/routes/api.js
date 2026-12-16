@@ -71,8 +71,11 @@ import {
   completeReminderHandler,
   createReminderHandler,
   deleteReminderHandler,
+  getReminderChannelsStatusHandler,
   listRemindersHandler,
   parseReminderHandler,
+  subscribePushHandler,
+  unsubscribePushHandler,
   updateReminderHandler,
 } from '../controllers/reminderController.js';
 import { MAX_DOCUMENT_SIZE_BYTES } from '../services/documentParser.js';
@@ -224,6 +227,9 @@ router.post('/tools/compare/documents', requireAuth, compareUpload.array('files'
 router.post('/tools/convert', requireAuth, compareUpload.array('files', 20), convertFilesHandler);
 
 // Protected Smart Reminders
+router.get('/reminders/channels', requireAuth, getReminderChannelsStatusHandler);
+router.post('/reminders/push/subscribe', requireAuth, subscribePushHandler);
+router.post('/reminders/push/unsubscribe', requireAuth, unsubscribePushHandler);
 router.post('/reminders/parse', requireAuth, parseReminderHandler);
 router.get('/reminders', requireAuth, listRemindersHandler);
 router.post('/reminders', requireAuth, createReminderHandler);

@@ -325,6 +325,19 @@ export const api = {
             }
           : {}),
       }),
+    channelsStatus: () => request('/reminders/channels'),
+    subscribePush: (subscription) =>
+      request('/reminders/push/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subscription }),
+      }),
+    unsubscribePush: (endpoint = '') =>
+      request('/reminders/push/unsubscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint }),
+      }),
   },
 };
 

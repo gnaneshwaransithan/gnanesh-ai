@@ -376,6 +376,7 @@ export async function initDatabase() {
   }
 
   await runMigration003SingleGuestConversation(db);
+  await runMigration004ReminderChannelsAndPush(db);
 
   const now = new Date().toISOString();
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
@@ -429,6 +430,73 @@ export async function runMigration003SingleGuestConversation(executor = db) {
   await executor.execute(
     'INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)',
     ['003_single_guest_conversation', new Date().toISOString()]
+  );
+
+  return { applied: true, alreadyApplied: false };
+}
+
+export async function runMigration004ReminderChannelsAndPush(executor = db) {
+  const mig004 = await executor.queryOne(
+    'SELECT version FROM schema_migrations WHERE version = ?',
+    ['004_reminder_channels_and_push']
+  );
+  if (mig004) {
+    return { applied: false, alreadyApplied: true };
+  }
+
+  if (!executor.isPostgres) {
+    const addColSafe = async (colName, colDef) => {
+      const remCols = await executor.query('PRAGMA table_info(reminders)');
+      if ((remCols || []).some((c) => c.name === colName)) return;
+      try {
+        await executor.execute(`ALTER TABLE reminders ADD COLUMN ${colName} ${colDef}`);
+      } catch (err) {
+        if (!String(err?.message || '').toLowerCase().includes('duplicate column')) {
+          throw err;
+        }
+      }
+    };
+    await addColSafe('notify_email', 'TEXT');
+    await addColSafe('notify_phone', 'TEXT');
+    await addColSafe('channels_json', 'TEXT');
+    await addColSafe('delivery_status_json', 'TEXT');
+    await addColSafe('retry_count', 'INTEGER NOT NULL DEFAULT 0');
+  } else {
+    await executor.execute('ALTER TABLE reminders ADD COLUMN IF NOT EXISTS notify_email TEXT');
+    await executor.execute('ALTER TABLE reminders ADD COLUMN IF NOT EXISTS notify_phone TEXT');
+    await executor.execute('ALTER TABLE reminders ADD COLUMN IF NOT EXISTS channels_json TEXT');
+    await executor.execute('ALTER TABLE reminders ADD COLUMN IF NOT EXISTS delivery_status_json TEXT');
+    await executor.execute(
+      'ALTER TABLE reminders ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0'
+    );
+  }
+
+  await executor.execute(
+    `CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      user_agent TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`
+  );
+  await executor.execute(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_push_sub_user_endpoint
+     ON push_subscriptions(user_id, endpoint)`
+  );
+  await executor.execute(
+    `CREATE INDEX IF NOT EXISTS idx_push_sub_user
+     ON push_subscriptions(user_id)`
+  );
+
+  await executor.execute(
+    `INSERT INTO schema_migrations (version, applied_at)
+     VALUES (?, ?)
+     ON CONFLICT (version) DO NOTHING`,
+    ['004_reminder_channels_and_push', new Date().toISOString()]
   );
 
   return { applied: true, alreadyApplied: false };

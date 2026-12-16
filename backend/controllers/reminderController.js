@@ -3,14 +3,20 @@ import {
   createReminder,
   deleteReminder,
   getDueAndMarkNotified,
+  listPushSubscriptionsForUser,
   listReminders,
   parseNaturalReminder,
+  removePushSubscription,
+  savePushSubscription,
   updateReminder,
 } from '../services/reminderService.js';
 import {
-  dispatchEmailReminder,
-  dispatchWhatsAppReminder,
+  getActiveEmailProvider,
+  getWebPushConfig,
+  isEmailConfigured,
+  isWhatsAppConfigured,
 } from '../services/reminderDispatchService.js';
+import { dispatchReminderChannels } from '../services/reminderScheduler.js';
 
 export function parseReminderHandler(req, res) {
   const text = String(req.body?.text || '').trim();
@@ -33,7 +39,16 @@ export async function listRemindersHandler(req, res, next) {
 
 export async function createReminderHandler(req, res, next) {
   try {
-    const { title, rawInput, dueAt, timezone, recurrence } = req.body || {};
+    const {
+      title,
+      rawInput,
+      dueAt,
+      timezone,
+      recurrence,
+      notifyEmail,
+      notifyPhone,
+      channels,
+    } = req.body || {};
     const reminder = await createReminder({
       userId: req.user?.id || 'local-dev-guest',
       title,
@@ -41,6 +56,9 @@ export async function createReminderHandler(req, res, next) {
       dueAt,
       timezone,
       recurrence,
+      notifyEmail,
+      notifyPhone,
+      channels,
     });
     return res.status(201).json({ reminder });
   } catch (err) {
@@ -84,28 +102,78 @@ export async function deleteReminderHandler(req, res, next) {
 
 export async function checkDueRemindersHandler(req, res, next) {
   try {
-    const due = await getDueAndMarkNotified(req.user?.id || 'local-dev-guest');
-    const targets = req.body?.targets && typeof req.body.targets === 'object' ? req.body.targets : {};
+    const userId = req.user?.id || 'local-dev-guest';
+    const due = await getDueAndMarkNotified(userId);
+    const targets =
+      req.body?.targets && typeof req.body.targets === 'object' ? req.body.targets : {};
     const delivery = [];
     for (const item of due) {
       const itemTarget = targets[item.id] || {};
-      const [waRes, emailRes] = await Promise.all([
-        dispatchWhatsAppReminder({
-          to: itemTarget.phone || '',
-          title: item.title,
-          dueAt: item.due_at,
-          timezone: item.timezone,
-        }).catch((e) => ({ sent: false, provider: 'whatsapp', reason: e.message })),
-        dispatchEmailReminder({
-          to: itemTarget.email || req.user?.email || '',
-          title: item.title,
-          dueAt: item.due_at,
-          timezone: item.timezone,
-        }).catch((e) => ({ sent: false, provider: 'email', reason: e.message })),
-      ]);
-      delivery.push({ id: item.id, whatsapp: waRes, email: emailRes });
+      const resItem = await dispatchReminderChannels(item, {
+        targetOverride: itemTarget,
+        fallbackEmail: req.user?.email || '',
+      });
+      delivery.push(resItem);
     }
     return res.json({ due, delivery });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function getReminderChannelsStatusHandler(req, res, next) {
+  try {
+    const userId = req.user?.id || 'local-dev-guest';
+    const vapid = getWebPushConfig();
+    const subs = req.user?.id ? await listPushSubscriptionsForUser(userId) : [];
+    return res.json({
+      channels: {
+        inApp: { configured: true },
+        push: {
+          configured: vapid.configured,
+          publicKey: vapid.configured ? vapid.publicKey : null,
+          subscribed: subs.length > 0,
+          subscriptionCount: subs.length,
+        },
+        email: {
+          configured: isEmailConfigured(),
+          provider: getActiveEmailProvider() || 'unconfigured',
+        },
+        whatsapp: {
+          configured: isWhatsAppConfigured(),
+          provider: 'whatsapp-cloud',
+        },
+      },
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function subscribePushHandler(req, res, next) {
+  try {
+    const userId = req.user?.id;
+    if (!userId) return res.status(401).json({ error: 'Authentication required.' });
+    const sub = req.body?.subscription || req.body || {};
+    const result = await savePushSubscription({
+      userId,
+      endpoint: sub.endpoint,
+      keys: sub.keys,
+      userAgent: req.headers['user-agent'] || '',
+    });
+    return res.status(201).json(result);
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function unsubscribePushHandler(req, res, next) {
+  try {
+    const userId = req.user?.id;
+    if (!userId) return res.status(401).json({ error: 'Authentication required.' });
+    const endpoint = req.body?.endpoint || '';
+    const result = await removePushSubscription(userId, endpoint);
+    return res.json(result);
   } catch (err) {
     return next(err);
   }

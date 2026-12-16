@@ -123,6 +123,35 @@ export function parseNaturalReminder(rawInput = '', options = {}) {
   };
 }
 
+function safeParseJson(raw, fallback) {
+  if (!raw || typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+export function normalizeReminderChannels(channels) {
+  const src = channels && typeof channels === 'object' ? channels : {};
+  return {
+    inApp: src.inApp !== false,
+    push: src.push !== false,
+    email: src.email !== false,
+    whatsapp: Boolean(src.whatsapp),
+  };
+}
+
+function enrichReminderRow(r, nowMs = Date.now()) {
+  if (!r) return null;
+  return {
+    ...r,
+    channels: normalizeReminderChannels(safeParseJson(r.channels_json, null)),
+    deliveryStatus: safeParseJson(r.delivery_status_json, null),
+    isMissed: r.status === 'pending' && new Date(r.due_at).getTime() < nowMs - 60000,
+  };
+}
+
 export async function listReminders(userId, dbClient = db) {
   const uid = String(userId || 'local-dev-guest');
   const rows = await dbClient.query(
@@ -130,14 +159,21 @@ export async function listReminders(userId, dbClient = db) {
     [uid]
   );
   const nowMs = Date.now();
-  return (rows || []).map((r) => ({
-    ...r,
-    isMissed: r.status === 'pending' && new Date(r.due_at).getTime() < nowMs - 60000,
-  }));
+  return (rows || []).map((r) => enrichReminderRow(r, nowMs));
 }
 
 export async function createReminder(
-  { userId, title, rawInput = '', dueAt, timezone = 'UTC', recurrence = 'once' },
+  {
+    userId,
+    title,
+    rawInput = '',
+    dueAt,
+    timezone = 'UTC',
+    recurrence = 'once',
+    notifyEmail = '',
+    notifyPhone = '',
+    channels = null,
+  },
   dbClient = db
 ) {
   const cleanTitle = String(title || '').trim();
@@ -156,15 +192,32 @@ export async function createReminder(
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
   const uid = String(userId || 'local-dev-guest');
+  const cleanEmail = String(notifyEmail || '').trim().slice(0, 160) || null;
+  const cleanPhone = String(notifyPhone || '').trim().slice(0, 40) || null;
+  const normChannels = normalizeReminderChannels(channels);
 
   await dbClient.execute(
     `INSERT INTO reminders
-      (id, user_id, title, raw_input, due_at, timezone, recurrence, status, last_notified_at, completed_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)`,
-    [id, uid, cleanTitle.slice(0, 200), String(rawInput || '').slice(0, 400), dueDate.toISOString(), String(timezone || 'UTC').slice(0, 80), rec, now, now]
+      (id, user_id, title, raw_input, due_at, timezone, recurrence, status, notify_email, notify_phone, channels_json, delivery_status_json, retry_count, last_notified_at, completed_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, 0, NULL, NULL, ?, ?)`,
+    [
+      id,
+      uid,
+      cleanTitle.slice(0, 200),
+      String(rawInput || '').slice(0, 400),
+      dueDate.toISOString(),
+      String(timezone || 'UTC').slice(0, 80),
+      rec,
+      cleanEmail,
+      cleanPhone,
+      JSON.stringify(normChannels),
+      now,
+      now,
+    ]
   );
 
-  return dbClient.queryOne(`SELECT * FROM reminders WHERE id = ?`, [id]);
+  const created = await dbClient.queryOne(`SELECT * FROM reminders WHERE id = ?`, [id]);
+  return enrichReminderRow(created);
 }
 
 export async function updateReminder(id, userId, updates = {}, dbClient = db) {
@@ -182,16 +235,40 @@ export async function updateReminder(id, userId, updates = {}, dbClient = db) {
       ? updates.recurrence
       : existing.recurrence;
   const timezone = updates.timezone ? String(updates.timezone).slice(0, 80) : existing.timezone;
+  const notifyEmail =
+    updates.notifyEmail !== undefined
+      ? String(updates.notifyEmail || '').trim().slice(0, 160) || null
+      : existing.notify_email ?? null;
+  const notifyPhone =
+    updates.notifyPhone !== undefined
+      ? String(updates.notifyPhone || '').trim().slice(0, 40) || null
+      : existing.notify_phone ?? null;
+  const channelsJson =
+    updates.channels !== undefined
+      ? JSON.stringify(normalizeReminderChannels(updates.channels))
+      : existing.channels_json || JSON.stringify(normalizeReminderChannels(null));
   const now = new Date().toISOString();
 
   await dbClient.execute(
     `UPDATE reminders
-     SET title = ?, due_at = ?, recurrence = ?, timezone = ?, last_notified_at = NULL, updated_at = ?
+     SET title = ?, due_at = ?, recurrence = ?, timezone = ?, notify_email = ?, notify_phone = ?, channels_json = ?, delivery_status_json = NULL, retry_count = 0, last_notified_at = NULL, updated_at = ?
      WHERE id = ? AND user_id = ?`,
-    [title.slice(0, 200), dueAt, recurrence, timezone, now, id, uid]
+    [
+      title.slice(0, 200),
+      dueAt,
+      recurrence,
+      timezone,
+      notifyEmail,
+      notifyPhone,
+      channelsJson,
+      now,
+      id,
+      uid,
+    ]
   );
 
-  return dbClient.queryOne(`SELECT * FROM reminders WHERE id = ?`, [id]);
+  const updated = await dbClient.queryOne(`SELECT * FROM reminders WHERE id = ?`, [id]);
+  return enrichReminderRow(updated);
 }
 
 export async function completeReminder(id, userId, dbClient = db) {
@@ -250,12 +327,170 @@ export async function getDueAndMarkNotified(userId, nowIso = new Date().toISOStr
     [uid, nowIso]
   );
 
+  const claimed = [];
   for (const r of dueRows || []) {
-    await dbClient.execute(
-      `UPDATE reminders SET last_notified_at = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
+    const upd = await dbClient.execute(
+      `UPDATE reminders SET last_notified_at = ?, updated_at = ? WHERE id = ? AND user_id = ? AND (last_notified_at IS NULL OR last_notified_at < due_at)`,
       [nowIso, nowIso, r.id, uid]
     );
+    if ((upd?.changes ?? 0) > 0) {
+      claimed.push(enrichReminderRow({ ...r, last_notified_at: nowIso }));
+    }
   }
 
-  return dueRows || [];
+  return claimed;
+}
+
+/**
+ * Find and atomically claim all due pending reminders across all users for the background scheduler.
+ */
+export async function getAllDueAndMarkNotified(nowIso = new Date().toISOString(), dbClient = db) {
+  const dueRows = await dbClient.query(
+    `SELECT r.*, u.email AS account_email
+     FROM reminders r
+     LEFT JOIN users u ON u.id = r.user_id
+     WHERE r.status = 'pending'
+       AND r.due_at <= ?
+       AND (r.last_notified_at IS NULL OR r.last_notified_at < r.due_at)
+     ORDER BY r.due_at ASC`,
+    [nowIso]
+  );
+
+  const claimed = [];
+  for (const r of dueRows || []) {
+    const upd = await dbClient.execute(
+      `UPDATE reminders
+       SET last_notified_at = ?, updated_at = ?
+       WHERE id = ? AND (last_notified_at IS NULL OR last_notified_at < due_at)`,
+      [nowIso, nowIso, r.id]
+    );
+    if ((upd?.changes ?? 0) > 0) {
+      claimed.push({
+        ...enrichReminderRow({ ...r, last_notified_at: nowIso }),
+        account_email: r.account_email || '',
+      });
+    }
+  }
+
+  return claimed;
+}
+
+export async function recordReminderDeliveryStatus(
+  id,
+  userId,
+  deliveryStatus,
+  retryCount = 0,
+  dbClient = db
+) {
+  const uid = String(userId || 'local-dev-guest');
+  const now = new Date().toISOString();
+  await dbClient.execute(
+    `UPDATE reminders
+     SET delivery_status_json = ?, retry_count = ?, updated_at = ?
+     WHERE id = ? AND user_id = ?`,
+    [JSON.stringify(deliveryStatus || {}), Number(retryCount) || 0, now, id, uid]
+  );
+}
+
+/**
+ * Find pending reminders that were already claimed (last_notified_at >= due_at)
+ * but either crashed before recording delivery_status_json or have failed channels,
+ * and atomically claim one retry attempt up to maxRetries.
+ */
+export async function getRetryableDueReminders(maxRetries = 3, dbClient = db, excludeIds = []) {
+  const excludeSet = new Set(Array.isArray(excludeIds) ? excludeIds : []);
+  const rows = await dbClient.query(
+    `SELECT r.*, u.email AS account_email
+     FROM reminders r
+     LEFT JOIN users u ON u.id = r.user_id
+     WHERE r.status = 'pending'
+       AND r.last_notified_at IS NOT NULL
+       AND r.last_notified_at >= r.due_at
+       AND COALESCE(r.retry_count, 0) < ?
+     ORDER BY r.due_at ASC`,
+    [maxRetries]
+  );
+
+  const nowIso = new Date().toISOString();
+  const claimed = [];
+  for (const r of rows || []) {
+    if (excludeSet.has(r.id)) continue;
+    const parsedStatus = safeParseJson(r.delivery_status_json, null);
+    const hasFailedChannel =
+      parsedStatus &&
+      ['push', 'email', 'whatsapp'].some((ch) => parsedStatus[ch]?.status === 'failed');
+    const crashedBeforeStatus = r.delivery_status_json === null || r.delivery_status_json === undefined;
+
+    if (!crashedBeforeStatus && !hasFailedChannel) {
+      continue;
+    }
+
+    const currentRetry = Number(r.retry_count) || 0;
+    const nextRetry = currentRetry + 1;
+    const upd = await dbClient.execute(
+      `UPDATE reminders
+       SET retry_count = ?, updated_at = ?
+       WHERE id = ? AND COALESCE(retry_count, 0) = ?`,
+      [nextRetry, nowIso, r.id, currentRetry]
+    );
+    if ((upd?.changes ?? 0) > 0) {
+      claimed.push({
+        ...enrichReminderRow({ ...r, retry_count: nextRetry }),
+        account_email: r.account_email || '',
+      });
+    }
+  }
+
+  return claimed;
+}
+
+export async function savePushSubscription(
+  { userId, endpoint, keys = {}, userAgent = '' },
+  dbClient = db
+) {
+  const uid = String(userId || '').trim();
+  const cleanEndpoint = String(endpoint || '').trim();
+  const p256dh = String(keys?.p256dh || '').trim();
+  const auth = String(keys?.auth || '').trim();
+  if (!uid || !cleanEndpoint || !p256dh || !auth) {
+    const err = new Error('Valid push subscription endpoint and keys are required.');
+    err.status = 400;
+    throw err;
+  }
+  const now = new Date().toISOString();
+  const id = crypto.randomUUID();
+  await dbClient.execute(
+    `INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, user_agent, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (user_id, endpoint)
+     DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, user_agent = excluded.user_agent, updated_at = excluded.updated_at`,
+    [id, uid, cleanEndpoint.slice(0, 1000), p256dh, auth, String(userAgent || '').slice(0, 250), now, now]
+  );
+  return { subscribed: true };
+}
+
+export async function removePushSubscription(userId, endpoint, dbClient = db) {
+  const uid = String(userId || '').trim();
+  const cleanEndpoint = String(endpoint || '').trim();
+  if (!uid) return { removed: 0 };
+  if (cleanEndpoint) {
+    const res = await dbClient.execute(
+      `DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?`,
+      [uid, cleanEndpoint]
+    );
+    return { removed: res?.changes ?? 0 };
+  }
+  const res = await dbClient.execute(`DELETE FROM push_subscriptions WHERE user_id = ?`, [uid]);
+  return { removed: res?.changes ?? 0 };
+}
+
+export async function listPushSubscriptionsForUser(userId, dbClient = db) {
+  const uid = String(userId || '').trim();
+  if (!uid) return [];
+  return dbClient.query(
+    `SELECT id, user_id, endpoint, p256dh, auth, created_at, updated_at
+     FROM push_subscriptions
+     WHERE user_id = ?`,
+    [uid]
+  );
 }
