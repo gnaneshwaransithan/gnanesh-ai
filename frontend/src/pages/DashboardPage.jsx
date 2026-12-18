@@ -1,19 +1,23 @@
 import React, { useRef } from 'react';
 import {
   ArrowRight,
+  BellRing,
   Clock,
   Code2,
   FileText,
   Folder,
   FolderGit2,
   Globe,
+  Image,
   Languages,
   MessageSquare,
+  Mic,
   Play,
   Settings,
   ShoppingBag,
   Star,
   TrendingUp,
+  Wand2,
   Zap,
 } from 'lucide-react';
 import {
@@ -24,7 +28,7 @@ const FEATURE_CARDS = [
   {
     id: 'chat',
     title: 'AI Chat',
-    desc: 'Chat with advanced AI models (Gemini, Ollama and more).',
+    desc: 'AI Chat Assistant powered by Gemini and local Ollama models.',
     pill: 'Active',
     icon: MessageSquare,
     gradient: 'linear-gradient(135deg, #00D2FF, #2563EB)',
@@ -33,7 +37,7 @@ const FEATURE_CARDS = [
   {
     id: 'workspace',
     title: 'Coding Workspace',
-    desc: 'Write, run and debug code with AI assistance.',
+    desc: 'AI Coding Assistant to write, run, and debug multi-language code.',
     pill: 'Multi-language',
     icon: Code2,
     gradient: 'linear-gradient(135deg, #2563EB, #0F172A)',
@@ -42,16 +46,25 @@ const FEATURE_CARDS = [
   {
     id: 'documents',
     title: 'Document Studio',
-    desc: 'Create, edit and manage documents easily.',
+    desc: 'AI Document Assistant to analyze, summarize, and export files.',
     pill: 'Collaborative',
     icon: FileText,
     gradient: 'linear-gradient(135deg, #6366F1, #8B5CF6)',
     tint: 'linear-gradient(180deg, rgba(99, 102, 241, 0.08) 0%, rgba(255,255,255,0) 65%)',
   },
   {
+    id: 'images',
+    title: 'Image Studio',
+    desc: 'AI Image Generator to create custom visuals from text prompts.',
+    pill: 'FLUX Schnell',
+    icon: Image,
+    gradient: 'linear-gradient(135deg, #EC4899, #8B5CF6)',
+    tint: 'linear-gradient(180deg, rgba(236, 72, 153, 0.08) 0%, rgba(255,255,255,0) 65%)',
+  },
+  {
     id: 'auditor',
     title: 'Website Auditor',
-    desc: 'Analyze and optimize any website.',
+    desc: 'Analyze any website for SEO, speed, accessibility, and mobile health.',
     pill: 'SEO & Speed',
     icon: Globe,
     gradient: 'linear-gradient(135deg, #00D2FF, #6366F1)',
@@ -60,7 +73,7 @@ const FEATURE_CARDS = [
   {
     id: 'writing',
     title: 'Language & Writing',
-    desc: 'Improve your writing with AI-powered tools.',
+    desc: 'Translate, rewrite, and polish content across multiple languages.',
     pill: 'Natural Language',
     icon: Languages,
     gradient: 'linear-gradient(135deg, #8B5CF6, #EC4899)',
@@ -69,16 +82,43 @@ const FEATURE_CARDS = [
   {
     id: 'prices',
     title: 'Product Price Comparison',
-    desc: 'Find the best deals across multiple retailers.',
+    desc: 'Compare live product prices and deals across online retailers.',
     pill: 'Market Analytics',
     icon: ShoppingBag,
     gradient: 'linear-gradient(135deg, #00D2FF, #8B5CF6)',
     tint: 'linear-gradient(180deg, rgba(139, 92, 246, 0.08) 0%, rgba(255,255,255,0) 65%)',
   },
   {
+    id: 'voice',
+    title: 'Voice-to-Voice Chat',
+    desc: 'Real-time multilingual voice conversations with your AI assistant.',
+    pill: 'Multilingual',
+    icon: Mic,
+    gradient: 'linear-gradient(135deg, #06B6D4, #3B82F6)',
+    tint: 'linear-gradient(180deg, rgba(6, 182, 212, 0.08) 0%, rgba(255,255,255,0) 65%)',
+  },
+  {
+    id: 'compare',
+    title: 'Image Tools Studio',
+    desc: 'Resize, convert, enhance, and clean up images in your browser.',
+    pill: 'Media Utilities',
+    icon: Wand2,
+    gradient: 'linear-gradient(135deg, #8B5CF6, #3B82F6)',
+    tint: 'linear-gradient(180deg, rgba(139, 92, 246, 0.08) 0%, rgba(255,255,255,0) 65%)',
+  },
+  {
+    id: 'reminders',
+    title: 'Smart Reminders',
+    desc: 'Schedule recurring tasks with Web Push, email, and in-app alerts.',
+    pill: 'Automation',
+    icon: BellRing,
+    gradient: 'linear-gradient(135deg, #F59E0B, #EC4899)',
+    tint: 'linear-gradient(180deg, rgba(245, 158, 11, 0.08) 0%, rgba(255,255,255,0) 65%)',
+  },
+  {
     id: 'projects',
     title: 'Saved Projects',
-    desc: 'Access your saved work anytime.',
+    desc: 'Access, organize, and resume your saved workspaces anytime.',
     pill: 'Cloud Sync',
     icon: FolderGit2,
     gradient: 'linear-gradient(135deg, #2563EB, #6366F1)',
@@ -87,7 +127,7 @@ const FEATURE_CARDS = [
   {
     id: 'settings',
     title: 'Settings',
-    desc: 'Customize your experience and preferences.',
+    desc: 'Customize AI models, language, theme, and account preferences.',
     pill: 'Preferences',
     icon: Settings,
     gradient: 'linear-gradient(135deg, #6366F1, #EC4899)',
@@ -119,8 +159,11 @@ export default function DashboardPage({
         <section className="hero-banner">
           <div className="hero-content">
             <h1 className="hero-title">Welcome to Gnanesh AI! 👋</h1>
-            <div className="hero-subtitle">Your All-in-One AI Productivity Platform</div>
-            <p className="hero-desc">Work smarter, create better, and achieve more with AI.</p>
+            <div className="hero-subtitle">Your All-in-One AI Personal Assistant &amp; Productivity Platform</div>
+            <p className="hero-desc">
+              Work smarter with an AI Chat Assistant, AI Coding Assistant, AI Document Assistant,
+              AI Image Generator, and smart AI Productivity Tools.
+            </p>
             <div className="hero-actions">
               <button
                 type="button"
@@ -143,12 +186,28 @@ export default function DashboardPage({
           <img
             src="/hero-banner-art.png?v=15"
             alt="Gnanesh AI Assistant Robot"
+            width={1024}
+            height={576}
             className="hero-robot-img"
           />
         </section>
 
-        {/* 8 Feature Cards (4x2 Grid) */}
-        <section ref={toolsRef} className="feature-grid" aria-label="AI Tools">
+        {/* Feature Cards Grid */}
+        <section ref={toolsRef} className="feature-grid" aria-labelledby="ai-tools-heading">
+          <h2
+            id="ai-tools-heading"
+            style={{
+              position: 'absolute',
+              width: 1,
+              height: 1,
+              overflow: 'hidden',
+              clip: 'rect(0, 0, 0, 0)',
+              whiteSpace: 'nowrap',
+              border: 0,
+            }}
+          >
+            AI Productivity Tools &amp; Assistants
+          </h2>
           {FEATURE_CARDS.map((card) => {
             const Icon = card.icon;
             return (
@@ -167,7 +226,9 @@ export default function DashboardPage({
                 </div>
 
                 <div>
-                  <div className="feature-card-title">{card.title}</div>
+                  <h3 className="feature-card-title" style={{ marginTop: 0 }}>
+                    {card.title}
+                  </h3>
                   <div className="feature-card-desc">{card.desc}</div>
                 </div>
 
@@ -185,9 +246,9 @@ export default function DashboardPage({
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <TrendingUp size={20} color="var(--accent-primary)" />
               <div>
-                <div className="card-title" style={{ marginBottom: 0 }}>
+                <h2 className="card-title" style={{ margin: 0 }}>
                   Your Productivity at a Glance
-                </div>
+                </h2>
                 <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
                   Track your activity and stay productive
                 </div>
@@ -198,7 +259,7 @@ export default function DashboardPage({
               <div className="stats-mini-grid" style={{ flex: '1 1 360px' }}>
                 <div className="stat-mini-box">
                   <Zap size={16} color="#3B82F6" />
-                  <div className="stat-mini-val">8</div>
+                  <div className="stat-mini-val">{FEATURE_CARDS.length}</div>
                   <div className="stat-mini-label">Tools Available</div>
                 </div>
                 <div className="stat-mini-box">
@@ -270,9 +331,9 @@ export default function DashboardPage({
             }}
           >
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
-              <div className="card-title" style={{ marginBottom: 0 }}>
+              <h2 className="card-title" style={{ margin: 0 }}>
                 💡 Quick Tips
-              </div>
+              </h2>
               <p style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
                 {isLocalGuest
                   ? 'Explore all features without any login during local development!'
