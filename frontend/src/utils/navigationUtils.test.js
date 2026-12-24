@@ -7,6 +7,7 @@ import {
   normalizePageId,
   persistPage,
   readPersistedPage,
+  readUrlNavigation,
   resolveAccessiblePage,
 } from './navigationUtils.js';
 
@@ -55,9 +56,50 @@ test('resolveAccessiblePage enforces guest restrictions on refresh while preserv
       );
     }
     assert.equal(
-      resolveAccessiblePage(page, { isAuthenticated: true }),
+      resolveAccessiblePage(page, {
+        isAuthenticated: true,
+        isAdmin: page === 'admin',
+        isMainAdmin: page === 'admin',
+      }),
       page,
-      `Authenticated user should retain ${page} on refresh`
+      `Authorized user should retain ${page} on refresh`
     );
   }
+});
+
+test('readUrlNavigation parses shortlister and candidate detail URL parameters safely', () => {
+  assert.deepEqual(readUrlNavigation({ search: '?page=shortlister' }), {
+    page: 'shortlister',
+    candidateId: null,
+  });
+  assert.deepEqual(
+    readUrlNavigation({ search: '?page=shortlister-detail&candidateId=cand-42' }),
+    {
+      page: 'shortlister-detail',
+      candidateId: 'cand-42',
+    }
+  );
+  assert.deepEqual(readUrlNavigation({ search: '?page=bad-route' }), {
+    page: 'dashboard',
+    candidateId: null,
+  });
+});
+
+test('resolveAccessiblePage blocks non-admins and regular admins from Main Admin Panel', () => {
+  assert.equal(
+    resolveAccessiblePage('admin', { isAuthenticated: false, isAdmin: false, isMainAdmin: false }),
+    'dashboard'
+  );
+  assert.equal(
+    resolveAccessiblePage('admin', { isAuthenticated: true, isAdmin: false, isMainAdmin: false }),
+    'dashboard'
+  );
+  assert.equal(
+    resolveAccessiblePage('admin', { isAuthenticated: true, isAdmin: true, isMainAdmin: false }),
+    'dashboard'
+  );
+  assert.equal(
+    resolveAccessiblePage('admin', { isAuthenticated: true, isAdmin: true, isMainAdmin: true }),
+    'admin'
+  );
 });

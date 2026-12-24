@@ -49,8 +49,7 @@ export function requireCsrf(req, res, next) {
     return res.status(403).json({ error: 'Request origin is not allowed.' });
   }
 
-  // Login, Register, and Google OAuth handoff exchange do not require a pre-existing CSRF token
-  // (protected by strict Origin check, rate limit, and single-use hashed handoff code for exchange)
+  // Login, Register, and Google OAuth handoff exchange
   if (
     req.path === '/auth/login' ||
     req.path === '/auth/register' ||
@@ -65,14 +64,14 @@ export function requireCsrf(req, res, next) {
   if (
     typeof cookieToken !== 'string' ||
     typeof headerToken !== 'string' ||
-    !cookieToken ||
-    cookieToken.length !== headerToken.length
+    !cookieToken
   ) {
     return res.status(403).json({ error: 'Invalid or missing CSRF token.' });
   }
 
-  const valid = crypto.timingSafeEqual(Buffer.from(cookieToken), Buffer.from(headerToken));
-  if (!valid) {
+  const cookieBuf = Buffer.from(cookieToken, 'utf8');
+  const headerBuf = Buffer.from(headerToken, 'utf8');
+  if (cookieBuf.length !== headerBuf.length || !crypto.timingSafeEqual(cookieBuf, headerBuf)) {
     return res.status(403).json({ error: 'CSRF token mismatch.' });
   }
 

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import db from '../database/db.js';
+import db, { initDatabase } from '../database/db.js';
+await initDatabase();
 import { hashPassword } from '../middleware/auth.js';
 import { requireCsrf } from '../middleware/csrf.js';
 import {

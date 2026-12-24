@@ -197,6 +197,32 @@ export async function streamGeminiChat({
   let buffer = '';
   let fullContent = '';
 
+  const processRawEvent = (rawEvent) => {
+    const dataLines = rawEvent
+      .split('\n')
+      .filter((l) => l.startsWith('data:'))
+      .map((l) => (l.startsWith('data: ') ? l.slice(6) : l.slice(5)));
+    if (dataLines.length === 0) return;
+
+    const jsonStr = dataLines.join('\n').trim();
+    if (!jsonStr || jsonStr === '[DONE]') return;
+
+    let parsed;
+    try {
+      parsed = JSON.parse(jsonStr);
+    } catch {
+      return;
+    }
+
+    const parts = parsed.candidates?.[0]?.content?.parts || [];
+    for (const part of parts) {
+      if (part.text) {
+        fullContent += part.text;
+        onToken?.(part.text);
+      }
+    }
+  };
+
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -206,30 +232,12 @@ export async function streamGeminiChat({
     buffer = events.pop() ?? '';
 
     for (const rawEvent of events) {
-      const dataLines = rawEvent
-        .split('\n')
-        .filter((l) => l.startsWith('data: '))
-        .map((l) => l.slice(6));
-      if (dataLines.length === 0) continue;
-
-      const jsonStr = dataLines.join('\n').trim();
-      if (!jsonStr || jsonStr === '[DONE]') continue;
-
-      let parsed;
-      try {
-        parsed = JSON.parse(jsonStr);
-      } catch {
-        continue;
-      }
-
-      const parts = parsed.candidates?.[0]?.content?.parts || [];
-      for (const part of parts) {
-        if (part.text) {
-          fullContent += part.text;
-          onToken?.(part.text);
-        }
-      }
+      processRawEvent(rawEvent);
     }
+  }
+
+  if (buffer.trim()) {
+    processRawEvent(buffer);
   }
 
   return fullContent;

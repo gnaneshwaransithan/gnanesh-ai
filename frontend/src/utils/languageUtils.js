@@ -66,7 +66,7 @@ export function downloadTextFile(filename, content) {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export const ACCEPTED_FILE_EXTENSIONS =

@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import db from '../database/db.js';
@@ -13,8 +12,29 @@ import {
   validateCloudflareImageInput,
 } from '../services/cloudflareImageService.js';
 import { directImagePrompt } from '../services/imagePromptDirectorService.js';
+import { readCategoryFile, storeCategoryFile } from '../services/objectStorageService.js';
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
+
+function matchesImageMagicBytes(buf, mime) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return false;
+  if (mime === 'image/png') {
+    return (
+      buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+      buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+    );
+  }
+  if (mime === 'image/jpeg' || mime === 'image/jpg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (mime === 'image/webp') {
+    return (
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+}
 
 export async function uploadChatImage(req, res, next) {
   try {
@@ -25,14 +45,24 @@ export async function uploadChatImage(req, res, next) {
     if (!ALLOWED_IMAGE_MIMES.has(file.mimetype)) {
       return res.status(400).json({ error: 'Only PNG, JPG, and WebP images are supported.' });
     }
+    if (!matchesImageMagicBytes(file.buffer, file.mimetype)) {
+      return res.status(400).json({ error: 'Uploaded file contents do not match a valid PNG, JPG, or WebP image.' });
+    }
 
     const ext =
       file.mimetype === 'image/png' ? 'png' : file.mimetype === 'image/webp' ? 'webp' : 'jpg';
     const filename = `upload-${crypto.randomUUID()}.${ext}`;
-    const filePath = path.join(GENERATED_IMAGES_DIR, filename);
     markUploadImageActive(filename);
     try {
-      await fs.promises.writeFile(filePath, file.buffer);
+      await storeCategoryFile({
+        category: 'generated-images',
+        filename,
+        buffer: file.buffer,
+        contentType: file.mimetype,
+        maxBytes: 4 * 1024 * 1024,
+        localDir: GENERATED_IMAGES_DIR,
+        ownerUserId: req.user.id,
+      });
 
       await db.execute(
         `INSERT INTO generated_images (filename, user_id, mime_type, created_at)
@@ -66,19 +96,35 @@ export async function serveGeneratedImage(req, res, next) {
     }
 
     const record = await db.queryOne(
-      'SELECT filename, user_id FROM generated_images WHERE filename = ?',
+      'SELECT filename, user_id, mime_type FROM generated_images WHERE filename = ?',
       [safeName]
     );
     if (!record || record.user_id !== req.user.id) {
       return res.status(404).json({ error: 'Image not found.' });
     }
 
-    const filePath = path.join(GENERATED_IMAGES_DIR, safeName);
-    if (!fs.existsSync(filePath)) {
+    const stored = await readCategoryFile({
+      category: 'generated-images',
+      filename: safeName,
+      localDir: GENERATED_IMAGES_DIR,
+      ownerUserId: req.user.id,
+    });
+    if (!stored?.buffer) {
       return res.status(404).json({ error: 'Image not found.' });
     }
 
-    return res.sendFile(filePath);
+    res.setHeader(
+      'Content-Type',
+      record.mime_type ||
+        (safeName.endsWith('.png')
+          ? 'image/png'
+          : safeName.endsWith('.webp')
+            ? 'image/webp'
+            : 'image/jpeg')
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.send(stored.buffer);
   } catch (err) {
     return next(err);
   }

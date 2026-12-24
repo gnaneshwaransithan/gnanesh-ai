@@ -23,6 +23,7 @@ import {
   WidthType,
 } from 'docx';
 import ExcelJS from 'exceljs';
+import { storeCategoryFile } from './objectStorageService.js';
 import {
   completeAIChat,
   getActiveProvider,
@@ -823,12 +824,20 @@ async function renderXlsx(docData, template) {
       headerRow.alignment = { vertical: 'middle', horizontal: 'left' };
     }
 
+    const SAFE_EXCEL_FORMULA_RE = /^=(SUM|AVERAGE|COUNT|MIN|MAX)\([A-Z0-9:,$]+\)$/i;
+    const neutralizeExcelText = (val) =>
+      typeof val === 'string' && /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
+
     for (const row of sheetSpec.rows || []) {
       const formattedRow = row.map((cell) => {
         if (typeof cell === 'string' && cell.startsWith('=')) {
-          return { formula: cell.slice(1) };
+          // Allow only simple trusted spreadsheet aggregation formulas; neutralize arbitrary strings
+          if (SAFE_EXCEL_FORMULA_RE.test(cell.trim())) {
+            return { formula: cell.trim().slice(1) };
+          }
+          return `'${cell}`;
         }
-        return cell;
+        return neutralizeExcelText(cell);
       });
       const added = ws.addRow(formattedRow);
       if (sheetSpec.numberFormats) {
@@ -843,14 +852,18 @@ async function renderXlsx(docData, template) {
 
     for (const sumRow of sheetSpec.summaryRows || []) {
       const rowValues = new Array(Math.max(headers.length, 1)).fill('');
-      rowValues[0] = sumRow.label || 'Total';
+      rowValues[0] = neutralizeExcelText(sumRow.label || 'Total');
       if (sumRow.formulas) {
         for (const [colIdxStr, formulaStr] of Object.entries(sumRow.formulas)) {
           const idxNum = Number(colIdxStr);
           if (idxNum >= 0 && typeof formulaStr === 'string') {
-            rowValues[idxNum] = {
-              formula: formulaStr.startsWith('=') ? formulaStr.slice(1) : formulaStr,
-            };
+            const trimmed = formulaStr.trim();
+            const withEq = trimmed.startsWith('=') ? trimmed : `=${trimmed}`;
+            if (SAFE_EXCEL_FORMULA_RE.test(withEq)) {
+              rowValues[idxNum] = { formula: withEq.slice(1) };
+            } else {
+              rowValues[idxNum] = neutralizeExcelText(withEq);
+            }
           }
         }
       }
@@ -916,7 +929,8 @@ function renderTextOrMarkdown(docData, isMarkdown) {
 function renderCsv(docData) {
   const sheet = docData.sheets?.[0] || { headers: ['Item', 'Value'], rows: [] };
   const escapeCsv = (val) => {
-    const s = String(val ?? '');
+    let s = String(val ?? '');
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
     if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
     return s;
   };
@@ -948,13 +962,28 @@ export async function renderAndSaveDocument({
   else buffer = renderTextOrMarkdown(contentJson, false);
 
   const safeFile = `doc-${crypto.randomUUID()}.${fmt}`;
-  const fullPath = path.join(GENERATED_DOCS_DIR, safeFile);
-  fs.writeFileSync(fullPath, buffer);
+  const mimeMap = {
+    pdf: 'application/pdf',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    csv: 'text/csv; charset=utf-8',
+    md: 'text/markdown; charset=utf-8',
+    txt: 'text/plain; charset=utf-8',
+  };
+  await storeCategoryFile({
+    category: 'generated-docs',
+    filename: safeFile,
+    buffer,
+    contentType: mimeMap[fmt] || 'application/octet-stream',
+    maxBytes: 20 * 1024 * 1024,
+    localDir: GENERATED_DOCS_DIR,
+  });
 
   return {
     filename: safeFile,
     sizeBytes: buffer.length,
     format: fmt,
     template: tpl,
+    buffer,
   };
 }

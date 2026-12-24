@@ -169,7 +169,9 @@ export async function analyzeWorkspace(req, res, next) {
     });
 
     const sendEvent = (event, payload) => {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+      }
     };
 
     try {

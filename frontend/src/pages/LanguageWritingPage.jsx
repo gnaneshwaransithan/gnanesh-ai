@@ -206,9 +206,13 @@ export default function LanguageWritingPage() {
 
   const handleCopy = async () => {
     if (!outputText) return;
-    await navigator.clipboard.writeText(outputText);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    try {
+      await navigator.clipboard.writeText(outputText);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setError('Unable to copy text to clipboard.');
+    }
   };
 
   const handleSpeak = () => {

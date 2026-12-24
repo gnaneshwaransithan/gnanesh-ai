@@ -2,7 +2,6 @@ import React from 'react';
 import {
   Bell,
   Code2,
-  FileDiff,
   FileText,
   FolderGit2,
   Globe,
@@ -17,11 +16,13 @@ import {
   Moon,
   Plus,
   Settings,
+  ShieldCheck,
   ShoppingBag,
   SlidersHorizontal,
   Sun,
   Trash2,
   User,
+  UserCheck,
   X,
 } from 'lucide-react';
 import { GnaneshLogo } from './BrandLogo.jsx';
@@ -174,6 +175,18 @@ export default function Sidebar({
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'shortlister' || activePage === 'shortlister-detail' ? 'active' : ''}`}
+          onClick={() => handleNav('shortlister')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <UserCheck size={15} />
+            <span>Resume Shortlister</span>
+          </span>
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
+        </button>
 
         <div className="sidebar-nav-group-label">Tools &amp; Workspace</div>
         <button
@@ -248,6 +261,20 @@ export default function Sidebar({
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
+        {user?.role === 'main_admin' &&
+          String(user?.email || '').trim().toLowerCase() === 'thalagnanesh101@gmail.com' && (
+          <button
+            type="button"
+            className={`nav-item ${activePage === 'admin' ? 'active' : ''}`}
+            onClick={() => handleNav('admin')}
+            style={{ justifyContent: 'space-between' }}
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <ShieldCheck size={15} color="var(--accent-primary)" />
+              <span>Admin Panel</span>
+            </span>
+          </button>
+        )}
       </nav>
 
       <div className="sidebar-section-label">Recent Chats</div>
@@ -281,6 +308,7 @@ export default function Sidebar({
                   type="button"
                   className="conversation-delete"
                   title="Delete conversation"
+                  aria-label="Delete conversation"
                   onClick={(e) => {
                     e.stopPropagation();
                     onDeleteConversation(conv.id);
@@ -310,6 +338,7 @@ export default function Sidebar({
               className="btn-ghost"
               onClick={onLogout}
               title="Sign out"
+              aria-label="Sign out"
               style={{ padding: 5, flexShrink: 0 }}
             >
               <LogOut size={14} />

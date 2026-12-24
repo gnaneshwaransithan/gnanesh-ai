@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { validateAndResolveUrl } from './webFetchService.js';
@@ -15,6 +16,7 @@ const DEFAULT_CHROME_PATHS = [
 
 const RENDER_TIMEOUT_MS = 8500;
 const SETTLE_WAIT_MS = 900;
+const MAX_RENDERED_HTML_BYTES = 2 * 1024 * 1024; // 2 MB
 
 export function findChromeExecutable() {
   for (const p of DEFAULT_CHROME_PATHS) {
@@ -28,8 +30,48 @@ export function findChromeExecutable() {
 }
 
 /**
+ * Allocate an ephemeral free loopback-only TCP port from the OS instead of a random fixed range.
+ */
+export function allocateFreeLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((closeErr) => {
+        if (closeErr || !port) return reject(closeErr || new Error('Failed to allocate loopback port.'));
+        return resolve(port);
+      });
+    });
+  });
+}
+
+/**
+ * Validate a CDP-intercepted navigation/subresource URL before allowing Chrome to proceed.
+ * Blocks private, loopback, link-local, metadata, reserved, IPv6-mapped IPv4, and non-HTTP(S) URLs.
+ */
+export async function evaluateBrowserRequestSafety(rawUrl, validateFn = validateAndResolveUrl) {
+  const urlStr = String(rawUrl || '').trim();
+  if (!urlStr || urlStr === 'about:blank') {
+    return { allowed: true };
+  }
+  if (/^data:image\/(png|jpeg|jpg|gif|webp);base64,/i.test(urlStr)) {
+    return { allowed: true };
+  }
+  try {
+    await validateFn(urlStr);
+    return { allowed: true };
+  } catch (err) {
+    return { allowed: false, reason: err?.message || 'Blocked unsafe URL.' };
+  }
+}
+
+/**
  * Lightweight bounded headless-Chrome CDP fallback for JS-rendered product pages.
- * Re-validates URL with SSRF protection before launching and strictly enforces timeouts.
+ * Uses an OS-allocated loopback-only CDP port, intercepts all network requests & redirects
+ * via CDP Fetch.requestPaused with SSRF validation, and caps returned HTML size.
  */
 export async function renderPageHtmlWithBrowser(rawUrl, signal, options = {}) {
   const chromePath = findChromeExecutable();
@@ -37,12 +79,12 @@ export async function renderPageHtmlWithBrowser(rawUrl, signal, options = {}) {
     return { available: false, html: null, reason: 'Headless Chrome binary not available.' };
   }
 
-  // SSRF validation before launching browser
-  const { parsed } = await validateAndResolveUrl(rawUrl);
+  const validateFn = options.validateUrlImpl || validateAndResolveUrl;
+  const { parsed } = await validateFn(rawUrl);
 
   const timeoutMs = Number(options.timeoutMs) || RENDER_TIMEOUT_MS;
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gnanesh-js-render-'));
-  const port = 9300 + Math.floor(Math.random() * 500);
+  const port = await allocateFreeLoopbackPort();
 
   let chrome = null;
   let ws = null;
@@ -77,7 +119,10 @@ export async function renderPageHtmlWithBrowser(rawUrl, signal, options = {}) {
         '--disable-gpu',
         '--disable-dev-shm-usage',
         '--disable-extensions',
+        '--disable-background-networking',
+        '--disable-sync',
         '--mute-audio',
+        '--remote-debugging-address=127.0.0.1',
         `--remote-debugging-port=${port}`,
         `--user-data-dir=${userDataDir}`,
         'about:blank',
@@ -155,8 +200,41 @@ export async function renderPageHtmlWithBrowser(rawUrl, signal, options = {}) {
         ws.send(JSON.stringify({ id, method, params }));
       });
 
+    // Intercept EVERY navigation, redirect, and subresource request to prevent SSRF bypasses
+    const onIntercept = async (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(ev.data.toString());
+      } catch {
+        return;
+      }
+      if (msg.method !== 'Fetch.requestPaused') return;
+      const requestId = msg.params?.requestId;
+      const reqUrl = msg.params?.request?.url;
+      if (!requestId) return;
+
+      const check = await evaluateBrowserRequestSafety(reqUrl, validateFn);
+      try {
+        if (check.allowed) {
+          ws.send(JSON.stringify({ id: msgSeq++, method: 'Fetch.continueRequest', params: { requestId } }));
+        } else {
+          ws.send(
+            JSON.stringify({
+              id: msgSeq++,
+              method: 'Fetch.failRequest',
+              params: { requestId, errorReason: 'AccessDenied' },
+            })
+          );
+        }
+      } catch {
+        // socket closing
+      }
+    };
+    ws.addEventListener('message', onIntercept);
+
     await send('Page.enable');
     await send('Runtime.enable');
+    await send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
     await send('Page.navigate', { url: parsed.href });
 
     const waitMs = Math.min(SETTLE_WAIT_MS, Math.max(200, deadline - Date.now() - 800));
@@ -167,7 +245,8 @@ export async function renderPageHtmlWithBrowser(rawUrl, signal, options = {}) {
       returnByValue: true,
     });
 
-    const html = String(evalRes?.result?.value || '');
+    const rawHtml = String(evalRes?.result?.value || '');
+    const html = rawHtml.length > MAX_RENDERED_HTML_BYTES ? rawHtml.slice(0, MAX_RENDERED_HTML_BYTES) : rawHtml;
     return {
       available: true,
       html,

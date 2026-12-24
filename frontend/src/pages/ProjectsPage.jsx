@@ -297,7 +297,7 @@ export default function ProjectsPage({ projects = [], onOpenProject, onDeletePro
               onClick={() => importInputRef.current?.click()}
             >
               <Download size={14} />
-              <span>Import Project (.sqlite)</span>
+              <span>Import Project (.json)</span>
             </button>
             <button
               type="button"
@@ -839,14 +839,6 @@ export default function ProjectsPage({ projects = [], onOpenProject, onDeletePro
                         <span>Resume Workspace &rarr;</span>
                       </button>
                       <div className="projects-inspector-actions-row">
-                        <button
-                          type="button"
-                          className="btn-secondary"
-                          onClick={() => handleExportJson(selectedProject, 'json')}
-                        >
-                          <Download size={12} />
-                          <span>Export SQLite</span>
-                        </button>
                         <button
                           type="button"
                           className="btn-secondary"

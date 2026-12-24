@@ -1684,10 +1684,17 @@ export async function compareProductPrices(queryOrUrl, signal, options = {}) {
             });
           }
         }
-        const seedHost = seedOffer?.retailer || new URL(seedUrl).hostname.replace(/^www\./, '');
+        let seedHost = seedOffer?.retailer || '';
+        if (!seedHost && seedUrl) {
+          try {
+            seedHost = new URL(seedUrl).hostname.replace(/^www\./, '');
+          } catch {
+            seedHost = '';
+          }
+        }
         const otherUrls = searchRes.urls.filter((u) => {
           try {
-            return new URL(u).hostname.replace(/^www\./, '').toLowerCase() !== seedHost.toLowerCase();
+            return !seedHost || new URL(u).hostname.replace(/^www\./, '').toLowerCase() !== seedHost.toLowerCase();
           } catch {
             return false;
           }
@@ -1917,12 +1924,21 @@ export async function trackProduct(
   }
 
   const id = crypto.randomUUID();
-  await dbClient.execute(
-    `INSERT INTO tracked_products
-      (id, user_id, product_key, product_title, query, target_price, currency, last_lowest_price, last_checked_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [id, uid, key, title, queryValue, numericTarget, currency || 'INR', numericCurrent, now, now]
-  );
+  try {
+    await dbClient.execute(
+      `INSERT INTO tracked_products
+        (id, user_id, product_key, product_title, query, target_price, currency, last_lowest_price, last_checked_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, uid, key, title, queryValue, numericTarget, currency || 'INR', numericCurrent, now, now]
+    );
+  } catch (insErr) {
+    if (insErr?.code === '23505' || insErr?.code === 'SQLITE_CONSTRAINT_UNIQUE' || insErr?.code === 'SQLITE_CONSTRAINT') {
+      const err = new Error('This product is already being tracked.');
+      err.status = 409;
+      throw err;
+    }
+    throw insErr;
+  }
   return dbClient.queryOne(`SELECT * FROM tracked_products WHERE id = ?`, [id]);
 }
 
@@ -1947,8 +1963,8 @@ export async function listTrackedProducts(userId, dbClient = db) {
 
 export async function untrackProduct(id, userId, dbClient = db) {
   const uid = String(userId || 'local-guest');
-  await dbClient.execute(`DELETE FROM tracked_products WHERE id = ? AND user_id = ?`, [id, uid]);
-  return { deleted: true, id };
+  const result = await dbClient.execute(`DELETE FROM tracked_products WHERE id = ? AND user_id = ?`, [id, uid]);
+  return { deleted: Number(result?.changes || result?.rowCount || 0) > 0, id };
 }
 
 export async function syncTrackedProductCheck(

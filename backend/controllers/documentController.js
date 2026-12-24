@@ -6,6 +6,8 @@ import db, { getAllSettings } from '../database/db.js';
 import { safeJsonParse } from './projectController.js';
 import { parseUploadedDocument } from '../services/documentParser.js';
 import { runDocumentAi } from '../services/documentAiService.js';
+import { sanitizeDocxPreviewHtml } from '../utils/htmlSanitizer.js';
+import { assertSafeZipArchive } from '../services/zipSafety.js';
 import {
   GENERATED_DOCS_DIR,
   SUPPORTED_OUTPUT_FORMATS,
@@ -17,6 +19,12 @@ import {
   generateAdvancedDocument,
   regenerateDocumentSection,
 } from '../services/advancedDocumentArchitect.js';
+import {
+  categoryFileExists,
+  deleteCategoryFile,
+  readCategoryFile,
+  storeCategoryFile,
+} from '../services/objectStorageService.js';
 
 const DOWNLOAD_MIME_TYPES = {
   pdf: 'application/pdf',
@@ -40,11 +48,9 @@ function getUploadedDocPath(id, fileType) {
 async function buildDocxHtmlPreview(buffer) {
   if (!buffer) return '';
   try {
+    await assertSafeZipArchive(buffer, { label: 'DOCX preview' });
     const result = await mammoth.convertToHtml({ buffer });
-    const rawHtml = String(result?.value || '');
-    return rawHtml
-      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+    return sanitizeDocxPreviewHtml(String(result?.value || ''));
   } catch {
     return '';
   }
@@ -56,24 +62,54 @@ export async function uploadDocument(req, res, next) {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
 
-    await db.execute(
-      `INSERT INTO documents (id, user_id, filename, file_type, size_bytes, extracted_text, metadata_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        req.user.id,
-        parsed.filename,
-        parsed.fileType,
-        parsed.sizeBytes,
-        parsed.extractedText,
-        JSON.stringify(parsed.metadata),
-        now,
-      ]
-    );
-
     const filePath = getUploadedDocPath(id, parsed.fileType);
-    if (filePath && req.file?.buffer) {
-      await fs.promises.writeFile(filePath, req.file.buffer);
+    const uploadFileName = filePath ? path.basename(filePath) : '';
+    let storedObject = null;
+
+    // Store object BEFORE inserting DB record to prevent orphan DB rows on storage failure
+    if (uploadFileName && req.file?.buffer) {
+      storedObject = await storeCategoryFile({
+        category: 'uploaded-docs',
+        filename: uploadFileName,
+        buffer: req.file.buffer,
+        contentType: DOWNLOAD_MIME_TYPES[parsed.fileType] || 'application/octet-stream',
+        maxBytes: 10 * 1024 * 1024,
+        localDir: UPLOADED_DOCS_DIR,
+        ownerUserId: req.user.id,
+      });
+    }
+
+    try {
+      await db.execute(
+        `INSERT INTO documents (id, user_id, filename, file_type, size_bytes, extracted_text, metadata_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          req.user.id,
+          parsed.filename,
+          parsed.fileType,
+          parsed.sizeBytes,
+          parsed.extractedText,
+          JSON.stringify(parsed.metadata),
+          now,
+        ]
+      );
+    } catch (dbErr) {
+      // Roll back stored object if DB insert fails so no orphan R2/local file remains
+      if (storedObject && uploadFileName) {
+        await deleteCategoryFile({
+          category: 'uploaded-docs',
+          filename: uploadFileName,
+          localDir: UPLOADED_DOCS_DIR,
+          ownerUserId: req.user.id,
+        }).catch((rollbackErr) => {
+          console.warn('[Storage] Rollback delete failed after DB insert error:', {
+            key: `uploaded-docs/${uploadFileName}`,
+            code: rollbackErr?.code || 'DELETE_FAILED',
+          });
+        });
+      }
+      throw dbErr;
     }
 
     const htmlPreview =
@@ -139,12 +175,27 @@ export async function getDocument(req, res, next) {
       return res.status(404).json({ error: 'Document not found.' });
     }
     const filePath = getUploadedDocPath(row.id, row.file_type);
-    const hasOriginalFile = Boolean(filePath && fs.existsSync(filePath));
+    const uploadFileName = filePath ? path.basename(filePath) : '';
+    const hasOriginalFile = uploadFileName
+      ? await categoryFileExists({
+          category: 'uploaded-docs',
+          filename: uploadFileName,
+          localDir: UPLOADED_DOCS_DIR,
+          ownerUserId: req.user.id,
+        })
+      : false;
     let htmlPreview = '';
     if (row.file_type === 'docx' && hasOriginalFile) {
       try {
-        const buffer = await fs.promises.readFile(filePath);
-        htmlPreview = await buildDocxHtmlPreview(buffer);
+        const stored = await readCategoryFile({
+          category: 'uploaded-docs',
+          filename: uploadFileName,
+          localDir: UPLOADED_DOCS_DIR,
+          ownerUserId: req.user.id,
+        });
+        if (stored?.buffer) {
+          htmlPreview = await buildDocxHtmlPreview(stored.buffer);
+        }
       } catch {
         htmlPreview = '';
       }
@@ -181,14 +232,26 @@ export async function getDocumentFile(req, res, next) {
       return res.status(404).json({ error: 'Document not found.' });
     }
     const filePath = getUploadedDocPath(row.id, row.file_type);
-    if (!filePath || !fs.existsSync(filePath)) {
-      return res.status(404).json({ error: 'Original document file is not available on disk.' });
+    const uploadFileName = filePath ? path.basename(filePath) : '';
+    if (!uploadFileName) {
+      return res.status(404).json({ error: 'Original document file is not available.' });
+    }
+    const stored = await readCategoryFile({
+      category: 'uploaded-docs',
+      filename: uploadFileName,
+      localDir: UPLOADED_DOCS_DIR,
+      ownerUserId: req.user.id,
+    });
+    if (!stored?.buffer) {
+      return res.status(404).json({ error: 'Original document file is not available.' });
     }
     const mimeType = DOWNLOAD_MIME_TYPES[row.file_type] || 'application/octet-stream';
     const safeFilename = path.basename(String(row.filename || `document.${row.file_type}`)).replace(/["\r\n]/g, '_');
     res.setHeader('Content-Type', mimeType);
     res.setHeader('Content-Disposition', `inline; filename="${safeFilename}"`);
-    return res.sendFile(filePath);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.send(stored.buffer);
   } catch (err) {
     return next(err);
   }
@@ -209,8 +272,14 @@ export async function deleteDocument(req, res, next) {
     }
     if (existing) {
       const filePath = getUploadedDocPath(existing.id, existing.file_type);
-      if (filePath) {
-        fs.promises.unlink(filePath).catch(() => {});
+      const uploadFileName = filePath ? path.basename(filePath) : '';
+      if (uploadFileName) {
+        deleteCategoryFile({
+          category: 'uploaded-docs',
+          filename: uploadFileName,
+          localDir: UPLOADED_DOCS_DIR,
+          ownerUserId: req.user.id,
+        }).catch(() => {});
       }
     }
     return res.json({ deleted: true, id: req.params.id });
@@ -294,7 +363,9 @@ export async function askDocument(req, res, next) {
     });
 
     const sendEvent = (event, payload) => {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+      }
     };
 
     try {
@@ -451,12 +522,17 @@ export async function downloadGeneratedDocument(req, res, next) {
     }
 
     let safeFile = path.basename(row.filename);
-    let fullPath = path.join(GENERATED_DOCS_DIR, safeFile);
+    let stored = await readCategoryFile({
+      category: 'generated-docs',
+      filename: safeFile,
+      localDir: GENERATED_DOCS_DIR,
+      ownerUserId: req.user.id,
+    });
 
-    // Ephemeral disk recovery (e.g. Render restarts): re-render from persisted DB content_json
-    if (!fs.existsSync(fullPath)) {
+    // Recovery if missing in storage (e.g. legacy ephemeral disk restarts): re-render from persisted DB content_json
+    if (!stored?.buffer) {
       if (!row.content_json) {
-        return res.status(404).json({ error: 'Generated file is no longer on disk.' });
+        return res.status(404).json({ error: 'Generated file is no longer available.' });
       }
       const parsedContent = safeJsonParse(row.content_json, null, `downloadGeneratedDocument:${row.id}`);
       if (!parsedContent) {
@@ -468,17 +544,30 @@ export async function downloadGeneratedDocument(req, res, next) {
         template: row.template || 'professional',
       });
       safeFile = path.basename(recovered.filename);
-      fullPath = path.join(GENERATED_DOCS_DIR, safeFile);
       await db.execute(
         'UPDATE generated_documents SET filename = ?, size_bytes = ? WHERE id = ? AND user_id = ?',
         [safeFile, recovered.sizeBytes, row.id, req.user.id]
       );
+      stored = recovered.buffer
+        ? { buffer: recovered.buffer }
+        : await readCategoryFile({
+            category: 'generated-docs',
+            filename: safeFile,
+            localDir: GENERATED_DOCS_DIR,
+            ownerUserId: req.user.id,
+          });
+    }
+
+    if (!stored?.buffer) {
+      return res.status(404).json({ error: 'Generated file is unavailable.' });
     }
 
     const downloadName = `${row.title.replace(/[^\w.\- ]+/g, '_') || 'document'}.${row.format}`;
     res.setHeader('Content-Type', DOWNLOAD_MIME_TYPES[row.format] || 'application/octet-stream');
     res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
-    return res.sendFile(fullPath);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.send(stored.buffer);
   } catch (err) {
     return next(err);
   }
@@ -500,10 +589,12 @@ export async function deleteGeneratedDocument(req, res, next) {
     ]);
 
     const safeFile = path.basename(row.filename);
-    const fullPath = path.join(GENERATED_DOCS_DIR, safeFile);
-    if (fs.existsSync(fullPath)) {
-      fs.unlinkSync(fullPath);
-    }
+    await deleteCategoryFile({
+      category: 'generated-docs',
+      filename: safeFile,
+      localDir: GENERATED_DOCS_DIR,
+      ownerUserId: req.user.id,
+    }).catch(() => {});
 
     return res.json({ deleted: true, id: req.params.id });
   } catch (err) {

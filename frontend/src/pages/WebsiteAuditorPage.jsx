@@ -7,9 +7,7 @@ import {
   CheckCircle2,
   Copy,
   Download,
-  ExternalLink,
   Filter,
-  Globe,
   Loader2,
   RefreshCw,
   Search,
@@ -138,7 +136,6 @@ export default function WebsiteAuditorPage() {
     if (!trimmed || loading) return;
     setLoading(true);
     setError('');
-    setData(null);
     setReportTab('all');
     setSelectedPageUrl('all');
     setResolvedIds(new Set());
@@ -267,12 +264,14 @@ export default function WebsiteAuditorPage() {
       data?.aiSuggestions ? `## AI Recommendations\n${data.aiSuggestions}` : '',
     ];
     const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `audit-${extractDomain(audit.url)}.md`;
     document.body.appendChild(a);
     a.click();
     a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleShareReport = async () => {

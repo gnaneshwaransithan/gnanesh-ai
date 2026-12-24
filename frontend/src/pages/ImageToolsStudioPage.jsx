@@ -708,19 +708,21 @@ export default function ImageToolsStudioPage() {
     const t0 = performance.now();
     const out = [];
     for (const file of batchFiles) {
+      let loaded = null;
       try {
-        const loaded = await loadFileToImage(file);
+        loaded = await loadFileToImage(file);
         const c = document.createElement('canvas');
         c.width = loaded.width;
         c.height = loaded.height;
         c.getContext('2d').drawImage(loaded.img, 0, 0);
         const blob = await canvasToBlob(c, targetFormat, convQuality);
-        URL.revokeObjectURL(loaded.url);
         const ext = extensionForMime(targetFormat);
         const baseName = file.name.replace(/\.[^.]+$/, '');
         out.push({ name: `${baseName}.${ext}`, blob, size: blob.size });
       } catch (err) {
         setError(err.message);
+      } finally {
+        if (loaded?.url) URL.revokeObjectURL(loaded.url);
       }
     }
     setProcessingMs(Math.max(1, Math.round(performance.now() - t0)));

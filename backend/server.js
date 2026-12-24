@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -6,13 +7,19 @@ import cookieParser from 'cookie-parser';
 import { PORT } from './config/constants.js';
 import apiRoutes from './routes/api.js';
 import { errorHandler } from './middleware/errorHandler.js';
-import { getAllSettings } from './database/db.js';
+import db, { closeDatabase, getAllSettings, getDatabaseTargetCategory, initDatabase } from './database/db.js';
 import { warmupOllamaModel } from './services/ollamaService.js';
 import { getActiveProvider } from './services/aiService.js';
-import { startReminderScheduler } from './services/reminderScheduler.js';
+import { startReminderScheduler, stopReminderScheduler } from './services/reminderScheduler.js';
+import {
+  recoverStaleShortlisterSyncs,
+  startGoogleSheetAutoSync,
+  stopGoogleSheetAutoSync,
+} from './services/googleSheetSyncService.js';
 import { getHealth } from './controllers/healthController.js';
-import { apiRateLimiter } from './middleware/auth.js';
+import { apiRateLimiter, getEffectiveJwtSecret } from './middleware/auth.js';
 import { isOriginAllowed, requireCsrf } from './middleware/csrf.js';
+import { assertProductionStorageConfigured } from './services/objectStorageService.js';
 
 const app = express();
 
@@ -20,7 +27,12 @@ app.set('trust proxy', 1);
 
 app.use(
   helmet({
-    contentSecurityPolicy: false,
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'none'"],
+        frameAncestors: ["'none'"],
+      },
+    },
     crossOriginResourcePolicy: { policy: 'cross-origin' },
   })
 );
@@ -39,15 +51,25 @@ app.use(
     credentials: true,
   })
 );
+app.use((req, res, next) => {
+  const incomingId = req.headers['x-request-id'];
+  const requestId =
+    typeof incomingId === 'string' && /^[a-zA-Z0-9._-]{8,64}$/.test(incomingId)
+      ? incomingId
+      : crypto.randomUUID();
+  req.requestId = requestId;
+  res.setHeader('X-Request-Id', requestId);
+  next();
+});
 app.use(cookieParser());
 const defaultJsonParser = express.json({ limit: '2mb' });
-const largeDocJsonParser = express.json({ limit: '12mb' });
 app.use((req, res, next) => {
+  // Large document export/regeneration routes parse up to 12 MB AFTER auth/RBAC in routes/api.js
   if (
     req.path === '/api/documents/generate/export' ||
     req.path === '/api/documents/advanced/regenerate-section'
   ) {
-    return largeDocJsonParser(req, res, next);
+    return next();
   }
   return defaultJsonParser(req, res, next);
 });
@@ -56,12 +78,66 @@ app.get('/health', getHealth);
 app.use('/api', apiRateLimiter, requireCsrf, apiRoutes);
 app.use(errorHandler);
 
-app.listen(PORT, '0.0.0.0', async () => {
-  const provider = getActiveProvider();
-  console.log(`Gnanesh AI backend listening on http://0.0.0.0:${PORT} (provider=${provider})`);
-  startReminderScheduler(30000);
-  if (provider === 'ollama') {
-    const settings = await getAllSettings();
-    warmupOllamaModel(settings.ollamaUrl, settings.defaultModel);
-  }
+async function startServer() {
+  // Fail fast in production if JWT_SECRET or persistent object storage is missing
+  getEffectiveJwtSecret();
+  const storageInfo = assertProductionStorageConfigured();
+  console.log(`[Storage] Active provider: ${storageInfo.provider} (persistent=${storageInfo.persistent})`);
+  await initDatabase();
+  console.log(
+    `[Database] Connected (provider=${db.isPostgres ? 'postgresql' : 'sqlite'}, target=${getDatabaseTargetCategory()})`
+  );
+  await recoverStaleShortlisterSyncs().catch((err) => {
+    console.warn('[Startup Recovery] Shortlister sync recovery warning:', err?.message || err);
+  });
+
+  const server = app.listen(PORT, '0.0.0.0', async () => {
+    try {
+      const provider = getActiveProvider();
+      console.log(`Gnanesh AI backend listening on http://0.0.0.0:${PORT} (provider=${provider})`);
+      startReminderScheduler(30000);
+      startGoogleSheetAutoSync(5 * 60 * 1000);
+      if (provider === 'ollama') {
+        const settings = await getAllSettings();
+        warmupOllamaModel(settings.ollamaUrl, settings.defaultModel);
+      }
+    } catch (startupErr) {
+      console.warn('[Startup Warmup] Warning:', startupErr?.code || startupErr?.name || 'STARTUP_WARN');
+    }
+  });
+
+  let shuttingDown = false;
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Shutdown] Received ${signal}, closing gracefully...`);
+    stopReminderScheduler();
+    stopGoogleSheetAutoSync();
+    await new Promise((resolve) => server.close(() => resolve()));
+    await closeDatabase();
+    process.exit(0);
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('[UnhandledRejection]', {
+      name: reason?.name || 'Error',
+      code: reason?.code || null,
+      message: String(reason?.message || reason || 'Unknown rejection').slice(0, 300),
+    });
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('[UncaughtException]', {
+      name: err?.name || 'Error',
+      code: err?.code || null,
+      message: String(err?.message || 'Unknown exception').slice(0, 300),
+    });
+    shutdown('uncaughtException');
+  });
+}
+
+startServer().catch((err) => {
+  console.error('[Startup Fatal]', err?.message || err);
+  process.exit(1);
 });

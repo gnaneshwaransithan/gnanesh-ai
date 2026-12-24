@@ -242,30 +242,83 @@ export default function WorkspacePage({
       return;
     }
 
-    const captured = [];
-    const mockConsole = {
-      log: (...args) => captured.push(`> ${args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ')}`),
-      warn: (...args) => captured.push(`> [warn] ${args.map(String).join(' ')}`),
-      error: (...args) => captured.push(`> [error] ${args.map(String).join(' ')}`),
+    // Execute untrusted JS inside an isolated sandboxed iframe (allow-scripts ONLY, no allow-same-origin)
+    // so it has zero access to app DOM, cookies, localStorage, CSRF token, or authenticated APIs.
+    const runId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const runnerHtml = `<!doctype html><html><body><script>
+      (function () {
+        var logs = [];
+        var fmt = function (v) {
+          if (typeof v === 'object' && v !== null) {
+            try { return JSON.stringify(v); } catch (_) { return String(v); }
+          }
+          return String(v);
+        };
+        var safeConsole = {
+          log: function () { logs.push('> ' + Array.prototype.map.call(arguments, fmt).join(' ')); },
+          warn: function () { logs.push('> [warn] ' + Array.prototype.map.call(arguments, fmt).join(' ')); },
+          error: function () { logs.push('> [error] ' + Array.prototype.map.call(arguments, fmt).join(' ')); },
+        };
+        try {
+          var fn = new Function('console', ${JSON.stringify(activeFile.content)});
+          var ret = fn(safeConsole);
+          if (ret !== undefined) logs.push('> Return: ' + fmt(ret));
+          parent.postMessage({ type: 'gnanesh-ws-run', runId: ${JSON.stringify(runId)}, ok: true, logs: logs }, '*');
+        } catch (err) {
+          parent.postMessage({ type: 'gnanesh-ws-run', runId: ${JSON.stringify(runId)}, ok: false, error: err && err.message ? err.message : String(err), logs: logs }, '*');
+        }
+      })();
+    <\/script></body></html>`;
+
+    const iframe = document.createElement('iframe');
+    iframe.setAttribute('sandbox', 'allow-scripts');
+    iframe.setAttribute('aria-hidden', 'true');
+    iframe.style.display = 'none';
+
+    let settled = false;
+    const cleanup = () => {
+      window.removeEventListener('message', onMsg);
+      clearTimeout(timer);
+      if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
     };
 
-    try {
-      const fn = new Function('console', activeFile.content);
-      const ret = fn(mockConsole);
+    const onMsg = (ev) => {
+      if (ev.source !== iframe.contentWindow) return;
+      if (!ev.data || ev.data.type !== 'gnanesh-ws-run' || ev.data.runId !== runId) return;
+      if (settled) return;
+      settled = true;
+      cleanup();
       const elapsed = Math.max(1, Math.round(performance.now() - t0));
-      if (ret !== undefined) captured.push(`> Return: ${typeof ret === 'object' ? JSON.stringify(ret) : String(ret)}`);
-      if (captured.length === 0) captured.push('> (no console output)');
-      captured.push('');
-      captured.push(`> Process finished with exit code 0 (${elapsed}ms)`);
-      setTerminalLogs([`$ node src/${activeFile.name}`, ...captured]);
-    } catch (err) {
-      const elapsed = Math.max(1, Math.round(performance.now() - t0));
+      const out = Array.isArray(ev.data.logs) ? ev.data.logs : [];
+      if (ev.data.ok) {
+        if (out.length === 0) out.push('> (no console output)');
+        out.push('');
+        out.push(`> Process finished with exit code 0 (${elapsed}ms)`);
+        setTerminalLogs([`$ node src/${activeFile.name}`, ...out]);
+      } else {
+        setTerminalLogs([
+          `$ node src/${activeFile.name}`,
+          ...out,
+          `> Error: ${ev.data.error}`,
+          `> Process exited with code 1 (${elapsed}ms)`,
+        ]);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       setTerminalLogs([
         `$ node src/${activeFile.name}`,
-        `> Error: ${err.message}`,
-        `> Process exited with code 1 (${elapsed}ms)`,
+        '> Error: Execution timed out (3000ms limit).',
+        '> Process exited with code 1',
       ]);
-    }
+    }, 3000);
+
+    window.addEventListener('message', onMsg);
+    iframe.srcdoc = runnerHtml;
+    document.body.appendChild(iframe);
   };
 
   const handleRunAnalysis = async (actionOverride, promptOverride) => {

@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import db, { getAllSettings } from '../database/db.js';
 import { buildSystemPrompt, detectLatestMessageLanguage } from '../utils/systemPrompt.js';
@@ -12,7 +11,6 @@ import {
   streamAIChat,
 } from '../services/aiService.js';
 import { completeOllamaChat, streamOllamaChat } from '../services/ollamaService.js';
-import { buildImagePromptFromContext } from '../utils/imageIntent.js';
 import { GENERATED_IMAGES_DIR } from '../services/imageService.js';
 import {
   markUploadImageActive,
@@ -20,6 +18,7 @@ import {
 } from '../services/imageCleanupService.js';
 import { generateCloudflareImage } from '../services/cloudflareImageService.js';
 import { directImagePrompt } from '../services/imagePromptDirectorService.js';
+import { readCategoryFile } from '../services/objectStorageService.js';
 import { routeTask } from '../utils/taskRouter.js';
 import { MAX_CHAT_MESSAGE_CHARS } from '../config/constants.js';
 import { consumeGuestQuota, refundGuestQuota } from '../middleware/auth.js';
@@ -368,19 +367,29 @@ export async function sendChatMessage(req, res, next) {
       return `Generated image using \`${imgResult.model}\`.`;
     };
 
-    const readReferenceImage = () => {
+    const readReferenceImage = async () => {
       const uploadedImg = safeAttachments.find((a) => a.type === 'uploaded-image' && a.filename);
       if (!uploadedImg) return null;
       const safeFile = path.basename(uploadedImg.filename);
-      const fullPath = path.join(GENERATED_IMAGES_DIR, safeFile);
+      // Enforce ownership check to prevent cross-user uploaded image IDOR
+      const owned = await db.queryOne(
+        'SELECT filename FROM generated_images WHERE filename = ? AND user_id = ?',
+        [safeFile, req.user.id]
+      );
+      if (!owned) return null;
       markUploadImageActive(safeFile);
       try {
-        if (!fs.existsSync(fullPath)) return null;
-        const buffer = fs.readFileSync(fullPath);
+        const stored = await readCategoryFile({
+          category: 'generated-images',
+          filename: safeFile,
+          localDir: GENERATED_IMAGES_DIR,
+          ownerUserId: req.user.id,
+        });
+        if (!stored?.buffer) return null;
         return {
-          buffer,
+          buffer: stored.buffer,
           mimetype: uploadedImg.mimeType || (safeFile.endsWith('.png') ? 'image/png' : 'image/jpeg'),
-          size: buffer.length,
+          size: stored.buffer.length,
         };
       } finally {
         unmarkUploadImageActive(safeFile);
@@ -402,7 +411,7 @@ export async function sendChatMessage(req, res, next) {
       );
       const imgResult = await generateCloudflareImage({
         prompt: directed.enhancedPrompt,
-        referenceImage: readReferenceImage(),
+        referenceImage: await readReferenceImage(),
         signal,
       });
       const ext = imgResult.mimeType === 'image/png' ? 'png' : 'jpg';
@@ -507,17 +516,6 @@ export async function sendChatMessage(req, res, next) {
         return { role: row.role, content };
       }),
     ];
-
-    const recordGeneratedImageOwner = async (filename) => {
-      if (req.isGuest || !req.user?.id) return;
-      const mimeType = filename.endsWith('.png') ? 'image/png' : 'image/jpeg';
-      await db.execute(
-        `INSERT INTO generated_images (filename, user_id, mime_type, created_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT (filename) DO NOTHING`,
-        [filename, req.user.id, mimeType, new Date().toISOString()]
-      );
-    };
 
     if (imageIntent.isImageRequest && !stream) {
       const detectedLang = detectLatestMessageLanguage(userText);
@@ -675,7 +673,9 @@ export async function sendChatMessage(req, res, next) {
     });
 
     const sendEvent = (event, payload) => {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+      }
     };
 
     sendEvent('meta', {

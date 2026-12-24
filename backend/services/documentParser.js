@@ -2,6 +2,8 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import mammoth from 'mammoth';
 import ExcelJS from 'exceljs';
+import { PDFDocument } from 'pdf-lib';
+import { assertSafePdfPageCount, assertSafeZipArchive } from './zipSafety.js';
 
 const require = createRequire(import.meta.url);
 const { PDFParse } = require('pdf-parse');
@@ -84,9 +86,17 @@ export async function parseUploadedDocument(file) {
   }
 
   if (ext === '.pdf') {
+    try {
+      const metaDoc = await PDFDocument.load(file.buffer, { ignoreEncryption: true, updateMetadata: false });
+      assertSafePdfPageCount(metaDoc.getPageCount());
+    } catch (metaErr) {
+      if (metaErr?.status === 400) throw metaErr;
+      // Fall through to pdf-parse if pdf-lib cannot inspect metadata header
+    }
     const parser = new PDFParse({ data: file.buffer });
     try {
       const result = await parser.getText();
+      assertSafePdfPageCount(result?.total || 0);
       const text = String(result?.text || '')
         .replace(/--\s*\d+\s+of\s+\d+\s*--/g, '')
         .trim();
@@ -124,6 +134,7 @@ export async function parseUploadedDocument(file) {
   }
 
   if (ext === '.docx') {
+    await assertSafeZipArchive(file.buffer, { label: safeName });
     const result = await mammoth.extractRawText({ buffer: file.buffer });
     const text = String(result?.value || '').trim();
     if (!text) {
@@ -144,6 +155,7 @@ export async function parseUploadedDocument(file) {
   }
 
   // XLSX
+  await assertSafeZipArchive(file.buffer, { label: safeName });
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(file.buffer);
   const sheetsSummary = [];

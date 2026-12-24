@@ -6,7 +6,6 @@ import {
   ExternalLink,
   Loader2,
   Search,
-  ShieldAlert,
   Tag,
   Trash2,
   TrendingDown,

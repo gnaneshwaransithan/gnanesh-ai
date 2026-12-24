@@ -14,16 +14,24 @@ import {
   OAUTH_STATE_COOKIE_NAME,
 } from '../config/constants.js';
 import {
+  USER_SAFE_COLUMNS,
+  clearStaleAuthCookie,
+  evaluateAccountAccess,
   getAuthCookieOptions,
   getEffectiveJwtSecret,
   getGuestCookieOptions,
   getOrCreateGuestSession,
   hashPassword,
   isLocalDevAuthRelaxed,
+  isProtectedMainAdminEmail,
+  isJwtTokenRevoked,
+  isSessionVersionValid,
+  revokeJwtToken,
   signAuthToken,
   verifyPassword,
 } from '../middleware/auth.js';
 import { getCsrfCookieOptions, issueCsrfToken } from '../middleware/csrf.js';
+import { recordAuditLog } from '../services/auditLogService.js';
 
 async function migrateGuestConversationToUser(req, res, userId) {
   const rawGuestCookie = req?.cookies?.[GUEST_COOKIE_NAME];
@@ -31,7 +39,7 @@ async function migrateGuestConversationToUser(req, res, userId) {
 
   let guestId = null;
   try {
-    const decoded = jwt.verify(rawGuestCookie, getEffectiveJwtSecret());
+    const decoded = jwt.verify(rawGuestCookie, getEffectiveJwtSecret(), { algorithms: ['HS256'] });
     if (decoded?.type === 'guest' && decoded?.sub) {
       guestId = String(decoded.sub);
     }
@@ -123,21 +131,46 @@ export async function getSession(req, res, next) {
     const token = req.cookies?.[AUTH_COOKIE_NAME];
     if (token && isCentralPostgresConfigured()) {
       try {
-        const payload = jwt.verify(token, getEffectiveJwtSecret());
+        const payload = jwt.verify(token, getEffectiveJwtSecret(), { algorithms: ['HS256'] });
         const user = await db.queryOne(
-          'SELECT id, name, email, role, auth_provider, created_at FROM users WHERE id = ?',
+          `SELECT ${USER_SAFE_COLUMNS} FROM users WHERE id = ?`,
           [payload.sub]
         );
-        if (user) {
+        if (!user || !isSessionVersionValid(payload, user) || (await isJwtTokenRevoked(payload.jti))) {
+          clearStaleAuthCookie(res);
+          const guest = await getOrCreateGuestSession(req, res);
           return res.json({
-            authenticated: true,
-            user,
+            authenticated: false,
+            authStatus: 'SESSION_REVOKED',
+            authMessage: 'Your session is no longer valid. Please sign in again.',
+            localDevUnlocked: isLocalDevAuthRelaxed(),
+            guest,
             csrfToken,
             googleEnabled,
           });
         }
+        const access = await evaluateAccountAccess(user);
+        if (!access.allowed) {
+          clearStaleAuthCookie(res);
+          const guest = await getOrCreateGuestSession(req, res);
+          return res.json({
+            authenticated: false,
+            authStatus: access.code,
+            authMessage: access.message,
+            localDevUnlocked: isLocalDevAuthRelaxed(),
+            guest,
+            csrfToken,
+            googleEnabled,
+          });
+        }
+        return res.json({
+          authenticated: true,
+          user: { ...user, is_active: 1 },
+          csrfToken,
+          googleEnabled,
+        });
       } catch {
-        // Fall through to guest session
+        clearStaleAuthCookie(res);
       }
     }
 
@@ -166,38 +199,103 @@ export async function register(req, res, next) {
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return res.status(400).json({ error: 'Please enter a valid email address.' });
     }
-    if (password.length < 8) {
-      return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+    if (password.length < 8 || password.length > 256) {
+      return res.status(400).json({ error: 'Password must be between 8 and 256 characters.' });
     }
 
-    const existing = await db.queryOne('SELECT id FROM users WHERE email = ?', [email]);
+    if (isProtectedMainAdminEmail(email)) {
+      return res.status(403).json({
+        error: 'This email address is reserved for the protected primary Main Admin account.',
+        code: 'PROTECTED_MAIN_ADMIN',
+      });
+    }
+    const existing = await db.queryOne(
+      'SELECT id, account_status FROM users WHERE LOWER(email) = ?',
+      [email]
+    );
     if (existing) {
+      const existingStatus = String(existing.account_status || '').toLowerCase();
+      if (existingStatus === 'banned') {
+        return res.status(403).json({
+          error: 'This email address is associated with a permanently banned account.',
+          code: 'ACCOUNT_BANNED',
+        });
+      }
+      if (existingStatus === 'suspended') {
+        return res.status(403).json({
+          error: 'This email address is associated with a suspended account.',
+          code: 'ACCOUNT_SUSPENDED',
+        });
+      }
+      if (existingStatus === 'pending_approval') {
+        return res.status(409).json({
+          error: 'An account with this email is already registered and awaiting administrator approval.',
+          code: 'PENDING_APPROVAL',
+        });
+      }
+      if (existingStatus === 'rejected') {
+        return res.status(403).json({
+          error: 'Registration for this email was previously rejected by an administrator.',
+          code: 'ACCOUNT_REJECTED',
+        });
+      }
+      if (existingStatus === 'deleted') {
+        return res.status(403).json({
+          error: 'This email address cannot be re-registered without administrator review.',
+          code: 'ACCOUNT_DELETED',
+        });
+      }
       return res.status(409).json({ error: 'An account with this email already exists.' });
     }
 
+    const now = new Date().toISOString();
     const user = {
       id: crypto.randomUUID(),
       name: name.slice(0, 80),
       email,
       role: 'user',
       auth_provider: 'local',
-      created_at: new Date().toISOString(),
+      account_status: 'pending_approval',
+      approval_status: 'pending',
+      created_at: now,
     };
     const passwordHash = await hashPassword(password);
 
-    await db.execute(
-      `INSERT INTO users (id, name, email, password_hash, role, auth_provider, created_at)
-       VALUES (?, ?, ?, ?, ?, 'local', ?)`,
-      [user.id, user.name, user.email, passwordHash, user.role, user.created_at]
-    );
+    try {
+      await db.execute(
+        `INSERT INTO users
+          (id, name, email, password_hash, role, is_active, auth_provider, created_at,
+           account_status, approval_status, session_version)
+         VALUES (?, ?, ?, ?, 'user', 0, 'local', ?, 'pending_approval', 'pending', 1)`,
+        [user.id, user.name, user.email, passwordHash, user.created_at]
+      );
+    } catch (insertErr) {
+      if (
+        insertErr?.code === '23505' ||
+        insertErr?.code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+        /UNIQUE constraint failed/i.test(insertErr?.message || '')
+      ) {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
+      throw insertErr;
+    }
 
-    await migrateGuestConversationToUser(req, res, user.id);
+    await recordAuditLog({
+      actor: { id: user.id, email: user.email, role: 'user' },
+      targetType: 'user',
+      targetId: user.id,
+      targetLabel: user.email,
+      action: 'account_registered',
+      metadata: { authProvider: 'local', approvalStatus: 'pending' },
+    }).catch(() => {});
 
-    const token = signAuthToken(user);
-    res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
-    const csrfToken = issueCsrfToken(res);
-
-    return res.status(201).json({ user, csrfToken });
+    // Do NOT issue an auth cookie until Main Admin approves the account.
+    return res.status(201).json({
+      pendingApproval: true,
+      code: 'PENDING_APPROVAL',
+      message:
+        'Your account has been created and is awaiting administrator approval. You will be able to sign in once approved.',
+    });
   } catch (err) {
     return next(err);
   }
@@ -208,24 +306,69 @@ export async function login(req, res, next) {
     const email = sanitizeEmail(req.body?.email);
     const password = String(req.body?.password || '');
 
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required.' });
+    if (!email || !password || password.length > 256) {
+      return res.status(400).json({ error: 'Valid email and password are required.' });
     }
 
     const row = await db.queryOne(
-      'SELECT id, name, email, password_hash, role, auth_provider, created_at FROM users WHERE email = ?',
+      `SELECT ${USER_SAFE_COLUMNS}, password_hash FROM users WHERE LOWER(email) = ?`,
       [email]
     );
-    if (!row || !row.password_hash || !(await verifyPassword(password, row.password_hash))) {
+    if (!row) {
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
+    const access = await evaluateAccountAccess(row);
+    if (!access.allowed && (access.code === 'ACCOUNT_DELETED' || access.code === 'ACCOUNT_BANNED')) {
+      await recordAuditLog({
+        actor: { id: row.id, email: row.email, role: row.role },
+        targetType: 'auth',
+        targetId: row.id,
+        targetLabel: row.email,
+        action: 'login_blocked',
+        reason: access.code,
+        metadata: { method: 'local' },
+      }).catch(() => {});
+      return res.status(access.status).json({ error: access.message, code: access.code });
+    }
+    if (!row.password_hash || !(await verifyPassword(password, row.password_hash))) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+    if (!access.allowed) {
+      await recordAuditLog({
+        actor: { id: row.id, email: row.email, role: row.role },
+        targetType: 'auth',
+        targetId: row.id,
+        targetLabel: row.email,
+        action: 'login_blocked',
+        reason: access.code,
+        metadata: { method: 'local' },
+      }).catch(() => {});
+      return res.status(access.status).json({
+        error: access.message,
+        code: access.code,
+        ...(access.suspendedUntil ? { suspendedUntil: access.suspendedUntil } : {}),
+      });
+    }
+
+    const now = new Date().toISOString();
+    await db.execute('UPDATE users SET last_login_at = ?, last_activity_at = ? WHERE id = ?', [
+      now,
+      now,
+      row.id,
+    ]);
 
     const user = {
       id: row.id,
       name: row.name,
       email: row.email,
       role: row.role,
+      is_active: 1,
+      account_status: 'active',
+      approval_status: 'approved',
       auth_provider: row.auth_provider || 'local',
+      last_login_at: now,
+      last_activity_at: now,
+      session_version: Number(row.session_version ?? 1),
       created_at: row.created_at,
     };
 
@@ -235,13 +378,46 @@ export async function login(req, res, next) {
     res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
     const csrfToken = issueCsrfToken(res);
 
+    await recordAuditLog({
+      actor: { id: user.id, email: user.email, role: user.role },
+      targetType: 'auth',
+      targetId: user.id,
+      targetLabel: user.email,
+      action: 'login_success',
+      metadata: { method: 'local' },
+    }).catch(() => {});
+
     return res.json({ user, csrfToken });
   } catch (err) {
     return next(err);
   }
 }
 
-export function logout(_req, res) {
+export async function logout(req, res) {
+  const token = req?.cookies?.[AUTH_COOKIE_NAME];
+  if (token) {
+    try {
+      const payload = jwt.verify(token, getEffectiveJwtSecret(), { algorithms: ['HS256'] });
+      if (payload?.sub && payload?.type !== 'guest') {
+        // Always record the jti in the revocation denylist — revokes Main Admin sessions
+        // immediately without mutating the trigger-protected users row!
+        if (payload.jti) {
+          await revokeJwtToken({ jti: payload.jti, userId: payload.sub, exp: payload.exp }).catch(
+            () => {}
+          );
+        }
+        // For non-protected accounts, also bump session_version to revoke all other devices.
+        if (!isProtectedMainAdminEmail(payload.email)) {
+          await db.execute(
+            'UPDATE users SET session_version = COALESCE(session_version, 1) + 1 WHERE id = ?',
+            [payload.sub]
+          );
+        }
+      }
+    } catch {
+      // Invalid/expired cookie — still clear cookies below
+    }
+  }
   const authOpts = getAuthCookieOptions();
   const csrfOpts = getCsrfCookieOptions();
   res.clearCookie(AUTH_COOKIE_NAME, { ...authOpts, maxAge: undefined });
@@ -306,7 +482,13 @@ export async function googleAuthCallback(req, res) {
     const expectedState = req.cookies?.[OAUTH_STATE_COOKIE_NAME];
     res.clearCookie(OAUTH_STATE_COOKIE_NAME, { path: '/' });
 
-    if (!code || !state || !expectedState || state !== expectedState) {
+    const stateBuf = typeof state === 'string' ? Buffer.from(state, 'utf8') : null;
+    const expectedBuf = typeof expectedState === 'string' ? Buffer.from(expectedState, 'utf8') : null;
+    const validState =
+      Boolean(stateBuf && expectedBuf) &&
+      stateBuf.length === expectedBuf.length &&
+      crypto.timingSafeEqual(stateBuf, expectedBuf);
+    if (!code || !validState) {
       return redirectWithError('Invalid OAuth state. Please try signing in again.');
     }
 
@@ -360,37 +542,85 @@ export async function googleAuthCallback(req, res) {
     }
     const profile = await profileRes.json();
     const email = sanitizeEmail(profile.email);
-    if (!email || !profile.email_verified) {
+    const googleSub = String(profile.sub || '').trim();
+    if (!email || !profile.email_verified || !googleSub) {
       return redirectWithError('Google account email must be verified.');
     }
 
     let user = await db.queryOne(
-      'SELECT id, name, email, role, auth_provider, created_at FROM users WHERE email = ?',
-      [email]
+      `SELECT ${USER_SAFE_COLUMNS}, google_sub FROM users WHERE LOWER(email) = ? OR (google_sub IS NOT NULL AND google_sub != '' AND google_sub = ?)`,
+      [email, googleSub]
     );
 
-    if (!user) {
+    if (user) {
+      // Prevent OAuth account replacement for the protected primary Main Admin
+      if (
+        isProtectedMainAdminEmail(user.email) &&
+        user.google_sub &&
+        profile.sub &&
+        String(user.google_sub) !== String(profile.sub)
+      ) {
+        await recordAuditLog({
+          actor: { id: null, email, role: 'unknown' },
+          targetType: 'auth',
+          targetId: user.id,
+          targetLabel: user.email,
+          action: 'oauth_replacement_blocked',
+          reason: 'Attempted to link a different Google identity to the protected primary Main Admin.',
+          metadata: { method: 'google' },
+        }).catch(() => {});
+        return redirectWithError(
+          'Google identity mismatch for the protected primary Main Admin account.'
+        );
+      }
+      const access = await evaluateAccountAccess(user);
+      if (!access.allowed) {
+        await recordAuditLog({
+          actor: { id: user.id, email: user.email, role: user.role },
+          targetType: 'auth',
+          targetId: user.id,
+          targetLabel: user.email,
+          action: 'login_blocked',
+          reason: access.code,
+          metadata: { method: 'google' },
+        }).catch(() => {});
+        return redirectWithError(access.message);
+      }
+      if (!user.google_sub && profile.sub) {
+        await db.execute('UPDATE users SET google_sub = ? WHERE id = ?', [
+          String(profile.sub),
+          user.id,
+        ]);
+      }
+    } else {
       const id = crypto.randomUUID();
       const now = new Date().toISOString();
       const displayName = String(profile.name || email.split('@')[0]).slice(0, 80);
-      await db.execute(
-        `INSERT INTO users (id, name, email, password_hash, role, auth_provider, google_sub, created_at)
-         VALUES (?, ?, ?, '', 'user', 'google', ?, ?)`,
-        [id, displayName, email, String(profile.sub || ''), now]
+      try {
+        await db.execute(
+          `INSERT INTO users
+            (id, name, email, password_hash, role, is_active, auth_provider, google_sub, created_at,
+             account_status, approval_status, session_version)
+           VALUES (?, ?, ?, '', 'user', 0, 'google', ?, ?, 'pending_approval', 'pending', 1)`,
+          [id, displayName, email, String(profile.sub || ''), now]
+        );
+      } catch (insErr) {
+        if (insErr?.code === '23505' || insErr?.code === 'SQLITE_CONSTRAINT_UNIQUE' || insErr?.code === 'SQLITE_CONSTRAINT') {
+          return redirectWithError('An account with this email already exists. Please sign in again.');
+        }
+        throw insErr;
+      }
+      await recordAuditLog({
+        actor: { id, email, role: 'user' },
+        targetType: 'user',
+        targetId: id,
+        targetLabel: email,
+        action: 'account_registered_google',
+        metadata: { authProvider: 'google', approvalStatus: 'pending' },
+      }).catch(() => {});
+      return redirectWithError(
+        'Your account has been created and is awaiting administrator approval before you can sign in.'
       );
-      user = {
-        id,
-        name: displayName,
-        email,
-        role: 'user',
-        auth_provider: 'google',
-        created_at: now,
-      };
-    } else if (!user.google_sub && profile.sub) {
-      await db.execute('UPDATE users SET google_sub = ? WHERE id = ?', [
-        String(profile.sub),
-        user.id,
-      ]);
     }
 
     const handoffCode = createOAuthHandoff(user.id);
@@ -413,19 +643,36 @@ export async function googleAuthExchange(req, res, next) {
     }
 
     const row = await db.queryOne(
-      'SELECT id, name, email, role, auth_provider, created_at FROM users WHERE id = ?',
+      `SELECT ${USER_SAFE_COLUMNS} FROM users WHERE id = ?`,
       [userId]
     );
     if (!row) {
       return res.status(401).json({ error: 'Account not found.' });
     }
+    const access = await evaluateAccountAccess(row);
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.message, code: access.code });
+    }
+
+    const now = new Date().toISOString();
+    await db.execute('UPDATE users SET last_login_at = ?, last_activity_at = ? WHERE id = ?', [
+      now,
+      now,
+      row.id,
+    ]);
 
     const user = {
       id: row.id,
       name: row.name,
       email: row.email,
       role: row.role,
+      is_active: 1,
+      account_status: 'active',
+      approval_status: 'approved',
       auth_provider: row.auth_provider || 'google',
+      last_login_at: now,
+      last_activity_at: now,
+      session_version: Number(row.session_version ?? 1),
       created_at: row.created_at,
     };
 
@@ -434,6 +681,15 @@ export async function googleAuthExchange(req, res, next) {
     const token = signAuthToken(user);
     res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
     const csrfToken = issueCsrfToken(res);
+
+    await recordAuditLog({
+      actor: { id: user.id, email: user.email, role: user.role },
+      targetType: 'auth',
+      targetId: user.id,
+      targetLabel: user.email,
+      action: 'login_success',
+      metadata: { method: 'google' },
+    }).catch(() => {});
 
     return res.json({ authenticated: true, user, csrfToken });
   } catch (err) {

@@ -234,9 +234,7 @@ export default function DocumentStudioPage({ selectedModel, previewMode = false 
     if (previewMode) {
       setDocuments(MOCK_UPLOADED_DOCS);
       setGeneratedDocs(MOCK_GENERATED_DOCS);
-      if (!selectedDocId) {
-        setSelectedDocId(MOCK_UPLOADED_DOCS[0].id);
-      }
+      setSelectedDocId((prev) => prev || MOCK_UPLOADED_DOCS[0].id);
       return;
     }
     try {
@@ -247,13 +245,13 @@ export default function DocumentStudioPage({ selectedModel, previewMode = false 
       const docsList = docsRes.documents || [];
       setDocuments(docsList);
       setGeneratedDocs(genRes.generated || []);
-      if (docsList.length > 0 && !selectedDocId) {
-        setSelectedDocId(docsList[0].id);
+      if (docsList.length > 0) {
+        setSelectedDocId((prev) => prev || docsList[0].id);
       }
     } catch (err) {
       setError(err.message);
     }
-  }, [previewMode, selectedDocId]);
+  }, [previewMode]);
 
   useEffect(() => {
     loadData();
@@ -721,10 +719,17 @@ export default function DocumentStudioPage({ selectedModel, previewMode = false 
         )}
 
         {activeDoc.fileType === 'docx' && activeDetail?.htmlPreview ? (
-          <div
+          <iframe
+            title="DOCX Document Preview"
+            sandbox=""
             className="doc-studio-docx-html"
-            style={{ fontSize: `${Math.round(baseFont * (previewZoom / 100))}px` }}
-            dangerouslySetInnerHTML={{ __html: activeDetail.htmlPreview }}
+            style={{
+              width: '100%',
+              minHeight: 520,
+              border: 'none',
+              background: '#fff',
+            }}
+            srcDoc={`<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:${Math.round(baseFont * (previewZoom / 100))}px;line-height:1.6;color:#0f172a;padding:8px 4px;margin:0;word-break:break-word;}table{border-collapse:collapse;max-width:100%;}td,th{border:1px solid #cbd5e1;padding:6px 8px;}img{max-width:100%;height:auto;}</style></head><body>${activeDetail.htmlPreview}</body></html>`}
           />
         ) : currentPageContent ? (
           <div
