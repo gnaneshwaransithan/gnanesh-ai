@@ -148,13 +148,15 @@ test('push subscriptions are isolated per user and expired 410 endpoints are cle
     process.env.VAPID_PUBLIC_KEY = 'BTestPublicKey123';
     process.env.VAPID_PRIVATE_KEY = 'TestPrivateKey456';
 
+    const mockDnsLookup = async () => [{ address: '93.184.216.34', family: 4 }];
     await savePushSubscription(
       {
         userId: 'user-a',
         endpoint: 'https://push.example/sub-1',
         keys: { p256dh: 'p256dh-1', auth: 'auth-1' },
       },
-      client
+      client,
+      { dnsLookup: mockDnsLookup }
     );
     await savePushSubscription(
       {
@@ -162,7 +164,8 @@ test('push subscriptions are isolated per user and expired 410 endpoints are cle
         endpoint: 'https://push.example/sub-2',
         keys: { p256dh: 'p256dh-2', auth: 'auth-2' },
       },
-      client
+      client,
+      { dnsLookup: mockDnsLookup }
     );
 
     const subsA = await listPushSubscriptionsForUser('user-a', client);
@@ -185,6 +188,7 @@ test('push subscriptions are isolated per user and expired 410 endpoints are cle
       timezone: 'UTC',
       reminderId: 'rem-1',
       webpushImpl: mockWebpush,
+      dnsLookup: mockDnsLookup,
       onExpiredEndpoint: (ep) => removePushSubscription('user-a', ep, client),
     });
 

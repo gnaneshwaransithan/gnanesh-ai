@@ -204,7 +204,8 @@ test('Push subscription rejects HTTP, loopback, private IP, and cloud metadata S
       endpoint: 'https://fcm.googleapis.com/fcm/send/valid-token',
       keys: { p256dh: 'key1', auth: 'auth1' },
     },
-    db
+    db,
+    { dnsLookup: async () => [{ address: '142.250.190.14', family: 4 }] }
   );
   assert.equal(ok.subscribed, true);
 });

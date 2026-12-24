@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import db from '../database/db.js';
+import { validateAndResolveUrl } from './webFetchService.js';
 
 const WEEKDAYS = {
   sunday: 0,
@@ -458,9 +459,34 @@ export async function getRetryableDueReminders(maxRetries = 3, dbClient = db, ex
   return claimed;
 }
 
+export async function validatePushEndpoint(rawEndpoint, options = {}) {
+  const cleanEndpoint = String(rawEndpoint || '').trim();
+  let parsedEndpoint;
+  try {
+    parsedEndpoint = new URL(cleanEndpoint);
+  } catch {
+    const err = new Error('Invalid push subscription endpoint URL.');
+    err.status = 400;
+    throw err;
+  }
+  if (parsedEndpoint.protocol !== 'https:') {
+    const err = new Error('Push subscription endpoint must be a valid public HTTPS push service URL.');
+    err.status = 400;
+    throw err;
+  }
+  try {
+    return await validateAndResolveUrl(cleanEndpoint, options);
+  } catch {
+    const err = new Error('Push subscription endpoint must be a valid public HTTPS push service URL.');
+    err.status = 400;
+    throw err;
+  }
+}
+
 export async function savePushSubscription(
   { userId, endpoint, keys = {}, userAgent = '' },
-  dbClient = db
+  dbClient = db,
+  options = {}
 ) {
   const uid = String(userId || '').trim();
   const cleanEndpoint = String(endpoint || '').trim();
@@ -471,32 +497,7 @@ export async function savePushSubscription(
     err.status = 400;
     throw err;
   }
-  let parsedEndpoint;
-  try {
-    parsedEndpoint = new URL(cleanEndpoint);
-  } catch {
-    const err = new Error('Invalid push subscription endpoint URL.');
-    err.status = 400;
-    throw err;
-  }
-  const epHost = parsedEndpoint.hostname.toLowerCase();
-  const isUnsafeHost =
-    parsedEndpoint.protocol !== 'https:' ||
-    epHost === 'localhost' ||
-    epHost === '127.0.0.1' ||
-    epHost === '::1' ||
-    epHost === '0.0.0.0' ||
-    epHost === '169.254.169.254' ||
-    epHost.endsWith('.local') ||
-    epHost.endsWith('.internal') ||
-    /^10\./.test(epHost) ||
-    /^192\.168\./.test(epHost) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(epHost);
-  if (isUnsafeHost) {
-    const err = new Error('Push subscription endpoint must be a valid public HTTPS push service URL.');
-    err.status = 400;
-    throw err;
-  }
+  await validatePushEndpoint(cleanEndpoint, options);
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
   await dbClient.execute(
