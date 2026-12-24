@@ -233,6 +233,85 @@ export async function deleteCandidateHandler(req, res, next) {
   }
 }
 
+function isValidPdfBuffer(buf) {
+  return Buffer.isBuffer(buf) && buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-';
+}
+
+function sendInlinePdfResponse(res, buffer, filename) {
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  return res.send(buffer);
+}
+
+export async function resolveCandidatePdfResult({
+  userId,
+  candidateId,
+  existing,
+  canReadAll,
+  getAuthorizedPdfFn = getAuthorizedCandidatePdf,
+  readResumePdfFn = readResumePdf,
+  recoverDrivePdfFn = recoverDriveResumePdf,
+  existsSyncFn = fs.existsSync,
+}) {
+  const driveFileId = existing?.candidate?.driveFileId || null;
+  const pdfInfo = await getAuthorizedPdfFn(userId, candidateId, undefined, undefined, {
+    includeAllUsers: canReadAll,
+    allowDriveRecovery: true,
+    driveFileId,
+  });
+
+  const resolvedDriveFileId = pdfInfo.driveFileId || null;
+  const tryRecover = async () => {
+    if (!resolvedDriveFileId) return null;
+    try {
+      const recovered = await recoverDrivePdfFn({
+        candidateRow: {
+          id: existing.candidate.id,
+          user_id: pdfInfo.ownerUserId,
+          drive_file_id: resolvedDriveFileId,
+        },
+      });
+      if (!isValidPdfBuffer(recovered?.buffer)) {
+        return null;
+      }
+      return recovered.buffer;
+    } catch (recErr) {
+      console.warn('[ResumeShortlister] Drive PDF recovery failed:', {
+        candidateId: existing.candidate.id,
+        code: recErr?.code || recErr?.name || 'RECOVERY_ERROR',
+      });
+      return null;
+    }
+  };
+
+  if (pdfInfo.isRemote) {
+    // Fetch remote R2/PostgreSQL PDF completely BEFORE setting download headers
+    let pdfBuf = await readResumePdfFn({
+      storageRef: pdfInfo.storageRef,
+      ownerUserId: pdfInfo.ownerUserId,
+    });
+    if (!pdfBuf) {
+      pdfBuf = await tryRecover();
+    }
+    if (!pdfBuf) {
+      return { status: 'missing', error: 'Resume PDF file is unavailable.' };
+    }
+    return { status: 'buffer', buffer: pdfBuf, filename: pdfInfo.filename };
+  }
+
+  if (pdfInfo.missing || !pdfInfo.filePath || !existsSyncFn(pdfInfo.filePath)) {
+    const recoveredBuf = await tryRecover();
+    if (recoveredBuf) {
+      return { status: 'buffer', buffer: recoveredBuf, filename: pdfInfo.filename };
+    }
+    return { status: 'missing', error: 'Resume PDF file is unavailable.' };
+  }
+
+  return { status: 'file', filePath: pdfInfo.filePath, filename: pdfInfo.filename };
+}
+
 export async function downloadCandidatePdfHandler(req, res, next) {
   try {
     const canReadAll = canReadAllCandidates(req);
@@ -247,61 +326,26 @@ export async function downloadCandidatePdfHandler(req, res, next) {
         error: 'Administrator privileges required to download Google Form resumes.',
       });
     }
-    const { filePath, storageRef, ownerUserId, isRemote, filename } = await getAuthorizedCandidatePdf(
-      req.user.id,
-      req.params.id,
-      undefined,
-      undefined,
-      { includeAllUsers: canReadAll }
-    );
-    if (isRemote) {
-      // Fetch remote R2/PostgreSQL PDF completely BEFORE setting download headers
-      let pdfBuf = await readResumePdf({ storageRef, ownerUserId });
-      if (!pdfBuf && existing.candidate?.driveFileId) {
-        const recovered = await recoverDriveResumePdf({
-          candidateRow: {
-            id: existing.candidate.id,
-            user_id: ownerUserId,
-            drive_file_id: existing.candidate.driveFileId,
-          },
-        }).catch(() => null);
-        pdfBuf = recovered?.buffer || null;
-      }
-      if (!pdfBuf) {
-        return res.status(404).json({ error: 'Resume PDF file is unavailable.' });
-      }
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'private, no-store');
-      return res.send(pdfBuf);
-    }
 
-    if (!filePath || !fs.existsSync(filePath)) {
-      if (existing.candidate?.driveFileId) {
-        const recovered = await recoverDriveResumePdf({
-          candidateRow: {
-            id: existing.candidate.id,
-            user_id: ownerUserId,
-            drive_file_id: existing.candidate.driveFileId,
-          },
-        }).catch(() => null);
-        if (recovered?.buffer) {
-          res.setHeader('Content-Type', 'application/pdf');
-          res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
-          res.setHeader('X-Content-Type-Options', 'nosniff');
-          res.setHeader('Cache-Control', 'private, no-store');
-          return res.send(recovered.buffer);
-        }
-      }
-      return res.status(404).json({ error: 'Resume PDF file is unavailable.' });
+    const result = await resolveCandidatePdfResult({
+      userId: req.user.id,
+      candidateId: req.params.id,
+      existing,
+      canReadAll,
+    });
+
+    if (result.status === 'missing') {
+      return res.status(404).json({ error: result.error });
+    }
+    if (result.status === 'buffer') {
+      return sendInlinePdfResponse(res, result.buffer, result.filename);
     }
 
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    res.setHeader('Content-Disposition', `inline; filename="${result.filename}"`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store');
-    const stream = fs.createReadStream(filePath);
+    const stream = fs.createReadStream(result.filePath);
     stream.on('error', (streamErr) => {
       if (!res.headersSent) {
         return next(streamErr);

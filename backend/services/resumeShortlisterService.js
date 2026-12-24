@@ -897,12 +897,19 @@ export async function updateCandidateDecision(
   return getShortlistCandidateDetail(userId, candidateId, dbClient, { includeAllUsers });
 }
 
+const VALID_DRIVE_FILE_ID_RE = /^[a-zA-Z0-9_-]{8,128}$/;
+
+function normalizeValidDriveFileId(rawId) {
+  const clean = String(rawId || '').trim();
+  return VALID_DRIVE_FILE_ID_RE.test(clean) ? clean : '';
+}
+
 export async function getAuthorizedCandidatePdf(
   userId,
   candidateId,
   dbClient = db,
   storageRoot = RESUME_STORAGE_ROOT,
-  { includeAllUsers = false } = {}
+  { includeAllUsers = false, allowDriveRecovery = false, driveFileId = null } = {}
 ) {
   const row = includeAllUsers
     ? await dbClient.queryOne(
@@ -913,11 +920,46 @@ export async function getAuthorizedCandidatePdf(
         'SELECT id, user_id, resume_filename, resume_storage_path FROM shortlist_candidates WHERE id = ? AND user_id = ?',
         [candidateId, userId]
       );
-  if (!row || !row.resume_storage_path) {
+  if (!row) {
     const err = new Error('Resume PDF not found.');
     err.status = 404;
     throw err;
   }
+
+  const safeFilename = sanitizeDocFilename(row.resume_filename || 'resume.pdf');
+
+  let resolvedDriveFileId = normalizeValidDriveFileId(driveFileId);
+  if (allowDriveRecovery && !resolvedDriveFileId) {
+    try {
+      const driveRow = await dbClient.queryOne(
+        'SELECT drive_file_id FROM shortlist_candidates WHERE id = ? AND user_id = ?',
+        [row.id, row.user_id]
+      );
+      resolvedDriveFileId = normalizeValidDriveFileId(driveRow?.drive_file_id);
+    } catch {
+      resolvedDriveFileId = '';
+    }
+  }
+
+  const buildRecoverableMissing = () => ({
+    storageRef: null,
+    filePath: null,
+    ownerUserId: row.user_id,
+    isRemote: false,
+    missing: true,
+    driveFileId: resolvedDriveFileId,
+    filename: safeFilename,
+  });
+
+  if (!row.resume_storage_path) {
+    if (allowDriveRecovery && resolvedDriveFileId) {
+      return buildRecoverableMissing();
+    }
+    const err = new Error('Resume PDF not found.');
+    err.status = 404;
+    throw err;
+  }
+
   if (isR2Ref(row.resume_storage_path) || isPgRef(row.resume_storage_path)) {
     const key = isR2Ref(row.resume_storage_path)
       ? parseR2Ref(row.resume_storage_path)
@@ -933,22 +975,32 @@ export async function getAuthorizedCandidatePdf(
       filePath: null,
       ownerUserId: row.user_id,
       isRemote: true,
-      filename: sanitizeDocFilename(row.resume_filename || 'resume.pdf'),
+      missing: false,
+      driveFileId: resolvedDriveFileId || null,
+      filename: safeFilename,
     };
   }
+
   const resolvedRoot = path.resolve(storageRoot);
   const resolvedPath = path.resolve(row.resume_storage_path);
-  if (!resolvedPath.startsWith(resolvedRoot + path.sep) || !fs.existsSync(resolvedPath)) {
+  const insideRoot = resolvedPath.startsWith(resolvedRoot + path.sep);
+  if (!insideRoot || !fs.existsSync(resolvedPath)) {
+    if (allowDriveRecovery && resolvedDriveFileId) {
+      return buildRecoverableMissing();
+    }
     const err = new Error('Resume PDF file is unavailable.');
     err.status = 404;
     throw err;
   }
+
   return {
     storageRef: resolvedPath,
     filePath: resolvedPath,
     ownerUserId: row.user_id,
     isRemote: false,
-    filename: sanitizeDocFilename(row.resume_filename || 'resume.pdf'),
+    missing: false,
+    driveFileId: resolvedDriveFileId || null,
+    filename: safeFilename,
   };
 }
 
