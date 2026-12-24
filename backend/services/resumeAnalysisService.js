@@ -1,6 +1,90 @@
 import { checkGeminiHealth, completeGeminiChat } from './geminiService.js';
 
 export const RESUME_ANALYSIS_GEMINI_MODEL = 'gemini-3-flash-preview';
+const RESUME_ANALYSIS_MAX_TOKENS = 4096;
+const RESUME_ANALYSIS_RETRY_MAX_TOKENS = 6144;
+const RESUME_ANALYSIS_TIMEOUT_MS = 60000;
+
+export const AI_ERROR_CODES = Object.freeze({
+  EMPTY_RESPONSE: 'AI_EMPTY_RESPONSE',
+  RESPONSE_TRUNCATED: 'AI_RESPONSE_TRUNCATED',
+  SAFETY_BLOCKED: 'AI_SAFETY_BLOCKED',
+  INVALID_JSON: 'AI_INVALID_JSON',
+  SCHEMA_VALIDATION_FAILED: 'AI_SCHEMA_VALIDATION_FAILED',
+  TIMEOUT: 'AI_TIMEOUT',
+  PROVIDER_ERROR: 'AI_PROVIDER_ERROR',
+});
+
+const SAFETY_FINISH_REASONS = new Set([
+  'SAFETY',
+  'RECITATION',
+  'BLOCKLIST',
+  'PROHIBITED_CONTENT',
+  'SPII',
+  'IMAGE_SAFETY',
+]);
+
+const RECOVERABLE_ANALYSIS_ERROR_CODES = new Set([
+  AI_ERROR_CODES.EMPTY_RESPONSE,
+  AI_ERROR_CODES.RESPONSE_TRUNCATED,
+  AI_ERROR_CODES.INVALID_JSON,
+  AI_ERROR_CODES.SCHEMA_VALIDATION_FAILED,
+]);
+
+export const RESUME_ANALYSIS_RESPONSE_SCHEMA = Object.freeze({
+  type: 'OBJECT',
+  required: [
+    'fullName',
+    'email',
+    'phone',
+    'experienceLabel',
+    'educationSummary',
+    'aiSummary',
+    'scoreBreakdown',
+    'matchedSkills',
+    'partialSkills',
+    'missingSkills',
+    'keyStrengths',
+    'missingEvidence',
+  ],
+  properties: {
+    fullName: { type: 'STRING' },
+    email: { type: 'STRING', nullable: true },
+    phone: { type: 'STRING', nullable: true },
+    experienceLabel: { type: 'STRING' },
+    educationSummary: { type: 'STRING' },
+    aiSummary: { type: 'STRING' },
+    scoreBreakdown: {
+      type: 'OBJECT',
+      required: [
+        'skillsScore',
+        'experienceScore',
+        'depthScore',
+        'transferableScore',
+        'educationScore',
+      ],
+      properties: {
+        skillsScore: { type: 'INTEGER' },
+        experienceScore: { type: 'INTEGER' },
+        depthScore: { type: 'INTEGER' },
+        transferableScore: { type: 'INTEGER' },
+        educationScore: { type: 'INTEGER' },
+      },
+    },
+    matchedSkills: { type: 'ARRAY', items: { type: 'STRING' } },
+    partialSkills: { type: 'ARRAY', items: { type: 'STRING' } },
+    missingSkills: { type: 'ARRAY', items: { type: 'STRING' } },
+    keyStrengths: { type: 'ARRAY', items: { type: 'STRING' } },
+    missingEvidence: { type: 'ARRAY', items: { type: 'STRING' } },
+  },
+});
+
+export function createAiAnalysisError(code, message, status = 502) {
+  const err = new Error(message);
+  err.code = code;
+  err.status = status;
+  return err;
+}
 
 export const RUBRIC_MAX = Object.freeze({
   skillsScore: 40,
@@ -25,21 +109,197 @@ function toCleanStringArray(val, maxItems = 15) {
 }
 
 /**
- * Extract JSON object from Gemini response (handles optional ```json fences).
+ * Scan for balanced JSON objects `{ ... }` while respecting string literals and escapes.
+ * Returns { candidates, truncated } so harmless `{note}` text before the real JSON object
+ * does not prevent extraction.
  */
-export function parseAnalysisJson(rawText) {
+export function extractBalancedJsonObject(input) {
+  const text = String(input || '');
+  const candidates = [];
+  let truncated = false;
+  let searchFrom = 0;
+
+  while (searchFrom < text.length) {
+    const start = text.indexOf('{', searchFrom);
+    if (start === -1) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let foundEnd = -1;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          foundEnd = i;
+          break;
+        }
+      }
+    }
+    if (foundEnd === -1) {
+      truncated = true;
+      break;
+    }
+    candidates.push(text.slice(start, foundEnd + 1));
+    searchFrom = foundEnd + 1;
+  }
+
+  return { json: candidates[0] || null, candidates, truncated };
+}
+
+/**
+ * Extract and parse a JSON object from Gemini output.
+ * Handles raw JSON, markdown ```json fences, harmless surrounding text,
+ * safety blocks, empty outputs, and MAX_TOKENS truncation distinctly.
+ */
+export function parseAnalysisJson(rawText, meta = null) {
+  const blockReason = meta?.blockReason ? String(meta.blockReason).toUpperCase() : '';
+  const finishReason = meta?.finishReason ? String(meta.finishReason).toUpperCase() : '';
+
+  if (blockReason || SAFETY_FINISH_REASONS.has(finishReason)) {
+    throw createAiAnalysisError(
+      AI_ERROR_CODES.SAFETY_BLOCKED,
+      `AI analysis was blocked by safety filters (${blockReason || finishReason}). Please review the resume manually.`,
+      422
+    );
+  }
+
   const text = String(rawText || '').trim();
   if (!text) {
-    throw new Error('AI returned an empty analysis response.');
+    if (finishReason === 'MAX_TOKENS') {
+      throw createAiAnalysisError(
+        AI_ERROR_CODES.RESPONSE_TRUNCATED,
+        'AI response hit the token limit before producing analysis JSON. Please retry.',
+        502
+      );
+    }
+    throw createAiAnalysisError(
+      AI_ERROR_CODES.EMPTY_RESPONSE,
+      'AI returned an empty analysis response. Please retry.',
+      502
+    );
   }
+
+  // Strip optional markdown code fences first
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenced ? fenced[1].trim() : text;
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start === -1 || end === -1 || end <= start) {
-    throw new Error('AI response did not contain valid JSON.');
+
+  // Attempt direct parse first for clean JSON
+  try {
+    const direct = JSON.parse(candidate);
+    if (!direct || typeof direct !== 'object' || Array.isArray(direct)) {
+      throw createAiAnalysisError(
+        AI_ERROR_CODES.INVALID_JSON,
+        'AI response did not contain valid JSON object.',
+        502
+      );
+    }
+    return direct;
+  } catch (directErr) {
+    if (directErr?.code === AI_ERROR_CODES.INVALID_JSON) throw directErr;
   }
-  return JSON.parse(candidate.slice(start, end + 1));
+
+  const { candidates, truncated } = extractBalancedJsonObject(candidate);
+  for (const snippet of candidates) {
+    try {
+      const parsed = JSON.parse(snippet);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+      // keep scanning subsequent balanced `{ ... }` objects
+    }
+  }
+
+  if (truncated || finishReason === 'MAX_TOKENS') {
+    throw createAiAnalysisError(
+      AI_ERROR_CODES.RESPONSE_TRUNCATED,
+      'AI response was truncated before completing valid JSON. Please retry.',
+      502
+    );
+  }
+  throw createAiAnalysisError(
+    AI_ERROR_CODES.INVALID_JSON,
+    'AI response did not contain valid JSON.',
+    502
+  );
+}
+
+/**
+ * Validate required fields and field types for resume analysis output
+ * without external dependencies or fabricated fallback scores.
+ */
+export function validateAnalysisPayload(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw createAiAnalysisError(
+      AI_ERROR_CODES.SCHEMA_VALIDATION_FAILED,
+      'AI analysis payload must be a JSON object.',
+      502
+    );
+  }
+
+  const issues = [];
+  if (typeof raw.fullName !== 'string' || !raw.fullName.trim()) {
+    issues.push('fullName');
+  }
+
+  const sb = raw.scoreBreakdown;
+  if (!sb || typeof sb !== 'object' || Array.isArray(sb)) {
+    issues.push('scoreBreakdown');
+  } else {
+    for (const key of Object.keys(RUBRIC_MAX)) {
+      const val = sb[key];
+      if (typeof val !== 'number' || !Number.isFinite(val)) {
+        issues.push(`scoreBreakdown.${key}`);
+      }
+    }
+  }
+
+  for (const field of ['email', 'phone', 'experienceLabel', 'educationSummary', 'aiSummary']) {
+    if (raw[field] !== undefined && raw[field] !== null && typeof raw[field] !== 'string') {
+      issues.push(field);
+    }
+  }
+
+  for (const arrField of [
+    'matchedSkills',
+    'partialSkills',
+    'missingSkills',
+    'keyStrengths',
+    'missingEvidence',
+  ]) {
+    if (raw[arrField] !== undefined && raw[arrField] !== null) {
+      if (
+        !Array.isArray(raw[arrField]) ||
+        raw[arrField].some((item) => typeof item !== 'string')
+      ) {
+        issues.push(arrField);
+      }
+    }
+  }
+
+  if (issues.length > 0) {
+    throw createAiAnalysisError(
+      AI_ERROR_CODES.SCHEMA_VALIDATION_FAILED,
+      `AI analysis response failed schema validation (missing/invalid: ${issues.join(', ')}).`,
+      502
+    );
+  }
+  return raw;
 }
 
 /**
@@ -217,35 +477,76 @@ Return JSON with exact keys:
   "missingEvidence": string[]
 }`;
 
-  let rawResponse;
-  try {
-    rawResponse = await completeChatImpl({
-      model,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      temperature: 0.1,
-      maxTokens: 1800,
-    });
-  } catch (err) {
-    const msg = String(err?.message || '');
-    if (
-      err?.name === 'TimeoutError' ||
-      err?.name === 'AbortError' ||
-      /timed out|aborted due to timeout/i.test(msg)
-    ) {
-      const timeoutErr = new Error('AI analysis timed out');
-      timeoutErr.status = 504;
-      throw timeoutErr;
+  const invokeAnalysisAttempt = async (attempt) => {
+    let lastMeta = null;
+    const isRetry = attempt > 0;
+    const attemptMessages = isRetry
+      ? [
+          { role: 'system', content: systemPrompt },
+          {
+            role: 'user',
+            content: `${userPrompt}\n\nIMPORTANT: Your previous response could not be parsed cleanly. Return ONLY one complete, valid JSON object matching the exact schema with concise string values and no surrounding commentary or markdown fences.`,
+          },
+        ]
+      : [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ];
+
+    let rawResponse;
+    try {
+      rawResponse = await completeChatImpl({
+        model,
+        messages: attemptMessages,
+        temperature: isRetry ? 0 : 0.1,
+        maxTokens: isRetry ? RESUME_ANALYSIS_RETRY_MAX_TOKENS : RESUME_ANALYSIS_MAX_TOKENS,
+        jsonMode: true,
+        responseSchema: RESUME_ANALYSIS_RESPONSE_SCHEMA,
+        timeoutMs: RESUME_ANALYSIS_TIMEOUT_MS,
+        onMeta: (meta) => {
+          lastMeta = meta;
+        },
+      });
+    } catch (err) {
+      const msg = String(err?.message || '');
+      if (
+        err?.name === 'TimeoutError' ||
+        err?.name === 'AbortError' ||
+        /timed out|aborted due to timeout/i.test(msg)
+      ) {
+        throw createAiAnalysisError(AI_ERROR_CODES.TIMEOUT, 'AI analysis timed out', 504);
+      }
+      if (!err?.code && err?.status !== 429 && err?.status !== 400) {
+        err.code = AI_ERROR_CODES.PROVIDER_ERROR;
+      }
+      throw err;
     }
-    throw err;
+
+    const parsed = parseAnalysisJson(rawResponse, lastMeta);
+    return validateAnalysisPayload(parsed);
+  };
+
+  let validated;
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      validated = await invokeAnalysisAttempt(attempt);
+      break;
+    } catch (err) {
+      lastErr = err;
+      const recoverable = RECOVERABLE_ANALYSIS_ERROR_CODES.has(err?.code);
+      if (!recoverable || attempt === 1) {
+        throw err;
+      }
+    }
+  }
+  if (!validated) {
+    throw lastErr || createAiAnalysisError(AI_ERROR_CODES.PROVIDER_ERROR, 'AI resume analysis failed.');
   }
 
-  const parsed = parseAnalysisJson(rawResponse);
   const threshold = Number(job?.shortlistThreshold) || 75;
   return {
-    ...normalizeRubricAnalysis(parsed, threshold),
+    ...normalizeRubricAnalysis(validated, threshold),
     analysisModel: model,
   };
 }

@@ -1413,8 +1413,20 @@ export async function syncConnectionRows(
         continue;
       }
 
-      const storagePath =
-        reusedExistingPdf && existingByRow?.resume_storage_path
+      const preserveExistingValidCandidate = Boolean(
+        existingByRow && existingByRow.status !== 'failed' && driveFileChanged
+      );
+
+      // If no role-specific Job Description is configured, NEVER score against WordPress or another role.
+      if (!matchedJob && preserveExistingValidCandidate) {
+        failedCount += 1;
+        lastErrorMsg = formatJobNotConfiguredMessage(appliedRoleLabel);
+        continue;
+      }
+
+      const storagePath = preserveExistingValidCandidate
+        ? existingByRow?.resume_storage_path || null
+        : reusedExistingPdf && existingByRow?.resume_storage_path
           ? existingByRow.resume_storage_path
           : await storeResumePdf({
               userId: ownerUserId,
@@ -1514,87 +1526,92 @@ export async function syncConnectionRows(
 
       const job = matchedJob;
 
-      try {
-        if (isUpdatingExistingRow) {
-          await dbClient.execute(
-            `UPDATE shortlist_candidates
-             SET job_id = ?, full_name = ?, email = ?, phone = ?, experience_label = ?, applied_position = ?,
-                 submitted_skills_json = ?, portfolio_url = ?, resume_filename = ?, resume_storage_path = ?,
-                 resume_sha256 = ?, resume_size_bytes = ?, status = 'processing',
-                 analysis_error = NULL, drive_file_id = ?, updated_at = ?
-             WHERE id = ? AND user_id = ?`,
-            [
-              job.id,
-              rowData.fullName.slice(0, 120),
-              email,
-              rowData.phone || null,
-              rowData.experience.slice(0, 100),
-              (appliedRoleLabel || job.title).slice(0, 120),
-              JSON.stringify(submittedSkills),
-              portfolioUrlValue,
-              pdfData.filename,
-              storagePath,
-              sha256,
-              pdfData.buffer.length,
-              fileId,
-              nowIso,
-              candidateId,
-              ownerUserId,
-            ]
-          );
-        } else {
-          await dbClient.execute(
-            `INSERT INTO shortlist_candidates
-              (id, user_id, job_id, full_name, email, phone, experience_label, applied_position,
-               submitted_skills_json, portfolio_url, resume_filename, resume_storage_path, resume_sha256, resume_size_bytes,
-               status, source, source_connection_id, source_row_key, applied_at, drive_file_id,
-               sheet_sync_status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, ?, ?, 'synced', ?, ?)`,
-            [
-              candidateId,
-              ownerUserId,
-              job.id,
-              rowData.fullName.slice(0, 120),
-              email,
-              rowData.phone || null,
-              rowData.experience.slice(0, 100),
-              (appliedRoleLabel || job.title).slice(0, 120),
-              JSON.stringify(submittedSkills),
-              portfolioUrlValue,
-              pdfData.filename,
-              storagePath,
-              sha256,
-              pdfData.buffer.length,
-              GOOGLE_SHEETS_SYNC_SOURCE,
-              connectionId,
-              sourceRowKey,
-              appliedAt,
-              fileId,
-              nowIso,
-              nowIso,
-            ]
-          );
-        }
-      } catch (insErr) {
-        if (storagePath !== existingByRow?.resume_storage_path) {
-          try {
-            await deleteResumePdf({
-              storageRef: storagePath,
-              storageRoot,
-              ownerUserId,
-              dbClient,
-              env,
-              fetchImpl,
-            });
-          } catch {
-            // ignore cleanup failure
+      // For brand-new or previously failed rows, persist the processing state upfront as before.
+      // For existing valid candidates whose Drive PDF changed, do NOT overwrite status/score/PDF
+      // until the new PDF parses and the AI response passes schema validation!
+      if (!preserveExistingValidCandidate) {
+        try {
+          if (isUpdatingExistingRow) {
+            await dbClient.execute(
+              `UPDATE shortlist_candidates
+               SET job_id = ?, full_name = ?, email = ?, phone = ?, experience_label = ?, applied_position = ?,
+                   submitted_skills_json = ?, portfolio_url = ?, resume_filename = ?, resume_storage_path = ?,
+                   resume_sha256 = ?, resume_size_bytes = ?, status = 'processing',
+                   analysis_error = NULL, drive_file_id = ?, updated_at = ?
+               WHERE id = ? AND user_id = ?`,
+              [
+                job.id,
+                rowData.fullName.slice(0, 120),
+                email,
+                rowData.phone || null,
+                rowData.experience.slice(0, 100),
+                (appliedRoleLabel || job.title).slice(0, 120),
+                JSON.stringify(submittedSkills),
+                portfolioUrlValue,
+                pdfData.filename,
+                storagePath,
+                sha256,
+                pdfData.buffer.length,
+                fileId,
+                nowIso,
+                candidateId,
+                ownerUserId,
+              ]
+            );
+          } else {
+            await dbClient.execute(
+              `INSERT INTO shortlist_candidates
+                (id, user_id, job_id, full_name, email, phone, experience_label, applied_position,
+                 submitted_skills_json, portfolio_url, resume_filename, resume_storage_path, resume_sha256, resume_size_bytes,
+                 status, source, source_connection_id, source_row_key, applied_at, drive_file_id,
+                 sheet_sync_status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, ?, ?, 'synced', ?, ?)`,
+              [
+                candidateId,
+                ownerUserId,
+                job.id,
+                rowData.fullName.slice(0, 120),
+                email,
+                rowData.phone || null,
+                rowData.experience.slice(0, 100),
+                (appliedRoleLabel || job.title).slice(0, 120),
+                JSON.stringify(submittedSkills),
+                portfolioUrlValue,
+                pdfData.filename,
+                storagePath,
+                sha256,
+                pdfData.buffer.length,
+                GOOGLE_SHEETS_SYNC_SOURCE,
+                connectionId,
+                sourceRowKey,
+                appliedAt,
+                fileId,
+                nowIso,
+                nowIso,
+              ]
+            );
           }
+        } catch (insErr) {
+          if (storagePath !== existingByRow?.resume_storage_path) {
+            try {
+              await deleteResumePdf({
+                storageRef: storagePath,
+                storageRoot,
+                ownerUserId,
+                dbClient,
+                env,
+                fetchImpl,
+              });
+            } catch {
+              // ignore cleanup failure
+            }
+          }
+          if (isUniqueConstraintError(insErr)) {
+            skippedDuplicateCount += 1;
+            continue;
+          }
+          throw insErr;
         }
-        if (isUniqueConstraintError(insErr)) {
-          skippedDuplicateCount += 1;
-          continue;
-        }
-        throw insErr;
       }
 
       try {
@@ -1617,43 +1634,110 @@ export async function syncConnectionRows(
         });
         const analyzedAt = new Date().toISOString();
 
-        await dbClient.execute(
-          `UPDATE shortlist_candidates
-           SET extracted_text = ?, match_score = ?, score_breakdown_json = ?,
-               matched_skills_json = ?, partial_skills_json = ?, missing_skills_json = ?,
-               key_strengths_json = ?, missing_evidence_json = ?, education_summary = ?,
-               ai_summary = ?, analysis_model = ?, status = ?, analysis_error = NULL,
-               analyzed_at = ?, updated_at = ?
-           WHERE id = ? AND user_id = ?`,
-          [
-            extractedText,
-            analysis.matchScore,
-            JSON.stringify(analysis.scoreBreakdown),
-            JSON.stringify(analysis.matchedSkills),
-            JSON.stringify(analysis.partialSkills),
-            JSON.stringify(analysis.missingSkills),
-            JSON.stringify(analysis.keyStrengths),
-            JSON.stringify(analysis.missingEvidence),
-            analysis.educationSummary,
-            analysis.aiSummary,
-            analysis.analysisModel,
-            analysis.recommendedStatus,
-            analyzedAt,
-            analyzedAt,
+        if (preserveExistingValidCandidate) {
+          // Persist replacement PDF ONLY after parsing and AI schema validation succeed,
+          // so failed re-analysis can never overwrite or delete the original valid PDF.
+          const newStoragePath = await storeResumePdf({
+            userId: ownerUserId,
             candidateId,
-            ownerUserId,
-          ]
-        );
-        importedCount += 1;
+            buffer: pdfData.buffer,
+            storageRoot,
+            maxBytes: MAX_SYNC_PDF_BYTES,
+            dbClient,
+            env,
+            fetchImpl,
+          });
+          // Preserve recruiter decisions (status) when refreshing a replaced PDF on an existing candidate.
+          await dbClient.execute(
+            `UPDATE shortlist_candidates
+             SET job_id = ?, full_name = ?, email = ?, phone = ?, experience_label = ?, applied_position = ?,
+                 submitted_skills_json = ?, portfolio_url = ?, resume_filename = ?, resume_storage_path = ?,
+                 resume_sha256 = ?, resume_size_bytes = ?, drive_file_id = ?,
+                 extracted_text = ?, match_score = ?, score_breakdown_json = ?,
+                 matched_skills_json = ?, partial_skills_json = ?, missing_skills_json = ?,
+                 key_strengths_json = ?, missing_evidence_json = ?, education_summary = ?,
+                 ai_summary = ?, analysis_model = ?, analysis_error = NULL,
+                 analyzed_at = ?, updated_at = ?
+             WHERE id = ? AND user_id = ?`,
+            [
+              job.id,
+              rowData.fullName.slice(0, 120),
+              email,
+              rowData.phone || null,
+              rowData.experience.slice(0, 100),
+              (appliedRoleLabel || job.title).slice(0, 120),
+              JSON.stringify(submittedSkills),
+              portfolioUrlValue,
+              pdfData.filename,
+              newStoragePath,
+              sha256,
+              pdfData.buffer.length,
+              fileId,
+              extractedText,
+              analysis.matchScore,
+              JSON.stringify(analysis.scoreBreakdown),
+              JSON.stringify(analysis.matchedSkills),
+              JSON.stringify(analysis.partialSkills),
+              JSON.stringify(analysis.missingSkills),
+              JSON.stringify(analysis.keyStrengths),
+              JSON.stringify(analysis.missingEvidence),
+              analysis.educationSummary,
+              analysis.aiSummary,
+              analysis.analysisModel,
+              analyzedAt,
+              analyzedAt,
+              candidateId,
+              ownerUserId,
+            ]
+          );
+          updatedCount += 1;
+        } else {
+          await dbClient.execute(
+            `UPDATE shortlist_candidates
+             SET extracted_text = ?, match_score = ?, score_breakdown_json = ?,
+                 matched_skills_json = ?, partial_skills_json = ?, missing_skills_json = ?,
+                 key_strengths_json = ?, missing_evidence_json = ?, education_summary = ?,
+                 ai_summary = ?, analysis_model = ?, status = ?, analysis_error = NULL,
+                 analyzed_at = ?, updated_at = ?
+             WHERE id = ? AND user_id = ?`,
+            [
+              extractedText,
+              analysis.matchScore,
+              JSON.stringify(analysis.scoreBreakdown),
+              JSON.stringify(analysis.matchedSkills),
+              JSON.stringify(analysis.partialSkills),
+              JSON.stringify(analysis.missingSkills),
+              JSON.stringify(analysis.keyStrengths),
+              JSON.stringify(analysis.missingEvidence),
+              analysis.educationSummary,
+              analysis.aiSummary,
+              analysis.analysisModel,
+              analysis.recommendedStatus,
+              analyzedAt,
+              analyzedAt,
+              candidateId,
+              ownerUserId,
+            ]
+          );
+          importedCount += 1;
+        }
       } catch (aiErr) {
         failedCount += 1;
-        lastErrorMsg = aiErr?.message || 'AI resume analysis failed.';
-        await dbClient.execute(
-          `UPDATE shortlist_candidates
-           SET status = 'failed', analysis_error = ?, updated_at = ?
-           WHERE id = ? AND user_id = ?`,
-          [lastErrorMsg, new Date().toISOString(), candidateId, ownerUserId]
-        );
+        const rawErrMsg = aiErr?.message || 'AI resume analysis failed.';
+        lastErrorMsg =
+          aiErr?.code && /^AI_/.test(aiErr.code) && !rawErrMsg.includes(aiErr.code)
+            ? `[${aiErr.code}] ${rawErrMsg}`
+            : rawErrMsg;
+        if (preserveExistingValidCandidate) {
+          // Original valid PDF and DB row were never modified before analysis failed — nothing to delete or roll back.
+        } else {
+          await dbClient.execute(
+            `UPDATE shortlist_candidates
+             SET status = 'failed', analysis_error = ?, updated_at = ?
+             WHERE id = ? AND user_id = ?`,
+            [lastErrorMsg, new Date().toISOString(), candidateId, ownerUserId]
+          );
+        }
       }
     }
 

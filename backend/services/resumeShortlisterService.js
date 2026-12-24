@@ -601,6 +601,11 @@ export async function processSingleResumeUpload({
     analysis = await analyzeImpl({ resumeText: extractedText, job });
   } catch (aiErr) {
     const failTime = new Date().toISOString();
+    const rawMsg = aiErr?.message || 'AI resume analysis failed';
+    const formattedMsg =
+      aiErr?.code && /^AI_/.test(aiErr.code) && !rawMsg.includes(aiErr.code)
+        ? `[${aiErr.code}] ${rawMsg}`
+        : rawMsg;
     try {
       await dbClient.execute(
         `INSERT INTO shortlist_candidates
@@ -617,7 +622,7 @@ export async function processSingleResumeUpload({
           file.buffer.length,
           extractedText,
           'failed',
-          aiErr?.message || 'AI resume analysis failed',
+          formattedMsg,
           now,
           failTime,
         ]
@@ -630,7 +635,7 @@ export async function processSingleResumeUpload({
       candidateId,
       filename: safeName,
       status: 'failed',
-      error: aiErr?.message || 'AI resume analysis failed',
+      error: formattedMsg,
     };
   }
 

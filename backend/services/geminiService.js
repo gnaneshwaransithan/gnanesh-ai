@@ -292,6 +292,7 @@ export async function completeGeminiChat({
   temperature = 0.2,
   maxTokens = 2048,
   jsonMode = false,
+  responseSchema = null,
   onMeta = null,
   signal,
   retryDelayMs = GEMINI_503_RETRY_DELAY_MS,
@@ -309,6 +310,7 @@ export async function completeGeminiChat({
     temperature,
     maxOutputTokens: maxTokens,
     ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
+    ...(jsonMode && responseSchema ? { responseSchema } : {}),
   };
 
   const url = `${GEMINI_API_BASE}/${encodeURIComponent(targetModel)}:generateContent`;
@@ -342,6 +344,7 @@ export async function completeGeminiChat({
     const usage = data.usageMetadata || null;
     onMeta({
       finishReason: candidate?.finishReason || null,
+      blockReason: data.promptFeedback?.blockReason || null,
       usageMetadata: usage
         ? {
             promptTokenCount: usage.promptTokenCount ?? null,
@@ -352,6 +355,10 @@ export async function completeGeminiChat({
         : null,
     });
   }
-  const parts = candidate?.content?.parts || [];
-  return parts.map((p) => p.text || '').join('');
+  const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+  // Exclude model reasoning ("thought") parts so thinking text never corrupts JSON output.
+  return parts
+    .filter((p) => p && p.thought !== true && typeof p.text === 'string')
+    .map((p) => p.text)
+    .join('');
 }

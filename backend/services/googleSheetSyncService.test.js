@@ -1689,6 +1689,79 @@ test('syncConnectionRows updates edited responses in place without duplicates an
     assert.equal(preserved.candidates.length, 1);
     assert.equal(preserved.candidates[0].status, 'shortlisted');
     assert.equal(preserved.candidates[0].matchScore, 84);
+
+    // 5. Replacing Drive PDF with different bytes where AI returns invalid JSON MUST preserve original PDF bytes & valid candidate!
+    failDriveDownload = false;
+    const origRowBeforeReplace = await db.queryOne(
+      'SELECT id, resume_storage_path, resume_sha256 FROM shortlist_candidates WHERE id = ?',
+      [preserved.candidates[0].id]
+    );
+    const origPdfBytesOnDisk = fs.readFileSync(origRowBeforeReplace.resume_storage_path);
+    const replacementPdfBytes = Buffer.from('%PDF-1.4\nREPLACEMENT PDF THAT MUST NOT OVERWRITE ORIGINAL\n%%EOF');
+    const mockFetchReplacement = async (url) => {
+      const s = String(url);
+      if (s.includes('oauth2.googleapis.com/token')) {
+        return makeJsonResponse({ access_token: 'tok-edited', expires_in: 3600 });
+      }
+      if (s.includes('/values/')) return makeJsonResponse({ values: sheetRows });
+      if (s.includes('/spreadsheets/')) {
+        return makeJsonResponse({
+          properties: { title: 'Edited Responses Sheet' },
+          sheets: [{ properties: { title: 'Form responses 1', sheetId: 0 } }],
+        });
+      }
+      if (s.includes('drive/v3/files/')) {
+        if (s.includes('alt=media')) {
+          return {
+            ok: true,
+            status: 200,
+            async arrayBuffer() {
+              return replacementPdfBytes.buffer.slice(
+                replacementPdfBytes.byteOffset,
+                replacementPdfBytes.byteOffset + replacementPdfBytes.byteLength
+              );
+            },
+          };
+        }
+        return makeJsonResponse({
+          name: 'asha-new-resume.pdf',
+          mimeType: 'application/pdf',
+          size: replacementPdfBytes.length,
+        });
+      }
+      return makeJsonResponse({}, 404);
+    };
+    const origCandidateId = preserved.candidates[0].id;
+    const run5 = await syncConnectionRows('admin_1', conn.connection.id, {
+      triggerType: 'auto',
+      centralized: true,
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetchReplacement,
+      storageRoot: tmpDir,
+      parseDocImpl,
+      analyzeImpl: async () => {
+        const parseErr = new Error('AI response did not contain valid JSON.');
+        parseErr.code = 'AI_INVALID_JSON';
+        throw parseErr;
+      },
+    });
+    assert.equal(run5.status, 'failed');
+    assert.equal(run5.failedCount, 1);
+    assert.match(run5.lastError || '', /\[AI_INVALID_JSON\]/);
+    const stillValid = await listShortlistCandidates('admin_1', { source: 'google_sheets' }, db);
+    assert.equal(stillValid.candidates.length, 1);
+    assert.equal(stillValid.candidates[0].id, origCandidateId);
+    assert.equal(stillValid.candidates[0].status, 'shortlisted');
+    assert.equal(stillValid.candidates[0].matchScore, 84);
+    assert.equal(stillValid.candidates[0].driveFileId, driveId1);
+    const afterRow = await db.queryOne(
+      'SELECT resume_storage_path, resume_sha256 FROM shortlist_candidates WHERE id = ?',
+      [origCandidateId]
+    );
+    assert.equal(afterRow.resume_storage_path, origRowBeforeReplace.resume_storage_path);
+    assert.equal(afterRow.resume_sha256, origRowBeforeReplace.resume_sha256);
+    assert.deepEqual(fs.readFileSync(afterRow.resume_storage_path), origPdfBytesOnDisk);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     clearServiceAccountTokenCache();
