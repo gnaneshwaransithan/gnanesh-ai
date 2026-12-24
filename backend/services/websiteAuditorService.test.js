@@ -296,6 +296,15 @@ test('startWebsiteAuditJob validates URLs, deduplicates identical retries, and i
     params: { jobId: first.body.jobId },
   });
   assert.equal(otherUser.statusCode, 404);
+  assert.equal(otherUser.body?.code, 'AUDIT_JOB_NOT_FOUND');
+
+  // Unknown / expired job returns 404 with AUDIT_JOB_NOT_FOUND code
+  const missingJob = await callHandler(getWebsiteAuditJobStatus, {
+    user: { id: 'u_audit_1' },
+    params: { jobId: 'audit_expired_missing_id' },
+  });
+  assert.equal(missingJob.statusCode, 404);
+  assert.equal(missingJob.body?.code, 'AUDIT_JOB_NOT_FOUND');
 
   // Owner CAN poll status (either running or already failed fast due to SSRF block)
   const ownerPoll = await callHandler(getWebsiteAuditJobStatus, {

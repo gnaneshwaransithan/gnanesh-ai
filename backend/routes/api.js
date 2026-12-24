@@ -99,6 +99,7 @@ import {
   listCandidatesHandler,
   listJobsHandler,
   listUsersHandler,
+  reconnectCentralizedGoogleFormHandler,
   rejectUserHandler,
   restoreUserHandler,
   retryCandidateHandler,
@@ -384,6 +385,12 @@ router.get('/admin/audit-logs', requireAuth, requirePrimaryMainAdmin, listAuditL
 router.get('/shortlister/google-sheet/status', requireAuth, requirePrimaryMainAdmin, getGoogleSheetStatusHandler);
 router.post('/shortlister/google-sheet/connect', requireAuth, requirePrimaryMainAdmin, connectGoogleSheetHandler);
 router.post('/shortlister/google-form/connect', requireAuth, requirePrimaryMainAdmin, connectGoogleFormHandler);
+router.post(
+  '/shortlister/google-form/reconnect',
+  requireAuth,
+  requirePrimaryMainAdmin,
+  reconnectCentralizedGoogleFormHandler
+);
 router.post(
   '/shortlister/google-sheet/connections/:id/sync',
   requireAuth,

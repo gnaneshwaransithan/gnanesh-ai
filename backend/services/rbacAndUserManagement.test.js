@@ -45,6 +45,7 @@ import {
   deleteCandidateHandler,
   exportCandidatesExcelHandler,
   getAdminOverviewHandler,
+  reconnectCentralizedGoogleFormHandler,
   listCandidatesHandler,
   updateDecisionHandler,
 } from '../controllers/resumeShortlisterController.js';
@@ -642,6 +643,7 @@ test('HTTP RBAC middleware blocks unauthorized roles for admin, viewer, and cand
     next();
   });
   app.get('/admin/overview', requirePrimaryMainAdmin, getAdminOverviewHandler);
+  app.post('/shortlister/google-form/reconnect', requirePrimaryMainAdmin, reconnectCentralizedGoogleFormHandler);
   app.get('/admin-check', requireAdmin, (_req, res) => res.json({ ok: true }));
   app.post('/mutate-check', requireNotViewer, (_req, res) => res.json({ ok: true }));
   app.delete('/shortlister/candidates/:id', requirePrimaryMainAdmin, deleteCandidateHandler);
@@ -659,6 +661,9 @@ test('HTTP RBAC middleware blocks unauthorized roles for admin, viewer, and cand
     assert.equal((await fetch(`${base}/admin/overview`, { headers: { 'x-test-role': 'admin' } })).status, 403);
     assert.equal((await fetch(`${base}/admin/overview`, { headers: { 'x-test-role': 'viewer' } })).status, 403);
     assert.equal((await fetch(`${base}/admin/overview`, { headers: { 'x-test-role': 'user' } })).status, 403);
+    assert.equal((await fetch(`${base}/shortlister/google-form/reconnect`, { method: 'POST', headers: { 'x-test-role': 'admin' } })).status, 403);
+    assert.equal((await fetch(`${base}/shortlister/google-form/reconnect`, { method: 'POST', headers: { 'x-test-role': 'user' } })).status, 403);
+    assert.equal((await fetch(`${base}/shortlister/google-form/reconnect`, { method: 'POST', headers: { 'x-test-role': 'viewer' } })).status, 403);
     assert.equal((await fetch(`${base}/shortlister/candidates/c1`, { method: 'DELETE', headers: { 'x-test-role': 'main_admin', 'x-test-email': 'other-main@gnanesh.local' } })).status, 403);
     assert.equal((await fetch(`${base}/shortlister/candidates/c1`, { method: 'DELETE', headers: { 'x-test-role': 'admin' } })).status, 403);
     assert.equal((await fetch(`${base}/shortlister/candidates/c1`, { method: 'DELETE', headers: { 'x-test-role': 'viewer' } })).status, 403);

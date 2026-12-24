@@ -155,13 +155,24 @@ export default function WebsiteAuditorPage() {
 
     const effectiveMode = auditScope === 'single' ? 'page' : 'site';
     const effectiveMaxPages = effectiveMode === 'page' ? 1 : maxPages;
+    const auditPayload = {
+      url: trimmed,
+      includeAi,
+      mode: effectiveMode,
+      maxPages: effectiveMaxPages,
+    };
     try {
-      const startRes = await api.tools.startWebsiteAudit({
-        url: trimmed,
-        includeAi,
-        mode: effectiveMode,
-        maxPages: effectiveMaxPages,
-      });
+      let startRes;
+      try {
+        startRes = await api.tools.startWebsiteAudit(auditPayload);
+      } catch (startErr) {
+        if (startErr?.status === 404) {
+          setAuditProgress('Running audit…');
+          startRes = { result: await api.tools.auditWebsite(auditPayload, { timeoutMs: 90000 }) };
+        } else {
+          throw startErr;
+        }
+      }
 
       if (!mountedRef.current || pollRunRef.current !== runToken) return;
       if (startRes?.progress?.message) {
@@ -179,7 +190,17 @@ export default function WebsiteAuditorPage() {
           }
           await new Promise((r) => setTimeout(r, 1500));
           if (!mountedRef.current || pollRunRef.current !== runToken) return;
-          const statusRes = await api.tools.getWebsiteAuditStatus(jobId);
+          let statusRes;
+          try {
+            statusRes = await api.tools.getWebsiteAuditStatus(jobId);
+          } catch (pollErr) {
+            if (pollErr?.status === 404 || pollErr?.code === 'AUDIT_JOB_NOT_FOUND') {
+              throw new Error(
+                'The audit job expired or the server restarted while crawling. Please click Run Audit again.'
+              );
+            }
+            throw pollErr;
+          }
           if (!mountedRef.current || pollRunRef.current !== runToken) return;
           if (statusRes?.progress?.message) {
             setAuditProgress(statusRes.progress.message);

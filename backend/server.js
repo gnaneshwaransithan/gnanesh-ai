@@ -12,6 +12,7 @@ import { warmupOllamaModel } from './services/ollamaService.js';
 import { getActiveProvider } from './services/aiService.js';
 import { startReminderScheduler, stopReminderScheduler } from './services/reminderScheduler.js';
 import {
+  ensureCentralizedGoogleFormConnection,
   recoverStaleShortlisterSyncs,
   startGoogleSheetAutoSync,
   stopGoogleSheetAutoSync,
@@ -102,6 +103,19 @@ async function startServer() {
   await recoverStaleShortlisterSyncs().catch((err) => {
     console.warn('[Startup Recovery] Shortlister sync recovery warning:', err?.message || err);
   });
+  await ensureCentralizedGoogleFormConnection({ fetchHeaders: true })
+    .then((res) => {
+      if (res?.ensured) {
+        console.log(
+          `[GoogleForm] Centralized connection ready (created=${Boolean(res.created)}, id=${res.connection?.id || 'n/a'})`
+        );
+      } else if (res?.reason && res.reason !== 'disconnected') {
+        console.warn('[GoogleForm] Centralized auto-connect skipped:', res.reason);
+      }
+    })
+    .catch((err) => {
+      console.warn('[GoogleForm] Centralized auto-connect warning:', err?.message || err);
+    });
 
   const server = app.listen(PORT, '0.0.0.0', async () => {
     try {

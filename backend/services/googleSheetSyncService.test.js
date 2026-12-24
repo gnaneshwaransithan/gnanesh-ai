@@ -6,12 +6,15 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import {
+  DEFAULT_CENTRALIZED_GOOGLE_FORM,
   MAX_SYNC_PDF_BYTES,
   clearServiceAccountTokenCache,
   connectGoogleForm,
   disconnectGoogleSheetConnection,
+  ensureCentralizedGoogleFormConnection,
   extractDriveFileId,
   extractSpreadsheetId,
+  getCentralizedGoogleFormConfig,
   getServiceAccountAccessToken,
   getServiceAccountConfig,
   listGoogleSheetConnections,
@@ -179,6 +182,40 @@ test('getServiceAccountConfig handles missing credentials gracefully and normali
   assert.equal(ok.configured, true);
   assert.equal(ok.email, TEST_ENV.GOOGLE_SERVICE_ACCOUNT_EMAIL);
   assert.ok(ok.privateKey.includes('\n'));
+  assert.equal(ok.diagnostic.reason, null);
+  assert.deepEqual(ok.diagnostic.missingVars, []);
+
+  // Handles wrapping quotes and CRLF / escaped newlines from hosting dashboards (e.g. Render)
+  const quoted = getServiceAccountConfig({
+    GOOGLE_SERVICE_ACCOUNT_EMAIL: `"${TEST_ENV.GOOGLE_SERVICE_ACCOUNT_EMAIL}"`,
+    GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY: `"${TEST_ENV.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY.replace(/\n/g, '\\r\\n')}"`,
+  });
+  assert.equal(quoted.configured, true);
+  assert.equal(quoted.email, TEST_ENV.GOOGLE_SERVICE_ACCOUNT_EMAIL);
+  assert.ok(quoted.privateKey.includes('-----BEGIN PRIVATE KEY-----'));
+  assert.ok(!quoted.privateKey.includes('\r'));
+
+  // Reports exact missing env var name without exposing values
+  const missingKey = getServiceAccountConfig({
+    GOOGLE_SERVICE_ACCOUNT_EMAIL: TEST_ENV.GOOGLE_SERVICE_ACCOUNT_EMAIL,
+  });
+  assert.equal(missingKey.configured, false);
+  assert.equal(missingKey.diagnostic.reason, 'missing_private_key');
+  assert.deepEqual(missingKey.diagnostic.missingVars, ['GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY']);
+  await assert.rejects(
+    () => getServiceAccountAccessToken({ env: { GOOGLE_SERVICE_ACCOUNT_EMAIL: TEST_ENV.GOOGLE_SERVICE_ACCOUNT_EMAIL } }),
+    (err) => err.status === 503 && /GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY/.test(err.message)
+  );
+
+  // Rejects non-PEM private key format without exposing secret content
+  const badPem = getServiceAccountConfig({
+    GOOGLE_SERVICE_ACCOUNT_EMAIL: TEST_ENV.GOOGLE_SERVICE_ACCOUNT_EMAIL,
+    GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY: 'super-secret-not-a-pem-value',
+  });
+  assert.equal(badPem.configured, false);
+  assert.equal(badPem.privateKey, null);
+  assert.equal(badPem.diagnostic.reason, 'invalid_private_key_format');
+  assert.ok(!JSON.stringify(badPem.diagnostic).includes('super-secret'));
 });
 
 test('extractSpreadsheetId and extractDriveFileId parse valid URLs and reject invalid inputs', () => {
@@ -1357,6 +1394,301 @@ test('syncConnectionRows does not mark candidate analyzed if re-storing download
     assert.equal(savedRow.match_score, null);
     assert.equal(savedRow.analyzed_at, null);
     assert.equal(savedRow.resume_storage_path, stalePath);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    clearServiceAccountTokenCache();
+  }
+});
+
+test('ensureCentralizedGoogleFormConnection auto-connects idempotently, respects disconnect, and reconnects cleanly', async () => {
+  const db = createTestDb();
+  clearServiceAccountTokenCache();
+  const central = getCentralizedGoogleFormConfig();
+  assert.equal(central.valid, true);
+  assert.equal(central.spreadsheetId, DEFAULT_CENTRALIZED_GOOGLE_FORM.spreadsheetId);
+
+  // Add users table for owner resolution inside isolated test DB
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      email TEXT,
+      role TEXT,
+      created_at TEXT
+    )
+  `);
+  await db.execute(
+    `INSERT INTO users (id, email, role, created_at) VALUES (?, ?, ?, ?)`,
+    ['owner_1', 'thalagnanesh101@gmail.com', 'main_admin', new Date().toISOString()]
+  );
+
+  // Returns no_job_opening gracefully when no job exists yet (never creates fake jobs)
+  const noJob = await ensureCentralizedGoogleFormConnection({
+    dbClient: db,
+    env: TEST_ENV,
+    fetchHeaders: false,
+  });
+  assert.equal(noJob.ensured, false);
+  assert.equal(noJob.reason, 'no_job_opening');
+
+  // Create target job matching "technical support"
+  const job = await createShortlistJob(
+    'owner_1',
+    { title: 'technical support', description: 'Customer support engineer role' },
+    db
+  );
+
+  const mockFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('oauth2.googleapis.com/token')) {
+      return makeJsonResponse({ access_token: 'tok-central', expires_in: 3600 });
+    }
+    if (s.includes('/values/')) {
+      return makeJsonResponse({
+        values: [['Timestamp', 'Full Name', 'Email Address', 'Phone Number', 'Which department are you applying for?', 'Upload your Resume']],
+      });
+    }
+    if (s.includes('/spreadsheets/')) {
+      return makeJsonResponse({
+        properties: { title: 'Gnanesh AI Job Application Form (Responses)' },
+        sheets: [{ properties: { title: 'Form responses 1', sheetId: 0 } }],
+      });
+    }
+    return makeJsonResponse({}, 404);
+  };
+
+  // First call auto-creates centralized active service_account connection
+  const created = await ensureCentralizedGoogleFormConnection({
+    dbClient: db,
+    env: TEST_ENV,
+    fetchImpl: mockFetch,
+  });
+  assert.equal(created.ensured, true);
+  assert.equal(created.created, true);
+  assert.equal(created.connection.spreadsheetId, central.spreadsheetId);
+  assert.equal(created.connection.worksheetName, 'Form responses 1');
+  assert.equal(created.connection.jobId, job.id);
+  assert.equal(created.connection.formUrl, central.formUrl);
+  assert.equal(created.connection.autoSyncEnabled, true);
+  assert.equal(created.connection.status, 'active');
+
+  // Second call is strictly idempotent (zero duplicate rows)
+  const second = await ensureCentralizedGoogleFormConnection({
+    dbClient: db,
+    env: TEST_ENV,
+    fetchImpl: mockFetch,
+  });
+  assert.equal(second.ensured, true);
+  assert.equal(second.created, false);
+  assert.equal(second.connection.id, created.connection.id);
+  const allConns = await listGoogleSheetConnections('owner_1', { centralized: true }, db);
+  assert.equal(allConns.length, 1);
+
+  // Explicit Disconnect is respected on subsequent automatic calls
+  await disconnectGoogleSheetConnection('owner_1', created.connection.id, db, { centralized: true });
+  const afterDisconnect = await ensureCentralizedGoogleFormConnection({
+    dbClient: db,
+    env: TEST_ENV,
+    fetchImpl: mockFetch,
+  });
+  assert.equal(afterDisconnect.ensured, false);
+  assert.equal(afterDisconnect.reason, 'disconnected');
+
+  // Explicit forceReconnect restores the exact same connection row
+  const reconnected = await ensureCentralizedGoogleFormConnection({
+    dbClient: db,
+    env: TEST_ENV,
+    fetchImpl: mockFetch,
+    forceReconnect: true,
+  });
+  assert.equal(reconnected.ensured, true);
+  assert.equal(reconnected.reconnected, true);
+  assert.equal(reconnected.connection.id, created.connection.id);
+  assert.equal(reconnected.connection.status, 'active');
+  clearServiceAccountTokenCache();
+});
+
+test('syncConnectionRows updates edited responses in place without duplicates and preserves last_synced_at on failure', async () => {
+  const db = createTestDb();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gnanesh-edited-sync-'));
+  clearServiceAccountTokenCache();
+  try {
+    const job = await createShortlistJob(
+      'admin_1',
+      {
+        title: 'Technical Support',
+        description: 'Support role',
+        requiredSkills: ['Troubleshooting', 'SQL'],
+      },
+      db
+    );
+    const sheetId = '1EditedSyncSheetId0123456789ABCDEFGH';
+    const driveId1 = '1OrigResumeFileId0123456789';
+    const driveId2 = '1UpdatedResumeFileId9876543';
+    const validPdf = Buffer.from('%PDF-1.4\nEdited resume test payload\n%%EOF');
+
+    let sheetRows = [
+      ['Timestamp', 'Full Name', 'Email Address', 'Phone Number', 'Which department are you applying for?', 'Years of Professional Experience', 'Upload your Resume'],
+      ['2026-12-20 10:00:00', 'Asha Rao', 'asha@example.com', '9990001111', 'Technical Support', '2 years', `https://drive.google.com/open?id=${driveId1}`],
+    ];
+    let failDriveDownload = false;
+
+    const mockFetch = async (url) => {
+      const s = String(url);
+      if (s.includes('oauth2.googleapis.com/token')) {
+        return makeJsonResponse({ access_token: 'tok-edited', expires_in: 3600 });
+      }
+      if (s.includes('/values/')) return makeJsonResponse({ values: sheetRows });
+      if (s.includes('/spreadsheets/')) {
+        return makeJsonResponse({
+          properties: { title: 'Edited Responses Sheet' },
+          sheets: [{ properties: { title: 'Form responses 1', sheetId: 0 } }],
+        });
+      }
+      if (s.includes('drive/v3/files/')) {
+        if (failDriveDownload) return makeJsonResponse({ error: { message: 'File not found' } }, 404);
+        if (s.includes('alt=media')) {
+          return {
+            ok: true,
+            status: 200,
+            async arrayBuffer() {
+              return validPdf.buffer.slice(validPdf.byteOffset, validPdf.byteOffset + validPdf.byteLength);
+            },
+          };
+        }
+        return makeJsonResponse({ name: 'asha-resume.pdf', mimeType: 'application/pdf', size: validPdf.length });
+      }
+      return makeJsonResponse({}, 404);
+    };
+
+    const conn = await verifyAndConnectSheet(
+      'admin_1',
+      {
+        jobId: job.id,
+        spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+        worksheetName: 'Form responses 1',
+      },
+      { dbClient: db, env: TEST_ENV, fetchImpl: mockFetch }
+    );
+
+    let analyzeCalls = 0;
+    const parseDocImpl = async () => ({
+      extractedText: 'Asha Rao Technical Support Troubleshooting SQL 2 years',
+      metadata: { isScannedPdf: false },
+    });
+    const analyzeImpl = async () => {
+      analyzeCalls += 1;
+      return {
+        fullName: 'Asha Rao',
+        email: 'asha@example.com',
+        phone: '9990001111',
+        experienceLabel: '2 years',
+        matchScore: 84,
+        scoreBreakdown: { skillsMatch: 84 },
+        matchedSkills: ['Troubleshooting', 'SQL'],
+        partialSkills: [],
+        missingSkills: [],
+        keyStrengths: ['Strong support skills'],
+        missingEvidence: [],
+        educationSummary: 'B.Sc',
+        aiSummary: 'Good fit',
+        analysisModel: 'mock-model',
+        recommendedStatus: 'shortlisted',
+      };
+    };
+
+    // 1. Initial sync imports 1 candidate and sets last_synced_at
+    const run1 = await syncConnectionRows('admin_1', conn.connection.id, {
+      triggerType: 'auto',
+      centralized: true,
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetch,
+      storageRoot: tmpDir,
+      parseDocImpl,
+      analyzeImpl,
+    });
+    assert.equal(run1.importedCount, 1);
+    assert.equal(run1.status, 'completed');
+    assert.equal(analyzeCalls, 1);
+    const connAfterRun1 = await db.queryOne(
+      'SELECT last_synced_at FROM shortlist_google_connections WHERE id = ?',
+      [conn.connection.id]
+    );
+    assert.ok(connAfterRun1.last_synced_at);
+
+    // 2. Unchanged row skips duplicate with zero extra AI calls
+    const run2 = await syncConnectionRows('admin_1', conn.connection.id, {
+      triggerType: 'auto',
+      centralized: true,
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetch,
+      storageRoot: tmpDir,
+      parseDocImpl,
+      analyzeImpl,
+    });
+    assert.equal(run2.skippedDuplicateCount, 1);
+    assert.equal(run2.updatedCount, 0);
+    assert.equal(analyzeCalls, 1);
+
+    // 3. Edited metadata (phone changed) updates in place, preserves status/score, zero AI calls
+    sheetRows = [
+      sheetRows[0],
+      ['2026-12-20 10:00:00', 'Asha Rao', 'asha@example.com', '8887776666', 'Technical Support', '3 years', `https://drive.google.com/open?id=${driveId1}`],
+    ];
+    const run3 = await syncConnectionRows('admin_1', conn.connection.id, {
+      triggerType: 'auto',
+      centralized: true,
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetch,
+      storageRoot: tmpDir,
+      parseDocImpl,
+      analyzeImpl,
+    });
+    assert.equal(run3.updatedCount, 1);
+    assert.equal(run3.importedCount, 0);
+    assert.equal(analyzeCalls, 1);
+    const rowsAfterEdit = await listShortlistCandidates('admin_1', { source: 'google_sheets' }, db);
+    assert.equal(rowsAfterEdit.candidates.length, 1);
+    assert.equal(rowsAfterEdit.candidates[0].phone, '8887776666');
+    assert.equal(rowsAfterEdit.candidates[0].experienceLabel, '3 years');
+    assert.equal(rowsAfterEdit.candidates[0].status, 'shortlisted');
+    assert.equal(rowsAfterEdit.candidates[0].matchScore, 84);
+    const connAfterRun3 = await db.queryOne(
+      'SELECT last_synced_at FROM shortlist_google_connections WHERE id = ?',
+      [conn.connection.id]
+    );
+    assert.ok(connAfterRun3.last_synced_at);
+
+    // 4. Replacing Drive PDF with a broken link fails safely WITHOUT overwriting valid data or advancing last_synced_at
+    failDriveDownload = true;
+    sheetRows = [
+      sheetRows[0],
+      ['2026-12-20 10:00:00', 'Asha Rao', 'asha@example.com', '8887776666', 'Technical Support', '3 years', `https://drive.google.com/open?id=${driveId2}`],
+    ];
+    const run4 = await syncConnectionRows('admin_1', conn.connection.id, {
+      triggerType: 'auto',
+      centralized: true,
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetch,
+      storageRoot: tmpDir,
+      parseDocImpl,
+      analyzeImpl,
+    });
+    assert.equal(run4.status, 'failed');
+    assert.equal(run4.failedCount, 1);
+    const connAfterFail = await db.queryOne(
+      'SELECT last_synced_at, last_error FROM shortlist_google_connections WHERE id = ?',
+      [conn.connection.id]
+    );
+    assert.equal(connAfterFail.last_synced_at, connAfterRun3.last_synced_at);
+    assert.match(connAfterFail.last_error || '', /Drive PDF not accessible/i);
+    const preserved = await listShortlistCandidates('admin_1', { source: 'google_sheets' }, db);
+    assert.equal(preserved.candidates.length, 1);
+    assert.equal(preserved.candidates[0].status, 'shortlisted');
+    assert.equal(preserved.candidates[0].matchScore, 84);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     clearServiceAccountTokenCache();

@@ -361,7 +361,10 @@ export async function getWebsiteAuditJobStatus(req, res) {
   const userId = String(req.user?.id || '');
   const job = auditJobs.get(jobId);
   if (!job || job.userId !== userId) {
-    return res.status(404).json({ error: 'Audit job not found or expired.' });
+    return res.status(404).json({
+      error: 'Audit job not found or expired. Please run the audit again.',
+      code: 'AUDIT_JOB_NOT_FOUND',
+    });
   }
   return res.json({
     jobId: job.id,

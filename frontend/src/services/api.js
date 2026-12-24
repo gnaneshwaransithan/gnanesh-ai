@@ -293,11 +293,12 @@ export const api = {
       }),
   },
   tools: {
-    auditWebsite: (payload) =>
+    auditWebsite: (payload, options = {}) =>
       request('/tools/audit-website', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        timeoutMs: options.timeoutMs || 90000,
       }),
     startWebsiteAudit: (payload) =>
       request('/tools/audit-website/jobs', {
@@ -473,6 +474,12 @@ export const api = {
       }),
     connectGoogleForm: (payload) =>
       request('/shortlister/google-form/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      }),
+    reconnectCentralizedGoogleForm: (payload = {}) =>
+      request('/shortlister/google-form/reconnect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload || {}),
