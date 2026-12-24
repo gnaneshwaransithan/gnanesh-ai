@@ -6,10 +6,14 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { runMigration005ResumeShortlister } from '../database/db.js';
 import {
+  AI_ERROR_CODES,
+  RESUME_ANALYSIS_RESPONSE_SCHEMA,
   analyzeResumeAgainstJob,
   normalizeRubricAnalysis,
   parseAnalysisJson,
+  validateAnalysisPayload,
 } from './resumeAnalysisService.js';
+import { completeGeminiChat } from './geminiService.js';
 import {
   SCANNED_PDF_ERROR_MESSAGE,
   computeCandidateStats,
@@ -927,5 +931,255 @@ test('retryCandidateAnalysis recovers missing Drive PDF, validates signature & s
     assert.match(failedDetail.candidate.analysisError, /404/i);
   } finally {
     cleanup();
+  }
+});
+
+test('parseAnalysisJson and validateAnalysisPayload handle fences, surrounding text, truncation, safety blocks, empty output, and schema errors', () => {
+  const validObj = {
+    fullName: 'R. Kumar',
+    email: 'r.kumar@example.com',
+    phone: '9876543210',
+    experienceLabel: '4 years',
+    educationSummary: 'B.E. CS',
+    aiSummary: 'Strong match with Node.js and PostgreSQL {production}.',
+    scoreBreakdown: {
+      skillsScore: 34,
+      experienceScore: 20,
+      depthScore: 16,
+      transferableScore: 8,
+      educationScore: 4,
+    },
+    matchedSkills: ['Node.js', 'PostgreSQL'],
+    partialSkills: [],
+    missingSkills: ['Kubernetes'],
+    keyStrengths: ['APIs'],
+    missingEvidence: ['No K8s'],
+  };
+
+  // 1. Valid raw JSON
+  assert.deepEqual(parseAnalysisJson(JSON.stringify(validObj)), validObj);
+
+  // 2. Markdown code fences
+  assert.deepEqual(parseAnalysisJson(`\`\`\`json\n${JSON.stringify(validObj)}\n\`\`\``), validObj);
+
+  // 3. Harmless surrounding text with extra braces outside and inside JSON strings
+  assert.deepEqual(
+    parseAnalysisJson(`Here is the analysis {summary follows}:\n${JSON.stringify(validObj)}\nHope this helps!`),
+    validObj
+  );
+
+  // 4. Schema validation passes valid payload & rejects missing required fields / wrong types
+  assert.equal(validateAnalysisPayload(validObj).fullName, 'R. Kumar');
+  assert.throws(
+    () => validateAnalysisPayload({ fullName: 'Only Name' }),
+    (err) => err.code === AI_ERROR_CODES.SCHEMA_VALIDATION_FAILED && /scoreBreakdown/.test(err.message)
+  );
+  assert.throws(
+    () =>
+      validateAnalysisPayload({
+        fullName: 'Bad Types',
+        scoreBreakdown: {
+          skillsScore: '30',
+          experienceScore: 10,
+          depthScore: 10,
+          transferableScore: 5,
+          educationScore: 2,
+        },
+        matchedSkills: [123],
+      }),
+    (err) =>
+      err.code === AI_ERROR_CODES.SCHEMA_VALIDATION_FAILED &&
+      /scoreBreakdown\.skillsScore/.test(err.message) &&
+      /matchedSkills/.test(err.message)
+  );
+
+  // 5. Invalid JSON (non-object array & malformed syntax)
+  assert.throws(
+    () => parseAnalysisJson('[1, 2, 3]'),
+    (err) => err.code === AI_ERROR_CODES.INVALID_JSON
+  );
+  assert.throws(
+    () => parseAnalysisJson('{invalid: json}'),
+    (err) => err.code === AI_ERROR_CODES.INVALID_JSON && /did not contain valid JSON/i.test(err.message)
+  );
+
+  // 6. Truncated JSON
+  assert.throws(
+    () => parseAnalysisJson('{"fullName":"Truncated","scoreBreakdown":{"skillsScore":30'),
+    (err) => err.code === AI_ERROR_CODES.RESPONSE_TRUNCATED
+  );
+
+  // 7. Empty response vs MAX_TOKENS empty response
+  assert.throws(
+    () => parseAnalysisJson('   '),
+    (err) => err.code === AI_ERROR_CODES.EMPTY_RESPONSE
+  );
+  assert.throws(
+    () => parseAnalysisJson('', { finishReason: 'MAX_TOKENS' }),
+    (err) => err.code === AI_ERROR_CODES.RESPONSE_TRUNCATED
+  );
+
+  // 8. Safety-blocked responses (blockReason & finishReason)
+  assert.throws(
+    () => parseAnalysisJson('', { blockReason: 'SAFETY' }),
+    (err) => err.code === AI_ERROR_CODES.SAFETY_BLOCKED
+  );
+  assert.throws(
+    () => parseAnalysisJson('partial', { finishReason: 'RECITATION' }),
+    (err) => err.code === AI_ERROR_CODES.SAFETY_BLOCKED
+  );
+});
+
+test('analyzeResumeAgainstJob uses jsonMode + responseSchema, retries once on truncation/invalid JSON, and does not retry safety blocks or timeouts', async () => {
+  const validPayload = JSON.stringify({
+    fullName: 'S. Iyer',
+    scoreBreakdown: {
+      skillsScore: 32,
+      experienceScore: 20,
+      depthScore: 15,
+      transferableScore: 7,
+      educationScore: 4,
+    },
+    matchedSkills: ['Python', 'SQL'],
+  });
+
+  // Recovers on attempt 2 after MAX_TOKENS truncation
+  const calls = [];
+  const recovered = await analyzeResumeAgainstJob({
+    resumeText: 'S. Iyer — 4 years Python and SQL backend engineering.',
+    job: { title: 'Backend Engineer', description: 'Python and SQL services.' },
+    completeChatImpl: async (args) => {
+      calls.push(args);
+      if (calls.length === 1) {
+        args.onMeta?.({ finishReason: 'MAX_TOKENS' });
+        return '{"fullName":"S. Iyer","scoreBreakdown":{"skillsSc';
+      }
+      args.onMeta?.({ finishReason: 'STOP' });
+      return validPayload;
+    },
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].jsonMode, true);
+  assert.deepEqual(calls[0].responseSchema, RESUME_ANALYSIS_RESPONSE_SCHEMA);
+  assert.ok(calls[0].maxTokens >= 4096);
+  assert.ok(calls[1].maxTokens > calls[0].maxTokens);
+  assert.equal(recovered.matchScore, 78);
+
+  // Does NOT retry safety blocks
+  let safetyCalls = 0;
+  await assert.rejects(
+    () =>
+      analyzeResumeAgainstJob({
+        resumeText: 'S. Iyer — 4 years Python and SQL backend engineering.',
+        job: { title: 'Backend Engineer', description: 'Python and SQL services.' },
+        completeChatImpl: async ({ onMeta }) => {
+          safetyCalls += 1;
+          onMeta?.({ finishReason: 'SAFETY' });
+          return '';
+        },
+      }),
+    (err) => err.code === AI_ERROR_CODES.SAFETY_BLOCKED
+  );
+  assert.equal(safetyCalls, 1);
+
+  // Does NOT retry timeouts
+  let timeoutCalls = 0;
+  await assert.rejects(
+    () =>
+      analyzeResumeAgainstJob({
+        resumeText: 'S. Iyer — 4 years Python and SQL backend engineering.',
+        job: { title: 'Backend Engineer', description: 'Python and SQL services.' },
+        completeChatImpl: async () => {
+          timeoutCalls += 1;
+          const tErr = new Error('timed out');
+          tErr.name = 'TimeoutError';
+          throw tErr;
+        },
+      }),
+    (err) => err.code === AI_ERROR_CODES.TIMEOUT && err.status === 504
+  );
+  assert.equal(timeoutCalls, 1);
+
+  // Manual upload stores coded error message when AI analysis fails
+  const { client, storageRoot, cleanup } = createTestShortlisterDb();
+  try {
+    await runMigration005ResumeShortlister(client);
+    const job = await createShortlistJob('u-code', { title: 'Role', description: 'Desc' }, client);
+    const buf = makeFakePdfBuffer('coded-err');
+    const uploadRes = await processSingleResumeUpload({
+      userId: 'u-code',
+      job,
+      file: { originalname: 'cand.pdf', size: buf.length, buffer: buf },
+      dbClient: client,
+      storageRoot,
+      parseDocImpl: async () => ({ extractedText: 'Enough valid extracted resume text for analysis.' }),
+      analyzeImpl: async () => {
+        const e = new Error('AI response was truncated before completing valid JSON.');
+        e.code = AI_ERROR_CODES.RESPONSE_TRUNCATED;
+        throw e;
+      },
+    });
+    assert.equal(uploadRes.status, 'failed');
+    assert.match(uploadRes.error, /^\[AI_RESPONSE_TRUNCATED\]/);
+  } finally {
+    cleanup();
+  }
+});
+
+test('completeGeminiChat excludes thought parts and forwards promptFeedback.blockReason in onMeta', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'test-dummy-key-not-real';
+  let capturedBody = null;
+  let capturedMeta = null;
+  try {
+    globalThis.fetch = async (_url, init) => {
+      capturedBody = JSON.parse(init.body);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            promptFeedback: { blockReason: null },
+            candidates: [
+              {
+                finishReason: 'STOP',
+                content: {
+                  parts: [
+                    { text: 'internal reasoning with {fake json}', thought: true },
+                    { text: '{"ok":true}' },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, thoughtsTokenCount: 42, totalTokenCount: 57 },
+          };
+        },
+      };
+    };
+
+    const text = await completeGeminiChat({
+      model: 'gemini-3-flash-preview',
+      messages: [{ role: 'user', content: 'Return json' }],
+      jsonMode: true,
+      responseSchema: { type: 'OBJECT', properties: { ok: { type: 'BOOLEAN' } } },
+      onMeta: (m) => {
+        capturedMeta = m;
+      },
+    });
+
+    assert.equal(text, '{"ok":true}');
+    assert.equal(capturedBody.generationConfig.responseMimeType, 'application/json');
+    assert.deepEqual(capturedBody.generationConfig.responseSchema, {
+      type: 'OBJECT',
+      properties: { ok: { type: 'BOOLEAN' } },
+    });
+    assert.equal(capturedMeta.finishReason, 'STOP');
+    assert.equal(capturedMeta.blockReason, null);
+    assert.equal(capturedMeta.usageMetadata.thoughtsTokenCount, 42);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
   }
 });
