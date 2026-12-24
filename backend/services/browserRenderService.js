@@ -73,7 +73,22 @@ export async function evaluateBrowserRequestSafety(rawUrl, validateFn = validate
  * Uses an OS-allocated loopback-only CDP port, intercepts all network requests & redirects
  * via CDP Fetch.requestPaused with SSRF validation, and caps returned HTML size.
  */
+export function isBrowserRenderEnabled(env = process.env) {
+  if (env.NODE_ENV === 'production') {
+    return String(env.ENABLE_BROWSER_RENDER || '').trim().toLowerCase() === 'true';
+  }
+  return String(env.ENABLE_BROWSER_RENDER || '').trim().toLowerCase() !== 'false';
+}
+
 export async function renderPageHtmlWithBrowser(rawUrl, signal, options = {}) {
+  const env = options.env || process.env;
+  if (!isBrowserRenderEnabled(env)) {
+    return {
+      available: false,
+      html: null,
+      reason: 'Headless browser rendering is disabled in this environment.',
+    };
+  }
   const chromePath = findChromeExecutable();
   if (!chromePath) {
     return { available: false, html: null, reason: 'Headless Chrome binary not available.' };

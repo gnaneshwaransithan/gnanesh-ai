@@ -63,6 +63,38 @@ export function resolveLayoutSystem(categoryId = 'educational_guide') {
  * Optional, offline-safe Wikimedia Commons portrait lookup for biographies.
  * Strictly allowlists en.wikipedia.org and upload.wikimedia.org; never fails generation if offline.
  */
+function isAllowedWikiHost(hostname = '') {
+  const host = String(hostname || '').toLowerCase().replace(/\.+$/, '');
+  return (
+    host === 'en.wikipedia.org' ||
+    host === 'wikimedia.org' ||
+    host.endsWith('.wikimedia.org')
+  );
+}
+
+export async function fetchAllowedWikiResource(rawUrl, signal, headers, fetchImpl = fetch) {
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop <= 2; hop += 1) {
+    const parsed = new URL(currentUrl);
+    if (parsed.protocol !== 'https:' || !isAllowedWikiHost(parsed.hostname)) {
+      return null;
+    }
+    const res = await fetchImpl(parsed.href, {
+      signal,
+      headers,
+      redirect: 'manual',
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers?.get?.('location');
+      if (!location || hop === 2) return null;
+      currentUrl = new URL(location, parsed.href).href;
+      continue;
+    }
+    return res;
+  }
+  return null;
+}
+
 export async function fetchWikimediaPortrait(topic = '', title = '') {
   const queryText = String(title || topic || '').trim();
   if (!queryText) return null;
@@ -80,14 +112,12 @@ export async function fetchWikimediaPortrait(topic = '', title = '') {
   const timer = setTimeout(() => controller.abort(), 3500);
 
   try {
+    const wikiHeaders = { 'User-Agent': 'GnaneshAI-DocumentStudio/1.0 (local-personal-assistant)' };
     const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
       cleaned
     )}&srlimit=1&format=json`;
-    const searchRes = await fetch(searchUrl, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'GnaneshAI-DocumentStudio/1.0 (local-personal-assistant)' },
-    });
-    if (!searchRes.ok) return null;
+    const searchRes = await fetchAllowedWikiResource(searchUrl, controller.signal, wikiHeaders);
+    if (!searchRes || !searchRes.ok) return null;
     const searchData = await searchRes.json();
     const pageTitle = searchData?.query?.search?.[0]?.title;
     if (!pageTitle) return null;
@@ -95,24 +125,20 @@ export async function fetchWikimediaPortrait(topic = '', title = '') {
     const summaryUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
       pageTitle.replace(/ /g, '_')
     )}`;
-    const sumRes = await fetch(summaryUrl, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'GnaneshAI-DocumentStudio/1.0 (local-personal-assistant)' },
-    });
-    if (!sumRes.ok) return null;
+    const sumRes = await fetchAllowedWikiResource(summaryUrl, controller.signal, wikiHeaders);
+    if (!sumRes || !sumRes.ok) return null;
     const summary = await sumRes.json();
     const thumbUrl = summary?.thumbnail?.source;
     if (!thumbUrl) return null;
 
     const parsedThumb = new URL(thumbUrl);
     const thumbHost = parsedThumb.hostname.toLowerCase();
-    if (thumbHost !== 'wikimedia.org' && !thumbHost.endsWith('.wikimedia.org')) return null;
+    if (parsedThumb.protocol !== 'https:' || (thumbHost !== 'wikimedia.org' && !thumbHost.endsWith('.wikimedia.org'))) {
+      return null;
+    }
 
-    const imgRes = await fetch(thumbUrl, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'GnaneshAI-DocumentStudio/1.0 (local-personal-assistant)' },
-    });
-    if (!imgRes.ok) return null;
+    const imgRes = await fetchAllowedWikiResource(thumbUrl, controller.signal, wikiHeaders);
+    if (!imgRes || !imgRes.ok) return null;
     const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
     if (!contentType.startsWith('image/')) return null;
     const contentLen = Number(imgRes.headers.get('content-length') || 0);

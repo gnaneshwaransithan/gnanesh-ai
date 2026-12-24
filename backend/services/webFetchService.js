@@ -18,55 +18,82 @@ const BLOCKED_HOSTNAMES = new Set([
   'metadata.goog',
 ]);
 
+// Separate built-in Node BlockLists so IPv6 ::ffff:0:0/96 rules never shadow public IPv4 checks.
+const PRIVATE_IPV4_BLOCKLIST = new net.BlockList();
+PRIVATE_IPV4_BLOCKLIST.addSubnet('0.0.0.0', 8, 'ipv4');          // "This" network (RFC 1122)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('10.0.0.0', 8, 'ipv4');         // Private (RFC 1918)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('100.64.0.0', 10, 'ipv4');      // CGNAT (RFC 6598)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('127.0.0.0', 8, 'ipv4');        // Loopback (RFC 1122)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('169.254.0.0', 16, 'ipv4');     // Link-local & cloud metadata (RFC 3927)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('172.16.0.0', 12, 'ipv4');      // Private (RFC 1918)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('192.0.0.0', 24, 'ipv4');       // IETF protocol assignments (RFC 6890)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('192.0.2.0', 24, 'ipv4');       // TEST-NET-1 (RFC 5737)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('192.168.0.0', 16, 'ipv4');     // Private (RFC 1918)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('198.18.0.0', 15, 'ipv4');      // Benchmarking (RFC 2544)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('198.51.100.0', 24, 'ipv4');    // TEST-NET-2 (RFC 5737)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('203.0.113.0', 24, 'ipv4');     // TEST-NET-3 (RFC 5737)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('224.0.0.0', 4, 'ipv4');        // Multicast (RFC 5771)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('240.0.0.0', 4, 'ipv4');        // Reserved / broadcast (RFC 1112)
+
+const PRIVATE_IPV6_BLOCKLIST = new net.BlockList();
+PRIVATE_IPV6_BLOCKLIST.addSubnet('::', 96, 'ipv6');              // Unspecified, loopback (::1), IPv4-compatible (::x.x.x.x)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('::ffff:0:0', 96, 'ipv6');      // IPv4-mapped IPv6 (dotted, hex, expanded, uppercase)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('64:ff9b::', 96, 'ipv6');       // NAT64 well-known prefix (RFC 6052)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('64:ff9b:1::', 48, 'ipv6');     // NAT64 local-use prefix (RFC 8215)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('100::', 64, 'ipv6');           // Discard-only prefix (RFC 6666)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('2001::', 32, 'ipv6');          // Teredo tunneling (RFC 4380)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('2001:2::', 48, 'ipv6');        // Benchmarking (RFC 5180)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('2001:10::', 28, 'ipv6');       // ORCHID deprecated (RFC 4843)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('2001:20::', 28, 'ipv6');       // ORCHIDv2 (RFC 7343)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('2001:db8::', 32, 'ipv6');      // Documentation (RFC 3849)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('2002::', 16, 'ipv6');          // 6to4 tunneling (RFC 3056 / deprecated RFC 7526)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('3fff::', 20, 'ipv6');          // Documentation (RFC 9637)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('fc00::', 7, 'ipv6');           // Unique local addresses (RFC 4193)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('fe80::', 10, 'ipv6');          // Link-local unicast (RFC 4291)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('fec0::', 10, 'ipv6');          // Deprecated site-local (RFC 3879)
+PRIVATE_IPV6_BLOCKLIST.addSubnet('ff00::', 8, 'ipv6');           // Multicast (RFC 4291)
+
 /**
- * Check if an IPv4 or IPv6 address (including IPv4-mapped IPv6) is private,
- * loopback, link-local, metadata, CGNAT, or otherwise non-public.
+ * Normalize a URL hostname before blocklist or IP checks:
+ * lowercase, strip trailing DNS root dot(s), strip surrounding IPv6 brackets.
+ */
+export function normalizeHostnameForValidation(rawHostname) {
+  let host = String(rawHostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  return host;
+}
+
+/**
+ * Check if an IPv4 or IPv6 address (including mapped/compatible/NAT64/6to4/Teredo/expanded forms)
+ * is private, loopback, link-local, metadata, CGNAT, documentation, discard, multicast, or reserved.
  */
 export function isPrivateOrReservedIp(rawIp) {
   if (!rawIp) return true;
   let ip = String(rawIp).trim().toLowerCase();
 
+  // Strip surrounding brackets if passed from URL.hostname
+  if (ip.startsWith('[') && ip.endsWith(']')) {
+    ip = ip.slice(1, -1);
+  }
+  // Strip IPv6 zone index (e.g. fe80::1%eth0)
   const zoneIdx = ip.indexOf('%');
   if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
 
-  if (ip.startsWith('::ffff:')) {
-    const mapped = ip.slice(7);
-    if (net.isIPv4(mapped)) {
-      ip = mapped;
-    }
-  }
-
   if (net.isIPv4(ip)) {
-    const parts = ip.split('.').map(Number);
-    const [a, b] = parts;
-    if (a === 0) return true;
-    if (a === 10) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 0 && parts[2] === 0) return true;
-    if (a === 192 && b === 0 && parts[2] === 2) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 198 && (b === 18 || b === 19)) return true;
-    if (a >= 224) return true;
-    return false;
+    return PRIVATE_IPV4_BLOCKLIST.check(ip, 'ipv4');
   }
 
   if (net.isIPv6(ip)) {
-    if (ip === '::' || ip === '::1') return true;
-    if (ip.startsWith('fc') || ip.startsWith('fd')) return true;
-    if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) {
-      return true;
-    }
-    if (ip.startsWith('ff')) return true;
-    return false;
+    return PRIVATE_IPV6_BLOCKLIST.check(ip, 'ipv6');
   }
 
   return true;
 }
 
-export async function validateAndResolveUrl(rawUrl) {
+export async function validateAndResolveUrl(rawUrl, options = {}) {
+  const dnsLookup = options.dnsLookup || dns.lookup;
   let parsed;
   try {
     parsed = new URL(rawUrl);
@@ -82,8 +109,9 @@ export async function validateAndResolveUrl(rawUrl) {
     throw new Error('URLs with embedded credentials are not allowed.');
   }
 
-  const host = parsed.hostname.toLowerCase();
+  const host = normalizeHostnameForValidation(parsed.hostname);
   if (
+    !host ||
     BLOCKED_HOSTNAMES.has(host) ||
     host.endsWith('.localhost') ||
     host.endsWith('.local') ||
@@ -92,19 +120,20 @@ export async function validateAndResolveUrl(rawUrl) {
     throw new Error(`Blocked internal hostname: ${host}`);
   }
 
-  if (net.isIP(host)) {
+  const literalFamily = net.isIP(host);
+  if (literalFamily) {
     if (isPrivateOrReservedIp(host)) {
       throw new Error(`Blocked private or reserved IP address: ${host}`);
     }
     return {
       parsed,
-      pinnedIp: { address: host, family: net.isIPv6(host) ? 6 : 4 },
+      pinnedIp: { address: host, family: literalFamily },
     };
   }
 
   let records;
   try {
-    records = await dns.lookup(host, { all: true });
+    records = await dnsLookup(host, { all: true });
   } catch {
     throw new Error(`Could not resolve domain "${host}".`);
   }
@@ -125,32 +154,41 @@ export async function validateAndResolveUrl(rawUrl) {
   };
 }
 
+export function buildPinnedRequestOptions(parsed, pinnedIp, method = 'GET') {
+  const isHttps = parsed.protocol === 'https:';
+  const requestHost = normalizeHostnameForValidation(parsed.hostname);
+  const isIpLiteral = net.isIP(requestHost) !== 0;
+
+  return {
+    hostname: requestHost,
+    port: parsed.port || (isHttps ? 443 : 80),
+    path: `${parsed.pathname}${parsed.search}`,
+    method,
+    // Omit TLS SNI servername for IP literals (RFC 6066 disallows IP literals in SNI).
+    servername: isHttps && !isIpLiteral ? requestHost : undefined,
+    lookup: (_hostname, opts, cb) => {
+      if (opts && opts.all) {
+        cb(null, [{ address: pinnedIp.address, family: pinnedIp.family }]);
+      } else {
+        cb(null, pinnedIp.address, pinnedIp.family);
+      }
+    },
+    headers: {
+      Host: parsed.host,
+      'User-Agent': 'GnaneshAI-WebReader/1.0 (+https://localhost)',
+      Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+    },
+  };
+}
+
 function requestPinnedUrl({ parsed, pinnedIp, signal, maxBytes = MAX_RESPONSE_BYTES, method = 'GET' }) {
   return new Promise((resolve, reject) => {
     const isHttps = parsed.protocol === 'https:';
     const transport = isHttps ? https : http;
 
     const req = transport.request(
-      {
-        hostname: parsed.hostname,
-        port: parsed.port || (isHttps ? 443 : 80),
-        path: `${parsed.pathname}${parsed.search}`,
-        method,
-        servername: isHttps ? parsed.hostname : undefined,
-        lookup: (_hostname, opts, cb) => {
-          if (opts && opts.all) {
-            cb(null, [{ address: pinnedIp.address, family: pinnedIp.family }]);
-          } else {
-            cb(null, pinnedIp.address, pinnedIp.family);
-          }
-        },
-        headers: {
-          Host: parsed.host,
-          'User-Agent': 'GnaneshAI-WebReader/1.0 (+https://localhost)',
-          Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9',
-        },
-      },
+      buildPinnedRequestOptions(parsed, pinnedIp, method),
       (res) => {
         const statusCode = res.statusCode || 0;
         const headers = res.headers || {};
@@ -730,13 +768,19 @@ export function extractContentFromHtml(html, finalUrl) {
 }
 
 export async function fetchRawHtmlSecure(rawUrl, signal, options = {}) {
-  const { maxBytes = 3 * 1024 * 1024, allowXml = false, allowJson = false } = options;
+  const {
+    maxBytes = 3 * 1024 * 1024,
+    allowXml = false,
+    allowJson = false,
+    validateFn = validateAndResolveUrl,
+    requestFn = requestPinnedUrl,
+  } = options;
   let currentUrl = rawUrl;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     const startMs = Date.now();
-    const { parsed, pinnedIp } = await validateAndResolveUrl(currentUrl);
-    const res = await requestPinnedUrl({ parsed, pinnedIp, signal, maxBytes });
+    const { parsed, pinnedIp } = await validateFn(currentUrl);
+    const res = await requestFn({ parsed, pinnedIp, signal, maxBytes });
     const responseTimeMs = Date.now() - startMs;
 
     if (res.redirectLocation) {
@@ -786,13 +830,14 @@ export async function fetchRawHtmlSecure(rawUrl, signal, options = {}) {
   throw new Error('Too many redirects while fetching the website.');
 }
 
-export async function checkLinkStatusSecure(rawUrl, signal) {
+export async function checkLinkStatusSecure(rawUrl, signal, options = {}) {
+  const { validateFn = validateAndResolveUrl, requestFn = requestPinnedUrl } = options;
   let currentUrl = rawUrl;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const { parsed, pinnedIp } = await validateAndResolveUrl(currentUrl);
-    let res = await requestPinnedUrl({ parsed, pinnedIp, signal, method: 'HEAD', maxBytes: 64 * 1024 });
+    const { parsed, pinnedIp } = await validateFn(currentUrl);
+    let res = await requestFn({ parsed, pinnedIp, signal, method: 'HEAD', maxBytes: 64 * 1024 });
     if (res.statusCode === 405 || res.statusCode === 501) {
-      res = await requestPinnedUrl({ parsed, pinnedIp, signal, method: 'GET', maxBytes: 128 * 1024 });
+      res = await requestFn({ parsed, pinnedIp, signal, method: 'GET', maxBytes: 128 * 1024 });
     }
     if (res.redirectLocation) {
       if (hop === MAX_REDIRECTS) {
@@ -811,12 +856,13 @@ export async function checkLinkStatusSecure(rawUrl, signal) {
   return { url: rawUrl, ok: false, statusCode: 0, error: 'Too many redirects' };
 }
 
-export async function fetchAndAnalyzeUrl(rawUrl, signal) {
+export async function fetchAndAnalyzeUrl(rawUrl, signal, options = {}) {
+  const { validateFn = validateAndResolveUrl, requestFn = requestPinnedUrl } = options;
   let currentUrl = rawUrl;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const { parsed, pinnedIp } = await validateAndResolveUrl(currentUrl);
-    const res = await requestPinnedUrl({ parsed, pinnedIp, signal });
+    const { parsed, pinnedIp } = await validateFn(currentUrl);
+    const res = await requestFn({ parsed, pinnedIp, signal });
 
     if (res.redirectLocation) {
       if (hop === MAX_REDIRECTS) {

@@ -1,4 +1,6 @@
+import https from 'node:https';
 import { createRequire } from 'node:module';
+import { validatePushEndpoint } from './reminderService.js';
 
 const require = createRequire(import.meta.url);
 const webpush = require('web-push');
@@ -96,6 +98,7 @@ export async function dispatchWebPushReminder({
   timezone,
   reminderId,
   webpushImpl = webpush,
+  dnsLookup = undefined,
   onExpiredEndpoint = null,
 }) {
   const cfg = getWebPushConfig();
@@ -129,13 +132,30 @@ export async function dispatchWebPushReminder({
   let delivered = 0;
   let lastReason = '';
   for (const sub of subscriptions) {
+    let pinnedAgent = null;
     try {
+      // Re-validate HTTPS, DNS resolution, and all resolved IPs immediately before dispatch
+      const { pinnedIp } = await validatePushEndpoint(
+        sub.endpoint,
+        dnsLookup ? { dnsLookup } : undefined
+      );
+      pinnedAgent = new https.Agent({
+        keepAlive: false,
+        lookup: (_hostname, opts, cb) => {
+          if (opts && opts.all) {
+            cb(null, [{ address: pinnedIp.address, family: pinnedIp.family }]);
+          } else {
+            cb(null, pinnedIp.address, pinnedIp.family);
+          }
+        },
+      });
       await webpushImpl.sendNotification(
         {
           endpoint: sub.endpoint,
           keys: { p256dh: sub.p256dh, auth: sub.auth },
         },
-        payload
+        payload,
+        { agent: pinnedAgent, timeout: DEFAULT_DISPATCH_TIMEOUT_MS }
       );
       delivered += 1;
     } catch (err) {
@@ -144,6 +164,8 @@ export async function dispatchWebPushReminder({
       if ((code === 404 || code === 410) && typeof onExpiredEndpoint === 'function') {
         await Promise.resolve(onExpiredEndpoint(sub.endpoint)).catch(() => {});
       }
+    } finally {
+      pinnedAgent?.destroy?.();
     }
   }
 
