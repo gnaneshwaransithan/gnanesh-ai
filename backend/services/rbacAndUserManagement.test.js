@@ -566,6 +566,72 @@ test('3-level candidate visibility, manual upload isolation, and exports enforce
   assert.equal(u1Wb.getWorksheet('Shortlisted').getCell(3, 1).value, 'DESIGNER — 1 CANDIDATE');
 });
 
+test('All Candidates combines Google Form variants, manual PDF, and legacy rows without duplicates or hiding failed rows', async () => {
+  const db = createMemoryDb();
+  const job = await createShortlistJob('u_main', { title: 'Support', description: 'Customer support' }, db);
+  await db.execute(
+    `INSERT INTO shortlist_candidates (id, user_id, job_id, full_name, status, source, match_score, created_at, updated_at)
+     VALUES
+       ('c_gs_sync', 'u_main', ?, 'GS Sync', 'shortlisted', 'google_sheets_sync', 94, '2026-12-21T07:00:00Z', '2026-12-21T07:00:00Z'),
+       ('c_gs_alt', 'u_main', ?, 'GS Variant', 'in_review', 'google_sheets_import', 70, '2026-12-21T06:00:00Z', '2026-12-21T06:00:00Z'),
+       ('c_gs_fail', 'u_main', ?, 'GS Scanned Failed', 'failed', 'google_sheets_sync', NULL, '2026-12-21T05:00:00Z', '2026-12-21T05:00:00Z'),
+       ('c_manual_u1', 'u_user1', ?, 'U1 Manual', 'shortlisted', 'manual_pdf', 86, '2026-12-20T05:00:00Z', '2026-12-20T05:00:00Z'),
+       ('c_manual_main', 'u_main', ?, 'Main Manual', 'shortlisted', 'manual_pdf', 92, '2026-12-19T05:00:00Z', '2026-12-19T05:00:00Z'),
+       ('c_legacy', 'u_main', ?, 'Legacy Form', 'rejected', 'public_form', 40, '2026-12-18T05:00:00Z', '2026-12-18T05:00:00Z')`,
+    [job.id, job.id, job.id, job.id, job.id, job.id]
+  );
+
+  // Admin All Candidates (source: 'all', ' ALL ', or omitted) returns all 6 unique candidates incl. failed/unscored
+  for (const src of ['all', ' ALL ', undefined, '']) {
+    const res = await listShortlistCandidates(
+      'u_main',
+      { source: src, minScore: 0, includeGoogleForm: true, includeAllUsers: true },
+      db
+    );
+    assert.equal(res.candidates.length, 6);
+    assert.equal(new Set(res.candidates.map((c) => c.id)).size, 6);
+    assert.equal(res.stats.totalApplicants, 6);
+    assert.equal(res.candidates.some((c) => c.id === 'c_gs_fail' && c.matchScore === null), true);
+    assert.equal(res.candidates.some((c) => c.id === 'c_manual_u1'), true);
+    assert.equal(res.candidates.some((c) => c.id === 'c_gs_sync'), true);
+    assert.equal(res.candidates.some((c) => c.id === 'c_gs_alt'), true);
+    assert.equal(res.candidates.some((c) => c.id === 'c_legacy'), true);
+  }
+
+  // Google Form tab includes only google_sheets* variants (incl. failed Google Form row)
+  const gfOnly = await listShortlistCandidates(
+    'u_main',
+    { source: 'google_sheets', includeGoogleForm: true, includeAllUsers: true },
+    db
+  );
+  assert.deepEqual(
+    gfOnly.candidates.map((c) => c.id),
+    ['c_gs_sync', 'c_gs_alt', 'c_gs_fail']
+  );
+
+  // Manual Uploads tab includes only manual_pdf rows
+  const manualOnly = await listShortlistCandidates(
+    'u_main',
+    { source: 'manual_pdf', includeGoogleForm: true, includeAllUsers: true },
+    db
+  );
+  assert.deepEqual(
+    manualOnly.candidates.map((c) => c.id),
+    ['c_manual_u1', 'c_manual_main']
+  );
+
+  // Normal user passing source: 'all' still sees ONLY their own manual_pdf candidate
+  const userScoped = await listShortlistCandidates(
+    'u_user1',
+    { source: 'all', includeGoogleForm: false, includeAllUsers: false },
+    db
+  );
+  assert.deepEqual(
+    userScoped.candidates.map((c) => c.id),
+    ['c_manual_u1']
+  );
+});
+
 test('HTTP RBAC middleware blocks unauthorized roles for admin, viewer, and candidate delete', async () => {
   const app = express();
   app.use(express.json());

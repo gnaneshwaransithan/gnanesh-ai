@@ -7,14 +7,32 @@ export function getActiveProvider() {
   return provider === 'ollama' ? 'ollama' : 'gemini';
 }
 
+const SAFE_GEMINI_MODEL_RE = /^gemini-[a-z0-9._-]{1,64}$/i;
+const SAFE_OLLAMA_MODEL_RE = /^[a-zA-Z0-9._:/-]{1,80}$/;
+
+export function isValidRequestedModel(requestedModel) {
+  if (typeof requestedModel !== 'string') return false;
+  const trimmed = requestedModel.trim();
+  if (!trimmed) return false;
+  if (trimmed.toLowerCase().startsWith('gemini-')) {
+    return SAFE_GEMINI_MODEL_RE.test(trimmed);
+  }
+  return SAFE_OLLAMA_MODEL_RE.test(trimmed);
+}
+
 export function resolveModelForProvider(requestedModel, defaultOllamaModel) {
+  const safeRequested =
+    typeof requestedModel === 'string' ? requestedModel.trim() : '';
   if (getActiveProvider() === 'gemini') {
-    if (requestedModel && requestedModel.startsWith('gemini')) {
-      return requestedModel;
+    if (safeRequested && SAFE_GEMINI_MODEL_RE.test(safeRequested)) {
+      return safeRequested;
     }
     return process.env.GEMINI_MODEL || GEMINI_MODEL;
   }
-  return requestedModel || defaultOllamaModel;
+  if (safeRequested && SAFE_OLLAMA_MODEL_RE.test(safeRequested)) {
+    return safeRequested;
+  }
+  return defaultOllamaModel;
 }
 
 export function isQuotaError(err) {

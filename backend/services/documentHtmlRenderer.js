@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import zlib from 'node:zlib';
+import { PDFArray, PDFDocument, PDFName } from 'pdf-lib';
 import { getDesignProfile } from './documentDesignEngine.js';
 
 const execFileAsync = promisify(execFile);
@@ -139,8 +141,11 @@ export async function fetchWikimediaPortrait(topic = '', title = '') {
 
     const imgRes = await fetchAllowedWikiResource(thumbUrl, controller.signal, wikiHeaders);
     if (!imgRes || !imgRes.ok) return null;
-    const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
-    if (!contentType.startsWith('image/')) return null;
+    const contentType = String(imgRes.headers.get('content-type') || 'image/jpeg')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    if (!['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(contentType)) return null;
     const contentLen = Number(imgRes.headers.get('content-length') || 0);
     if (contentLen > 5 * 1024 * 1024) return null;
 
@@ -195,7 +200,383 @@ function sanitizeSvgForRender(rawSvg) {
   return svg;
 }
 
-function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
+function stripLeadingSectionNumberHtml(heading = '') {
+  return String(heading || '')
+    .trim()
+    .replace(/^(?:(?:section|chapter|part)\s*\d+\s*[:.\-–—]\s*|\d+(?:\.\d+)*\s*[.):\-–—]\s+)/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripLeadingFigureLabelHtml(caption = '') {
+  let clean = String(caption || '').trim();
+  while (/^figure(?:\s*\d+)?\s*[:.\-–—]\s*/i.test(clean)) {
+    clean = clean.replace(/^figure(?:\s*\d+)?\s*[:.\-–—]\s*/i, '').trim();
+  }
+  return clean;
+}
+
+function sanitizeImageDataUrl(rawUrl = '') {
+  const s = String(rawUrl || '').trim();
+  if (!/^data:image\/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(s)) {
+    return '';
+  }
+  return s;
+}
+
+const MM_TO_PT = 72 / 25.4;
+
+function mulPdfMatrix(m1, m2) {
+  return [
+    m1[0] * m2[0] + m1[1] * m2[2],
+    m1[0] * m2[1] + m1[1] * m2[3],
+    m1[2] * m2[0] + m1[3] * m2[2],
+    m1[2] * m2[1] + m1[3] * m2[3],
+    m1[4] * m2[0] + m1[5] * m2[2] + m2[4],
+    m1[4] * m2[1] + m1[5] * m2[3] + m2[5],
+  ];
+}
+
+function applyPdfY(m, x, y) {
+  return x * m[1] + y * m[3] + m[5];
+}
+
+function decodePdfContentStream(streamObj) {
+  if (!streamObj?.contents) return '';
+  const rawBytes = Buffer.from(streamObj.contents);
+  const filter = streamObj.dict?.get?.(PDFName.of('Filter'));
+  const filterName = filter?.toString?.() || '';
+  if (filterName.includes('FlateDecode')) {
+    try {
+      return zlib.inflateSync(rawBytes).toString('latin1');
+    } catch {
+      return '';
+    }
+  }
+  // Try inflate even if filter metadata omitted
+  try {
+    return zlib.inflateSync(rawBytes).toString('latin1');
+  } catch {
+    return rawBytes.toString('latin1');
+  }
+}
+
+export function getDensityMarginsMm(densityName = 'standard') {
+  const key = resolveDensityProfile(densityName);
+  const parts = String(DENSITY_PROFILES[key]?.pageMargin || '22mm 16mm 22mm 16mm')
+    .trim()
+    .split(/\s+/)
+    .map((p) => Number.parseFloat(p) || 22);
+  return {
+    topMm: parts[0] ?? 22,
+    rightMm: parts[1] ?? 16,
+    bottomMm: parts[2] ?? parts[0] ?? 22,
+    leftMm: parts[3] ?? parts[1] ?? 16,
+  };
+}
+
+/**
+ * Measure actual rendered PDF content-page occupancy directly from the PDF buffer
+ * (excluding cover page, page margins, and any post-print headers/footers).
+ */
+export async function measurePdfPageOccupancy(pdfBuffer, options = {}) {
+  const densityProfile = resolveDensityProfile(options.densityProfile || 'standard');
+  const margins = getDensityMarginsMm(densityProfile);
+  const marginTopMm = Number.isFinite(options.marginTopMm) ? options.marginTopMm : margins.topMm;
+  const marginBottomMm = Number.isFinite(options.marginBottomMm)
+    ? options.marginBottomMm
+    : margins.bottomMm;
+  const targetPct = Number.isFinite(options.targetOccupancyPct)
+    ? options.targetOccupancyPct
+    : 80;
+
+  const doc = await PDFDocument.load(pdfBuffer);
+  const pdfPages = doc.getPages();
+  const pages = [];
+
+  for (let i = 0; i < pdfPages.length; i += 1) {
+    const page = pdfPages[i];
+    const { height: pageH } = page.getSize();
+    // Dedicated cover page on Page 1 is excluded from content-page occupancy checks
+    const isCover = pdfPages.length > 1 && i === 0;
+    const contentsEntry = page.node.get(PDFName.of('Contents'));
+    let raw = '';
+    if (contentsEntry instanceof PDFArray) {
+      const chunks = [];
+      for (let j = 0; j < contentsEntry.size(); j += 1) {
+        const ref = contentsEntry.get(j);
+        chunks.push(decodePdfContentStream(doc.context.lookup(ref)));
+      }
+      raw = chunks.join('\n');
+    } else if (contentsEntry) {
+      raw = decodePdfContentStream(doc.context.lookup(contentsEntry));
+    }
+
+    const topUsable = pageH - marginTopMm * MM_TO_PT;
+    const bottomUsable = marginBottomMm * MM_TO_PT;
+    const usableH = Math.max(1, topUsable - bottomUsable);
+
+    const stateStack = [];
+    let ctm = [1, 0, 0, 1, 0, 0];
+    let fillRgb = [0, 0, 0];
+    let textMatrix = [1, 0, 0, 1, 0, 0];
+    let lineMatrix = [1, 0, 0, 1, 0, 0];
+    let fontSize = 10;
+    let pathYs = [];
+    let maxDist = 0;
+    const BINS = 100;
+    const occupied = new Uint8Array(BINS);
+
+    const markY = (y1, y2 = y1) => {
+      const lo = Math.max(bottomUsable, Math.min(y1, y2));
+      const hi = Math.min(topUsable, Math.max(y1, y2));
+      if (hi <= lo) return;
+      if (!isCover && hi - lo > usableH * 0.96) return; // ignore full-page background fills
+      const dLo = topUsable - hi;
+      const dHi = topUsable - lo;
+      maxDist = Math.max(maxDist, dHi);
+      const b0 = Math.max(0, Math.floor((dLo / usableH) * BINS));
+      const b1 = Math.min(BINS - 1, Math.floor((dHi / usableH) * BINS));
+      for (let b = b0; b <= b1; b += 1) occupied[b] = 1;
+    };
+
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const s = rawLine.trim();
+      if (!s) continue;
+      if (s === 'q') {
+        stateStack.push({ ctm: [...ctm], fillRgb: [...fillRgb] });
+        continue;
+      }
+      if (s === 'Q') {
+        const prev = stateStack.pop();
+        if (prev) {
+          ctm = prev.ctm;
+          fillRgb = prev.fillRgb;
+        }
+        pathYs = [];
+        continue;
+      }
+      if (s === 'BT') {
+        textMatrix = [1, 0, 0, 1, 0, 0];
+        lineMatrix = [1, 0, 0, 1, 0, 0];
+        continue;
+      }
+      if (s === 'W* n' || s === 'W n' || s === 'n') {
+        pathYs = [];
+        continue;
+      }
+
+      const rgMatch = s.match(/([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+rg\b/);
+      if (rgMatch) {
+        fillRgb = [Number(rgMatch[1]), Number(rgMatch[2]), Number(rgMatch[3])];
+      }
+
+      const tfMatch = s.match(/\/[A-Za-z0-9_]+\s+([\d.]+)\s+Tf\b/);
+      if (tfMatch) {
+        fontSize = Number(tfMatch[1]) || fontSize;
+      }
+
+      if (/(?:^|\s)(Tj|TJ)\b/.test(s)) {
+        const m = mulPdfMatrix(textMatrix, ctm);
+        const glyphH = Math.max(6, Math.abs(m[3]) * fontSize);
+        markY(m[5], m[5] + glyphH);
+        continue;
+      }
+
+      const parts = s.split(/\s+/);
+      const op = parts[parts.length - 1];
+      const vals = parts.slice(0, -1).map(Number);
+      if (op === 'cm' && vals.length === 6 && vals.every(Number.isFinite)) {
+        ctm = mulPdfMatrix(vals, ctm);
+      } else if (op === 'Tm' && vals.length === 6 && vals.every(Number.isFinite)) {
+        textMatrix = vals;
+        lineMatrix = [...vals];
+      } else if ((op === 'Td' || op === 'TD') && vals.length === 2 && vals.every(Number.isFinite)) {
+        lineMatrix = mulPdfMatrix([1, 0, 0, 1, vals[0], vals[1]], lineMatrix);
+        textMatrix = [...lineMatrix];
+      } else if (op === 're' && vals.length === 4 && vals.every(Number.isFinite)) {
+        const [x, y, , h] = vals;
+        pathYs.push(applyPdfY(ctm, x, y), applyPdfY(ctm, x, y + h));
+      } else if ((op === 'm' || op === 'l') && vals.length === 2 && vals.every(Number.isFinite)) {
+        pathYs.push(applyPdfY(ctm, vals[0], vals[1]));
+      } else if (op === 'Do') {
+        markY(applyPdfY(ctm, 0, 0), applyPdfY(ctm, 0, 1));
+      } else if (/^(f|F|f\*|B|B\*|S|s)$/.test(op) && pathYs.length > 0) {
+        const isWhite =
+          /^f/.test(op) && fillRgb[0] > 0.97 && fillRgb[1] > 0.97 && fillRgb[2] > 0.97;
+        if (!isWhite) {
+          markY(Math.min(...pathYs), Math.max(...pathYs));
+        }
+        pathYs = [];
+      }
+    }
+
+    const bandFillPct = occupied.reduce((sum, v) => sum + v, 0);
+    const bottomFillPct = Math.min(100, Math.round((maxDist / usableH) * 100));
+    pages.push({
+      pageNumber: i + 1,
+      isCover,
+      bottomFillPct,
+      bandFillPct,
+      occupancyPct: bottomFillPct,
+    });
+  }
+
+  const contentPages = pages.filter((p) => !p.isCover);
+  const underfilledPages = contentPages.filter((p) => p.occupancyPct < targetPct);
+  const minContentOccupancyPct = contentPages.length
+    ? Math.min(...contentPages.map((p) => p.occupancyPct))
+    : 0;
+  const lastContentOccupancyPct = contentPages.length
+    ? contentPages[contentPages.length - 1].occupancyPct
+    : 0;
+
+  return {
+    pageCount: pages.length,
+    coverExcluded: pages.length > 1,
+    targetOccupancyPct: targetPct,
+    densityProfile,
+    pages,
+    contentPages,
+    underfilledPages,
+    minContentOccupancyPct,
+    lastContentOccupancyPct,
+    allContentPagesFilled80:
+      contentPages.length > 0 && underfilledPages.length === 0 && lastContentOccupancyPct >= targetPct,
+  };
+}
+
+const DENSITY_PROFILES = {
+  standard: {
+    pageMargin: '22mm 16mm 22mm 16mm',
+    bodySizeOverride: null,
+    bodyMin: 9,
+    h1Max: 28,
+    lineHeightOverride: null,
+    sectionMarginBottom: '22px',
+    headingMarginBottom: '10px',
+    pMarginBottom: '9px',
+    ulMargin: '6px 0 12px 0',
+    liMarginBottom: '5px',
+    calloutPadding: '11px 14px',
+    calloutMargin: '12px 0',
+    figureMargin: '14px 0 16px 0',
+    figurePadding: '12px',
+    figureMaxSvgHeight: '230px',
+    figureMaxImgHeight: '220px',
+    tableMargin: '12px 0 16px 0',
+    tableFontSize: '9.2pt',
+    cellPaddingTh: '7px 9px',
+    cellPaddingTd: '6px 9px',
+    codePadding: '12px 14px',
+    codeMargin: '12px 0',
+    codeFontSize: '8.8pt',
+    tocInlinePadding: '14px 18px',
+    tocInlineMarginBottom: '20px',
+    tocItemPadding: '4px 6px',
+    tocItemFontSize: '9.5pt',
+    useDedicatedToc: true,
+  },
+  comfortable: {
+    pageMargin: '19mm 15mm 19mm 15mm',
+    bodySizeOverride: 10,
+    bodyMin: 9,
+    h1Max: 15.5,
+    lineHeightOverride: 1.44,
+    sectionMarginBottom: '17px',
+    headingMarginBottom: '8px',
+    pMarginBottom: '7.5px',
+    ulMargin: '5px 0 10px 0',
+    liMarginBottom: '4px',
+    calloutPadding: '9px 12px',
+    calloutMargin: '10px 0',
+    figureMargin: '12px 0 12px 0',
+    figurePadding: '10px',
+    figureMaxSvgHeight: '215px',
+    figureMaxImgHeight: '200px',
+    tableMargin: '10px 0 12px 0',
+    tableFontSize: '9pt',
+    cellPaddingTh: '6px 8px',
+    cellPaddingTd: '5px 8px',
+    codePadding: '10px 12px',
+    codeMargin: '10px 0',
+    codeFontSize: '8.6pt',
+    tocInlinePadding: '12px 16px',
+    tocInlineMarginBottom: '16px',
+    tocItemPadding: '3.5px 5px',
+    tocItemFontSize: '9.2pt',
+    useDedicatedToc: false,
+  },
+  balanced: {
+    pageMargin: '16mm 14mm 16mm 14mm',
+    bodySizeOverride: 9.75,
+    bodyMin: 9,
+    h1Max: 15,
+    lineHeightOverride: 1.38,
+    sectionMarginBottom: '14px',
+    headingMarginBottom: '7px',
+    pMarginBottom: '6px',
+    ulMargin: '4px 0 8px 0',
+    liMarginBottom: '3.5px',
+    calloutPadding: '8px 11px',
+    calloutMargin: '8px 0',
+    figureMargin: '10px 0 10px 0',
+    figurePadding: '9px',
+    figureMaxSvgHeight: '260px',
+    figureMaxImgHeight: '205px',
+    tableMargin: '8px 0 10px 0',
+    tableFontSize: '8.8pt',
+    cellPaddingTh: '5px 7px',
+    cellPaddingTd: '4.5px 7px',
+    codePadding: '9px 11px',
+    codeMargin: '8px 0',
+    codeFontSize: '8.4pt',
+    tocInlinePadding: '10px 14px',
+    tocInlineMarginBottom: '14px',
+    tocItemPadding: '3px 5px',
+    tocItemFontSize: '9pt',
+    useDedicatedToc: false,
+  },
+  tight: {
+    pageMargin: '12mm 12mm 12mm 12mm',
+    bodySizeOverride: 9,
+    bodyMin: 9,
+    h1Max: 13.5,
+    lineHeightOverride: 1.28,
+    sectionMarginBottom: '9px',
+    headingMarginBottom: '5px',
+    pMarginBottom: '4.5px',
+    ulMargin: '3px 0 6px 0',
+    liMarginBottom: '2.5px',
+    calloutPadding: '6px 9px',
+    calloutMargin: '6px 0',
+    figureMargin: '7px 0 7px 0',
+    figurePadding: '7px',
+    figureMaxSvgHeight: '200px',
+    figureMaxImgHeight: '165px',
+    tableMargin: '6px 0 8px 0',
+    tableFontSize: '8.5pt',
+    cellPaddingTh: '4px 6px',
+    cellPaddingTd: '3.5px 6px',
+    codePadding: '7px 9px',
+    codeMargin: '6px 0',
+    codeFontSize: '8pt',
+    tocInlinePadding: '8px 12px',
+    tocInlineMarginBottom: '10px',
+    tocItemPadding: '2px 4px',
+    tocItemFontSize: '8.5pt',
+    useDedicatedToc: false,
+  },
+};
+
+export function resolveDensityProfile(densityName = 'standard') {
+  const key = String(densityName || 'standard').toLowerCase();
+  return Object.prototype.hasOwnProperty.call(DENSITY_PROFILES, key) ? key : 'standard';
+}
+
+function buildLayoutCss(layoutSystem, rawPalette, rawTypography, densityName = 'standard') {
+  const densityKey = resolveDensityProfile(densityName);
+  const d = DENSITY_PROFILES[densityKey];
   const palette = {
     primary: sanitizeCssColor(rawPalette?.primary, '#1E3A8A'),
     secondary: sanitizeCssColor(rawPalette?.secondary, '#3B82F6'),
@@ -206,19 +587,33 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
     muted: sanitizeCssColor(rawPalette?.muted, '#475569'),
     calloutBg: sanitizeCssColor(rawPalette?.calloutBg, '#EFF6FF'),
   };
+  const baseBodySize = sanitizeCssNumber(rawTypography?.bodySize, 10.5, 9, 16);
+  const effectiveBodySize = d.bodySizeOverride
+    ? Math.max(d.bodyMin, Math.min(baseBodySize, d.bodySizeOverride))
+    : baseBodySize;
+  const baseH1Size = sanitizeCssNumber(rawTypography?.h1Size, 16, 12, 28);
+  const effectiveH1Size = Math.min(d.h1Max, baseH1Size);
+  const baseLineHeight = sanitizeCssNumber(rawTypography?.lineHeight, 1.5, 1.1, 2.2);
+  const effectiveLineHeight = d.lineHeightOverride
+    ? Math.min(baseLineHeight, d.lineHeightOverride)
+    : baseLineHeight;
+
   const typography = {
     headingFont: sanitizeFontFamily(rawTypography?.headingFont, "'Inter', sans-serif"),
     bodyFont: sanitizeFontFamily(rawTypography?.bodyFont, "'Inter', sans-serif"),
     monoFont: sanitizeFontFamily(rawTypography?.monoFont, "'JetBrains Mono', ui-monospace, monospace"),
-    h1Size: sanitizeCssNumber(rawTypography?.h1Size, 16, 12, 28),
-    bodySize: sanitizeCssNumber(rawTypography?.bodySize, 10.5, 8, 16),
-    lineHeight: sanitizeCssNumber(rawTypography?.lineHeight, 1.5, 1.1, 2.2),
+    h1Size: effectiveH1Size,
+    bodySize: effectiveBodySize,
+    lineHeight: effectiveLineHeight,
   };
+  const figureSvgMaxHeightRule = d.figureMaxSvgHeight
+    ? `max-height: ${d.figureMaxSvgHeight}; width: auto; max-width: 100%; margin: 0 auto;`
+    : `width: 100%; height: auto;`;
   const common = `
     * { box-sizing: border-box; }
     @page {
       size: A4;
-      margin: 22mm 16mm 22mm 16mm;
+      margin: ${d.pageMargin};
     }
     @page :first {
       margin: 0;
@@ -242,9 +637,25 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
       page-break-after: always;
       display: flex;
       flex-direction: column;
-      justify-content: space-between;
+      justify-content: center;
+      gap: 22px;
       position: relative;
       overflow: hidden;
+    }
+    .cover-divider {
+      width: 56px;
+      height: 3.5px;
+      border-radius: 2px;
+      background: ${palette.accent};
+      margin: 0;
+    }
+    .cover-summary-card {
+      background: ${palette.surface};
+      border: 1px solid ${palette.border};
+      border-left: 5px solid ${palette.primary};
+      border-radius: 10px;
+      padding: 16px 20px;
+      color: ${palette.text};
     }
     .toc-page {
       page-break-after: always;
@@ -254,8 +665,8 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
       background: ${palette.surface};
       border: 1px solid ${palette.border};
       border-radius: 10px;
-      padding: 14px 18px;
-      margin-bottom: 20px;
+      padding: ${d.tocInlinePadding};
+      margin-bottom: ${d.tocInlineMarginBottom};
       break-inside: avoid;
       page-break-inside: avoid;
     }
@@ -289,46 +700,60 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
       border: 1px solid ${palette.border};
     }
     .section-block {
-      margin-bottom: 22px;
+      margin-bottom: ${d.sectionMarginBottom};
+    }
+    main > .section-block:last-child {
+      margin-bottom: 0;
+    }
+    .section-head {
+      break-inside: avoid;
+      page-break-inside: avoid;
+      break-after: avoid;
+      page-break-after: avoid;
     }
     .section-heading {
       font-family: ${typography.headingFont};
       font-size: ${typography.h1Size}pt;
       color: ${palette.primary};
-      margin: 0 0 10px 0;
+      margin: 0 0 ${d.headingMarginBottom} 0;
       break-after: avoid;
       page-break-after: avoid;
     }
     .section-summary {
-      font-size: 10pt;
+      font-size: ${Math.max(8.5, typography.bodySize - 0.5)}pt;
       color: ${palette.muted};
       font-style: italic;
-      margin: 0 0 10px 0;
+      margin: 0 0 ${d.headingMarginBottom} 0;
+      break-inside: avoid;
+      page-break-inside: avoid;
       break-after: avoid;
+      page-break-after: avoid;
     }
     p {
-      margin: 0 0 9px 0;
+      margin: 0 0 ${d.pMarginBottom} 0;
       text-align: left;
+      orphans: 2;
+      widows: 2;
     }
     ul.bullet-list {
-      margin: 6px 0 12px 0;
+      margin: ${d.ulMargin};
       padding-left: 20px;
     }
     ul.bullet-list li {
-      margin-bottom: 5px;
+      margin-bottom: ${d.liMarginBottom};
     }
     .callout-box {
       background: ${palette.calloutBg};
       border-left: 4px solid ${palette.accent};
       border-radius: 6px;
-      padding: 11px 14px;
-      margin: 12px 0;
+      padding: ${d.calloutPadding};
+      margin: ${d.calloutMargin};
       break-inside: avoid;
       page-break-inside: avoid;
     }
     .callout-title {
       font-weight: 700;
-      font-size: 10pt;
+      font-size: ${Math.max(9, typography.bodySize - 0.5)}pt;
       color: ${palette.primary};
       margin-bottom: 4px;
     }
@@ -336,11 +761,11 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
       background: #0F172A;
       color: #E2E8F0;
       border-radius: 8px;
-      padding: 12px 14px;
-      margin: 12px 0;
+      padding: ${d.codePadding};
+      margin: ${d.codeMargin};
       font-family: ${typography.monoFont};
-      font-size: 8.8pt;
-      line-height: 1.45;
+      font-size: ${d.codeFontSize};
+      line-height: 1.4;
       overflow-x: auto;
       white-space: pre-wrap;
       word-break: break-word;
@@ -356,8 +781,8 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
       letter-spacing: 0.04em;
     }
     .figure-card {
-      margin: 14px 0 16px 0;
-      padding: 12px;
+      margin: ${d.figureMargin};
+      padding: ${d.figurePadding};
       background: ${palette.surface};
       border: 1px solid ${palette.border};
       border-radius: 10px;
@@ -365,30 +790,39 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
       page-break-inside: avoid;
     }
     .figure-svg svg {
-      width: 100%;
-      height: auto;
+      ${figureSvgMaxHeightRule}
       display: block;
     }
+    .figure-image {
+      display: block;
+      max-width: 100%;
+      width: auto;
+      max-height: ${d.figureMaxImgHeight || '235px'};
+      height: auto;
+      object-fit: contain;
+      margin: 0 auto;
+      border-radius: 6px;
+    }
     .figure-caption {
-      margin-top: 8px;
-      font-size: 9.5pt;
+      margin-top: 6px;
+      font-size: 9pt;
       font-weight: 700;
       color: ${palette.primary};
     }
     .figure-explanation {
-      margin-top: 4px;
-      font-size: 9pt;
+      margin-top: 3px;
+      font-size: 8.5pt;
       color: ${palette.muted};
-      line-height: 1.45;
+      line-height: 1.4;
     }
     .table-wrap {
-      margin: 12px 0 16px 0;
+      margin: ${d.tableMargin};
     }
     .table-title {
       font-weight: 700;
-      font-size: 10.5pt;
+      font-size: ${Math.max(9, typography.bodySize)}pt;
       color: ${palette.primary};
-      margin-bottom: 6px;
+      margin-bottom: 5px;
       break-after: avoid;
       page-break-after: avoid;
     }
@@ -396,7 +830,7 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
       width: 100%;
       table-layout: fixed;
       border-collapse: collapse;
-      font-size: 9.2pt;
+      font-size: ${d.tableFontSize};
     }
     thead {
       display: table-header-group;
@@ -409,12 +843,12 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
       background: ${palette.primary};
       color: #FFFFFF;
       text-align: left;
-      padding: 7px 9px;
+      padding: ${d.cellPaddingTh};
       font-weight: 600;
       overflow-wrap: anywhere;
     }
     td {
-      padding: 6px 9px;
+      padding: ${d.cellPaddingTd};
       border-bottom: 1px solid ${palette.border};
       vertical-align: top;
       overflow-wrap: anywhere;
@@ -430,6 +864,7 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
       .cover-page {
         background: linear-gradient(160deg, ${palette.primary} 0%, #0F172A 62%, ${palette.surface} 62.2%, #FFFFFF 100%);
         padding: 26mm 20mm;
+        justify-content: space-between;
       }
       .cover-top { color: #FFFFFF; max-width: 145mm; }
       .cover-kicker { text-transform: uppercase; letter-spacing: 0.14em; font-size: 9pt; color: #FCD34D; font-weight: 700; margin-bottom: 10px; }
@@ -453,7 +888,7 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
       .cover-kicker { font-family: ${typography.monoFont}; font-size: 9.5pt; color: #38BDF8; letter-spacing: 0.08em; margin-bottom: 12px; }
       .cover-title { font-size: 26pt; font-weight: 800; line-height: 1.2; margin: 0 0 12px 0; color: #FFFFFF; }
       .cover-subtitle { font-size: 11.5pt; color: #CBD5E1; margin: 0; }
-      .cover-summary-card { background: rgba(255,255,255,0.06); border: 1px solid rgba(148,163,184,0.25); border-radius: 10px; padding: 16px; color: #E2E8F0; }
+      .cover-summary-card { background: rgba(255,255,255,0.06); border: 1px solid rgba(148,163,184,0.25); border-left: 4px solid #38BDF8; border-radius: 10px; padding: 16px; color: #E2E8F0; }
       .section-heading { border-left: 4px solid ${palette.secondary}; padding-left: 10px; }
     `;
   }
@@ -461,16 +896,16 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
   if (layoutSystem === 'roadmap-visual') {
     return `${common}
       .cover-page {
-        background: linear-gradient(135deg, ${palette.primary} 0%, ${palette.secondary} 100%);
-        color: #FFFFFF;
+        background: #FFFFFF;
         padding: 24mm 20mm;
+        border-top: 14px solid ${palette.primary};
+        border-bottom: 8px solid ${palette.accent};
       }
-      .cover-kicker { display: inline-block; background: rgba(255,255,255,0.18); padding: 4px 12px; border-radius: 999px; font-size: 9pt; font-weight: 700; letter-spacing: 0.06em; margin-bottom: 14px; }
-      .cover-title { font-size: 27pt; font-weight: 800; line-height: 1.18; margin: 0 0 12px 0; }
-      .cover-subtitle { font-size: 12pt; opacity: 0.92; margin: 0; }
-      .cover-summary-card { background: rgba(255,255,255,0.96); color: ${palette.text}; border-radius: 12px; padding: 18px; }
-      .section-heading { display: flex; align-items: center; gap: 8px; }
-      .section-num-pill { background: ${palette.primary}; color: #FFFFFF; font-size: 9pt; padding: 2px 9px; border-radius: 999px; }
+      .cover-kicker { color: ${palette.accent}; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; font-size: 9.5pt; margin-bottom: 10px; }
+      .cover-title { font-family: Georgia, serif; font-size: 27pt; font-weight: 700; color: ${palette.primary}; line-height: 1.18; margin: 0 0 10px 0; }
+      .cover-subtitle { font-size: 11.5pt; color: ${palette.secondary}; margin: 0; }
+      .section-heading { font-family: Georgia, serif; border-bottom: 1.5px solid ${palette.border}; padding-bottom: 5px; }
+      .section-num-pill { display: none; }
     `;
   }
 
@@ -478,15 +913,15 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
     return `${common}
       .cover-page {
         background: #FFFFFF;
-        padding: 22mm 20mm;
+        padding: 24mm 20mm;
         border-top: 14px solid ${palette.primary};
         border-bottom: 8px solid ${palette.accent};
       }
       .cover-kicker { color: ${palette.accent}; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; font-size: 9.5pt; margin-bottom: 10px; }
       .cover-title { font-family: ${typography.headingFont}; font-size: 27pt; color: ${palette.primary}; line-height: 1.18; margin: 0 0 10px 0; }
-      .cover-subtitle { font-size: 12pt; color: ${palette.muted}; margin: 0; }
-      .cover-summary-card { background: ${palette.surface}; border: 1px solid ${palette.border}; border-left: 5px solid ${palette.primary}; border-radius: 8px; padding: 16px; }
-      .section-heading { border-bottom: 2px solid ${palette.border}; padding-bottom: 5px; }
+      .cover-subtitle { font-size: 11.5pt; color: ${palette.muted}; margin: 0; }
+      .cover-summary-card { background: ${palette.surface}; border: 1px solid ${palette.border}; border-left: 5px solid ${palette.primary}; border-radius: 10px; padding: 16px 20px; }
+      .section-heading { font-family: Georgia, serif; border-bottom: 1.5px solid ${palette.border}; padding-bottom: 5px; }
     `;
   }
 
@@ -494,14 +929,16 @@ function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
   return `${common}
     .cover-page {
       background: ${palette.surface};
-      padding: 22mm 20mm;
-      border-top: 16px solid ${palette.primary};
+      padding: 24mm 20mm;
+      border-top: 14px solid ${palette.primary};
+      border-bottom: 8px solid ${palette.accent};
     }
-    .cover-kicker { display: inline-block; background: ${palette.primary}; color: #FFFFFF; padding: 4px 12px; border-radius: 6px; font-size: 9pt; font-weight: 700; margin-bottom: 12px; }
-    .cover-title { font-size: 26pt; font-weight: 800; color: ${palette.primary}; line-height: 1.2; margin: 0 0 10px 0; }
-    .cover-subtitle { font-size: 12pt; color: ${palette.secondary}; font-weight: 600; margin: 0; }
-    .cover-summary-card { background: #FFFFFF; border: 1.5px solid ${palette.border}; border-radius: 12px; padding: 18px; }
-    .section-num-pill { background: ${palette.secondary}; color: #FFFFFF; font-size: 9pt; padding: 2px 8px; border-radius: 5px; margin-right: 6px; }
+    .cover-kicker { display: inline-block; background: ${palette.primary}; color: #FFFFFF; padding: 4px 12px; border-radius: 6px; font-size: 9pt; font-weight: 700; margin-bottom: 12px; text-transform: uppercase; letter-spacing: 0.08em; }
+    .cover-title { font-family: Georgia, serif; font-size: 26pt; font-weight: 700; color: ${palette.primary}; line-height: 1.2; margin: 0 0 10px 0; }
+    .cover-subtitle { font-size: 11.5pt; color: ${palette.secondary}; font-weight: 500; margin: 0; }
+    .cover-summary-card { background: #FFFFFF; border: 1.5px solid ${palette.border}; border-left: 5px solid ${palette.primary}; border-radius: 10px; padding: 16px 20px; }
+    .section-heading { font-family: Georgia, serif; border-bottom: 1.5px solid ${palette.border}; padding-bottom: 5px; }
+    .section-num-pill { display: none; }
   `;
 }
 
@@ -513,7 +950,17 @@ export async function buildDocumentHtml(docData, options = {}) {
   const categoryId = docData.categoryId || 'educational_guide';
   const profile = docData.designProfile || getDesignProfile(categoryId);
   const layoutSystem = resolveLayoutSystem(categoryId);
-  const palette = profile.palette;
+  const rawPalette = profile.palette || {};
+  const palette = {
+    primary: sanitizeCssColor(rawPalette.primary, '#1E3A8A'),
+    secondary: sanitizeCssColor(rawPalette.secondary, '#475569'),
+    accent: sanitizeCssColor(rawPalette.accent, '#D97706'),
+    surface: sanitizeCssColor(rawPalette.surface, '#F8FAFC'),
+    calloutBg: sanitizeCssColor(rawPalette.calloutBg, '#EEF2FF'),
+    border: sanitizeCssColor(rawPalette.border, '#CBD5E1'),
+    text: sanitizeCssColor(rawPalette.text, '#0F172A'),
+    muted: sanitizeCssColor(rawPalette.muted, '#64748B'),
+  };
   const typography = profile.typography;
 
   let portrait = options.portrait || null;
@@ -522,9 +969,16 @@ export async function buildDocumentHtml(docData, options = {}) {
   }
 
   const sections = Array.isArray(docData.sections) ? docData.sections : [];
-  const showDedicatedTocPage = sections.length >= 8;
-  const showInlineToc = sections.length >= 3 && sections.length < 8;
   const meta = docData.metadata || {};
+  const densityProfile = resolveDensityProfile(options.densityProfile || meta.densityProfile || 'standard');
+  const densityCfg = DENSITY_PROFILES[densityProfile];
+  const maxPagesHint = Number(meta.maxPages || meta.requestedPages || 0);
+  // Avoid burning a full blank-heavy TOC page on compact documents (<= 6 pages)
+  const showDedicatedTocPage =
+    densityCfg.useDedicatedToc &&
+    sections.length >= 8 &&
+    (maxPagesHint === 0 || maxPagesHint > 6);
+  const showInlineToc = !showDedicatedTocPage && sections.length >= 3;
 
   const coverMetaLine = [
     profile.categoryName,
@@ -537,19 +991,19 @@ export async function buildDocumentHtml(docData, options = {}) {
 
   let coverBottomHtml = `
     <div class="cover-summary-card">
-      <div style="font-weight:700;font-size:10pt;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.05em;">Overview</div>
+      <div style="font-weight:700;font-size:9.5pt;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.06em;color:${palette.primary};">Overview</div>
       <div style="font-size:10.5pt;line-height:1.55;">${escapeHtml(
         docData.executiveSummary || docData.subtitle || 'Structured AI-designed document.'
       )}</div>
-      <div style="margin-top:12px;font-size:8.8pt;opacity:0.78;">${escapeHtml(coverMetaLine)}</div>
+      <div style="margin-top:12px;font-size:8.6pt;color:${palette.muted};">${escapeHtml(coverMetaLine)}</div>
     </div>
   `;
 
-  if (layoutSystem === 'editorial-biography') {
-    coverBottomHtml = portrait?.dataUri
-      ? `
+  const safePortraitDataUri = portrait?.dataUri ? sanitizeImageDataUrl(portrait.dataUri) : '';
+  if (layoutSystem === 'editorial-biography' && safePortraitDataUri) {
+    coverBottomHtml = `
       <div class="cover-portrait-row">
-        <img class="cover-portrait-img" src="${portrait.dataUri}" alt="${escapeHtml(docData.title)}" />
+        <img class="cover-portrait-img" src="${safePortraitDataUri}" alt="${escapeHtml(docData.title)}" />
         <div>
           <div style="font-weight:700;font-size:11pt;color:${palette.primary};margin-bottom:6px;">Editorial Summary</div>
           <div style="font-size:10pt;color:${palette.text};line-height:1.55;">${escapeHtml(
@@ -563,8 +1017,7 @@ export async function buildDocumentHtml(docData, options = {}) {
           <div style="margin-top:8px;font-size:8.5pt;color:${palette.secondary};font-weight:600;">${escapeHtml(coverMetaLine)}</div>
         </div>
       </div>
-    `
-      : coverBottomHtml;
+    `;
   }
 
   const isPlaceholderCell = (val) => {
@@ -627,17 +1080,39 @@ export async function buildDocumentHtml(docData, options = {}) {
            </div>`
         : '';
 
+      let imageHtml = '';
+      if (sec.image?.dataUrl) {
+        const safeDataUrl = sanitizeImageDataUrl(sec.image.dataUrl);
+        if (safeDataUrl) {
+          figureCounter += 1;
+          const cleanImgCaption =
+            stripLeadingFigureLabelHtml(sec.image.caption || sec.image.title || sec.heading) ||
+            stripLeadingSectionNumberHtml(sec.heading);
+          imageHtml = `
+          <figure class="figure-card">
+            <img class="figure-image" src="${safeDataUrl}" alt="${escapeHtml(sec.image.alt || cleanImgCaption)}" />
+            <figcaption class="figure-caption">Figure ${figureCounter}: ${escapeHtml(cleanImgCaption)}</figcaption>
+            ${
+              sec.image.explanation
+                ? `<div class="figure-explanation">${escapeHtml(sec.image.explanation)}</div>`
+                : ''
+            }
+          </figure>`;
+        }
+      }
+
       let diagramHtml = '';
       if (sec.diagram?.svg) {
         const cleanSvg = sanitizeSvgForRender(sec.diagram.svg);
         if (cleanSvg) {
           figureCounter += 1;
+          const cleanCaption =
+            stripLeadingFigureLabelHtml(sec.diagram.caption || sec.diagram.title || sec.heading) ||
+            stripLeadingSectionNumberHtml(sec.heading);
           diagramHtml = `
           <figure class="figure-card">
             <div class="figure-svg">${cleanSvg}</div>
-            <figcaption class="figure-caption">Figure ${figureCounter}: ${escapeHtml(
-              sec.diagram.caption || sec.diagram.title || sec.heading
-            )}</figcaption>
+            <figcaption class="figure-caption">Figure ${figureCounter}: ${escapeHtml(cleanCaption)}</figcaption>
             ${
               sec.diagram.explanation
                 ? `<div class="figure-explanation">${escapeHtml(sec.diagram.explanation)}</div>`
@@ -648,12 +1123,19 @@ export async function buildDocumentHtml(docData, options = {}) {
       }
 
       const tableHtml = renderTableHtml(sec.table);
+      const cleanHeading = stripLeadingSectionNumberHtml(sec.heading || `Section ${idx + 1}`);
+      const pageBreakStyle = sec.pageBreakBefore
+        ? ' style="break-before: page; page-break-before: always;"'
+        : '';
 
       return `
-        <section class="section-block">
-          <h2 class="section-heading">${numPill}<span>${escapeHtml(sec.heading || `Section ${idx + 1}`)}</span></h2>
-          ${sec.summary ? `<p class="section-summary">${escapeHtml(sec.summary)}</p>` : ''}
+        <section class="section-block"${pageBreakStyle}>
+          <div class="section-head">
+            <h2 class="section-heading">${numPill}<span>${escapeHtml(cleanHeading)}</span></h2>
+            ${sec.summary ? `<p class="section-summary">${escapeHtml(sec.summary)}</p>` : ''}
+          </div>
           ${parasHtml}
+          ${imageHtml}
           ${diagramHtml}
           ${bulletsHtml}
           ${codeHtml}
@@ -676,8 +1158,8 @@ export async function buildDocumentHtml(docData, options = {}) {
            ${sections
              .map(
                (s, idx) => `<li class="toc-item">
-                 <span><strong>${idx + 1}.</strong> ${escapeHtml(s.heading)}</span>
-                 ${s.diagram ? `<span class="toc-badge">${escapeHtml(s.diagram.type)}</span>` : ''}
+                 <span><strong>${idx + 1}.</strong> ${escapeHtml(stripLeadingSectionNumberHtml(s.heading))}</span>
+                 ${s.image ? `<span class="toc-badge">illustration</span>` : s.diagram ? `<span class="toc-badge">${escapeHtml(s.diagram.type)}</span>` : ''}
                </li>`
              )
              .join('')}
@@ -689,9 +1171,9 @@ export async function buildDocumentHtml(docData, options = {}) {
            <ul class="toc-list">
              ${sections
                .map(
-                 (s, idx) => `<li class="toc-item" style="padding:4px 6px;font-size:9.5pt;">
-                   <span><strong>${idx + 1}.</strong> ${escapeHtml(s.heading)}</span>
-                   ${s.diagram ? `<span class="toc-badge">${escapeHtml(s.diagram.type)}</span>` : ''}
+                 (s, idx) => `<li class="toc-item" style="padding:${densityCfg.tocItemPadding};font-size:${densityCfg.tocItemFontSize};">
+                   <span><strong>${idx + 1}.</strong> ${escapeHtml(stripLeadingSectionNumberHtml(s.heading))}</span>
+                   ${s.image ? `<span class="toc-badge">illustration</span>` : s.diagram ? `<span class="toc-badge">${escapeHtml(s.diagram.type)}</span>` : ''}
                  </li>`
                )
                .join('')}
@@ -699,7 +1181,7 @@ export async function buildDocumentHtml(docData, options = {}) {
          </div>`
       : '';
 
-  const css = buildLayoutCss(layoutSystem, palette, typography);
+  const css = buildLayoutCss(layoutSystem, palette, typography, densityProfile);
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -714,6 +1196,7 @@ export async function buildDocumentHtml(docData, options = {}) {
       <div class="cover-kicker">${escapeHtml(profile.categoryName)}</div>
       <h1 class="cover-title">${escapeHtml(docData.title || 'Untitled Document')}</h1>
       ${docData.subtitle ? `<p class="cover-subtitle">${escapeHtml(docData.subtitle)}</p>` : ''}
+      <div class="cover-divider" style="margin-top:18px;"></div>
     </div>
     ${coverBottomHtml}
   </div>

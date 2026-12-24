@@ -697,3 +697,668 @@ test('syncConnectionRows records exact scanned-PDF error without calling Gemini 
     clearServiceAccountTokenCache();
   }
 });
+
+test('syncConnectionRows retries Drive 404 on manual sync only and reuses candidate ID without duplicates', async () => {
+  clearServiceAccountTokenCache();
+  const db = createTestDb();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gnanesh-drive404-retry-'));
+  try {
+    const job = await createShortlistJob(
+      'admin_1',
+      { title: 'Frontend Developer', description: 'React and TypeScript' },
+      db
+    );
+    const sheetUrl = 'https://docs.google.com/spreadsheets/d/1Drive404RetrySheet1234567890abcd/edit';
+    let driveAccessible = false;
+
+    const mockFetch = async (url) => {
+      if (url.includes('oauth2.googleapis.com/token')) {
+        return makeJsonResponse({ access_token: 'mock-retry-token', expires_in: 3600 });
+      }
+      if (url.includes('sheets.googleapis.com/v4/spreadsheets/') && url.includes('fields=')) {
+        return makeJsonResponse({
+          properties: { title: 'Drive 404 Retry Sheet' },
+          sheets: [{ properties: { title: 'Form responses 1', sheetId: 0 } }],
+        });
+      }
+      if (url.includes('/values/')) {
+        return makeJsonResponse({
+          values: [
+            ['Timestamp', 'Full Name', 'Email Address', 'Position Applied', 'Upload your Resume'],
+            ['2026-12-21T06:00:00Z', 'Retry Candidate', 'retry@example.com', 'Frontend Developer', 'https://drive.google.com/open?id=1RetryDriveFile12345'],
+          ],
+        });
+      }
+      if (url.includes('drive/v3/files/1RetryDriveFile12345')) {
+        if (!driveAccessible) {
+          return makeJsonResponse({ error: { message: 'File not found' } }, 404);
+        }
+        if (url.includes('fields=')) {
+          return makeJsonResponse({ name: 'retry.pdf', mimeType: 'application/pdf', size: '1024' });
+        }
+        if (url.includes('alt=media')) {
+          const buf = makePdfBuffer('React TypeScript Resume');
+          return {
+            ok: true,
+            status: 200,
+            async arrayBuffer() {
+              return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+            },
+          };
+        }
+      }
+      return makeJsonResponse({ error: { message: 'Unexpected' } }, 404);
+    };
+
+    const conn = await verifyAndConnectSheet(
+      'admin_1',
+      { jobId: job.id, spreadsheetUrl: sheetUrl },
+      { dbClient: db, env: TEST_ENV, fetchImpl: mockFetch }
+    );
+
+    const mockParse = async () => ({
+      extractedText: 'Experienced React and TypeScript engineer with 3 years experience.',
+      metadata: { isScannedPdf: false, pageCount: 1, charCount: 64 },
+    });
+    const mockAnalyze = async ({ resumeText }) => {
+      assert.ok(resumeText.length > 0, 'Gemini must never receive empty resumeText');
+      return {
+        fullName: 'Retry Candidate',
+        email: 'retry@example.com',
+        phone: null,
+        experienceLabel: '3 years',
+        matchScore: 86,
+        scoreBreakdown: { skillMatch: 35, experience: 20, projects: 16, education: 15 },
+        matchedSkills: ['React', 'TypeScript'],
+        partialSkills: [],
+        missingSkills: [],
+        keyStrengths: ['Strong frontend background'],
+        missingEvidence: [],
+        educationSummary: 'B.Tech CS',
+        aiSummary: 'Great fit',
+        analysisModel: 'gemini-2.5-flash',
+        recommendedStatus: 'shortlisted',
+      };
+    };
+
+    // 1. Initial sync fails with Drive 404
+    const s1 = await syncConnectionRows('admin_1', conn.connection.id, {
+      triggerType: 'initial',
+      centralized: true,
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetch,
+      storageRoot: tmpDir,
+      parseDocImpl: mockParse,
+      analyzeImpl: mockAnalyze,
+    });
+    assert.equal(s1.failedCount, 1);
+    assert.equal(s1.importedCount, 0);
+
+    const afterFail = await listShortlistCandidates('admin_1', { includeGoogleForm: true }, db);
+    assert.equal(afterFail.candidates.length, 1);
+    const originalId = afterFail.candidates[0].id;
+    assert.equal(afterFail.candidates[0].status, 'failed');
+
+    // 2. Auto sync skips the failed Drive 404 row
+    driveAccessible = true;
+    const sAuto = await syncConnectionRows('admin_1', conn.connection.id, {
+      triggerType: 'auto',
+      centralized: true,
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetch,
+      storageRoot: tmpDir,
+      parseDocImpl: mockParse,
+      analyzeImpl: mockAnalyze,
+    });
+    assert.equal(sAuto.skippedDuplicateCount, 1);
+    assert.equal(sAuto.importedCount, 0);
+
+    // 3. Manual sync retries the failed Drive 404 row and reuses the EXACT same candidate ID
+    const sManual = await syncConnectionRows('admin_1', conn.connection.id, {
+      triggerType: 'manual',
+      centralized: true,
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetch,
+      storageRoot: tmpDir,
+      parseDocImpl: mockParse,
+      analyzeImpl: mockAnalyze,
+    });
+    assert.equal(sManual.importedCount, 1);
+    assert.equal(sManual.failedCount, 0);
+
+    const afterRetry = await listShortlistCandidates('admin_1', { includeGoogleForm: true }, db);
+    assert.equal(afterRetry.candidates.length, 1);
+    assert.equal(afterRetry.candidates[0].id, originalId);
+    assert.equal(afterRetry.candidates[0].status, 'shortlisted');
+    assert.equal(afterRetry.candidates[0].matchScore, 86);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    clearServiceAccountTokenCache();
+  }
+});
+
+test('syncConnectionRows retries transient AI failures on manual sync reusing same ID, skips scanned PDFs', async () => {
+  clearServiceAccountTokenCache();
+  const db = createTestDb();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gnanesh-ai-retry-'));
+  try {
+    const job = await createShortlistJob(
+      'admin_1',
+      { title: 'Backend Developer', description: 'Node.js and PostgreSQL' },
+      db
+    );
+    const sheetUrl = 'https://docs.google.com/spreadsheets/d/1TransientAiRetrySheet1234567890/edit';
+    const mockFetch = async (url) => {
+      if (url.includes('oauth2.googleapis.com/token')) {
+        return makeJsonResponse({ access_token: 'mock-ai-retry-token', expires_in: 3600 });
+      }
+      if (url.includes('sheets.googleapis.com/v4/spreadsheets/') && url.includes('fields=')) {
+        return makeJsonResponse({
+          properties: { title: 'AI Retry Sheet' },
+          sheets: [{ properties: { title: 'Form responses 1', sheetId: 0 } }],
+        });
+      }
+      if (url.includes('/values/')) {
+        return makeJsonResponse({
+          values: [
+            ['Timestamp', 'Full Name', 'Email Address', 'Position Applied', 'Upload your Resume'],
+            ['2026-12-21T07:00:00Z', 'AI Retry Candidate', 'airetry@example.com', 'Backend Developer', 'https://drive.google.com/open?id=1AiRetryDriveFile1234'],
+            ['2026-12-21T07:05:00Z', 'Scanned Candidate', 'scan2@example.com', 'Backend Developer', 'https://drive.google.com/open?id=1ScannedKeepFail12345'],
+          ],
+        });
+      }
+      if (url.includes('fields=')) {
+        return makeJsonResponse({ name: 'resume.pdf', mimeType: 'application/pdf', size: '1024' });
+      }
+      if (url.includes('alt=media')) {
+        const label = url.includes('1ScannedKeepFail12345') ? 'SCANNED' : 'NODEJS_RESUME';
+        const buf = makePdfBuffer(label);
+        return {
+          ok: true,
+          status: 200,
+          async arrayBuffer() {
+            return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+          },
+        };
+      }
+      return makeJsonResponse({ error: { message: 'Unexpected' } }, 404);
+    };
+
+    const conn = await verifyAndConnectSheet(
+      'admin_1',
+      { jobId: job.id, spreadsheetUrl: sheetUrl },
+      { dbClient: db, env: TEST_ENV, fetchImpl: mockFetch }
+    );
+
+    let parseCallsForScanned = 0;
+    const mockParse = async (file) => {
+      if (file.buffer.toString('utf8').includes('SCANNED')) {
+        parseCallsForScanned += 1;
+        return { extractedText: '', metadata: { isScannedPdf: true, pageCount: 1, charCount: 0 } };
+      }
+      return {
+        extractedText: 'Backend engineer with Node.js and PostgreSQL experience.',
+        metadata: { isScannedPdf: false, pageCount: 1, charCount: 56 },
+      };
+    };
+
+    let shouldFailAi = true;
+    const mockAnalyze = async ({ resumeText }) => {
+      assert.ok(resumeText.length > 0);
+      if (shouldFailAi) {
+        const err = new Error('Gemini 503 temporary overload');
+        err.status = 503;
+        throw err;
+      }
+      return {
+        fullName: 'AI Retry Candidate',
+        email: 'airetry@example.com',
+        phone: null,
+        experienceLabel: '2 years',
+        matchScore: 81,
+        scoreBreakdown: { skillMatch: 33, experience: 18, projects: 15, education: 15 },
+        matchedSkills: ['Node.js', 'PostgreSQL'],
+        partialSkills: [],
+        missingSkills: [],
+        keyStrengths: ['Solid API skills'],
+        missingEvidence: [],
+        educationSummary: 'B.E.',
+        aiSummary: 'Good backend fit',
+        analysisModel: 'gemini-2.5-flash',
+        recommendedStatus: 'shortlisted',
+      };
+    };
+
+    const s1 = await syncConnectionRows('admin_1', conn.connection.id, {
+      triggerType: 'manual',
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetch,
+      storageRoot: tmpDir,
+      parseDocImpl: mockParse,
+      analyzeImpl: mockAnalyze,
+    });
+    assert.equal(s1.failedCount, 2);
+    assert.equal(parseCallsForScanned, 1);
+
+    const beforeRetry = await listShortlistCandidates('admin_1', { includeGoogleForm: true }, db);
+    assert.equal(beforeRetry.candidates.length, 2);
+    const aiCand = beforeRetry.candidates.find((c) => c.email === 'airetry@example.com');
+    const scanCand = beforeRetry.candidates.find((c) => c.email === 'scan2@example.com');
+    assert.ok(aiCand && scanCand);
+
+    // Retry with AI recovered: AI candidate updates in-place; scanned PDF stays skipped!
+    shouldFailAi = false;
+    const s2 = await syncConnectionRows('admin_1', conn.connection.id, {
+      triggerType: 'manual',
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetch,
+      storageRoot: tmpDir,
+      parseDocImpl: mockParse,
+      analyzeImpl: mockAnalyze,
+    });
+    assert.equal(s2.importedCount, 1);
+    assert.equal(s2.skippedDuplicateCount, 1);
+    assert.equal(s2.failedCount, 0);
+    assert.equal(parseCallsForScanned, 1, 'Scanned PDF must not be retried by manual sync');
+
+    const afterRetry = await listShortlistCandidates('admin_1', { includeGoogleForm: true }, db);
+    assert.equal(afterRetry.candidates.length, 2);
+    const updatedAi = afterRetry.candidates.find((c) => c.id === aiCand.id);
+    const untouchedScan = afterRetry.candidates.find((c) => c.id === scanCand.id);
+    assert.equal(updatedAi.status, 'shortlisted');
+    assert.equal(updatedAi.matchScore, 81);
+    assert.equal(untouchedScan.status, 'failed');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    clearServiceAccountTokenCache();
+  }
+});
+
+test('syncConnectionRows re-stores Drive PDF when existing storage path is stale/missing on manual retry', async () => {
+  clearServiceAccountTokenCache();
+  const db = createTestDb();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gnanesh-stale-path-retry-'));
+  try {
+    const job = await createShortlistJob(
+      'admin_1',
+      { title: 'Frontend Developer', description: 'React and CSS' },
+      db
+    );
+    const sheetUrl = 'https://docs.google.com/spreadsheets/d/1StalePathRetrySheet1234567890abcd/edit';
+    let driveDownloadCalls = 0;
+    const redownloadedPdf = makePdfBuffer('Fresh Drive PDF After Stale Path');
+
+    const mockFetch = async (url) => {
+      if (url.includes('oauth2.googleapis.com/token')) {
+        return makeJsonResponse({ access_token: 'mock-stale-token', expires_in: 3600 });
+      }
+      if (url.includes('sheets.googleapis.com/v4/spreadsheets/') && url.includes('fields=')) {
+        return makeJsonResponse({
+          properties: { title: 'Stale Path Sheet' },
+          sheets: [{ properties: { title: 'Form responses 1', sheetId: 0 } }],
+        });
+      }
+      if (url.includes('/values/')) {
+        return makeJsonResponse({
+          values: [
+            ['Timestamp', 'Full Name', 'Email Address', 'Position Applied', 'Upload your Resume'],
+            ['2026-12-21T08:00:00Z', 'Stale Path Cand', 'stale@example.com', 'Frontend Developer', 'https://drive.google.com/open?id=1StalePathDriveFile123'],
+          ],
+        });
+      }
+      if (url.includes('drive/v3/files/1StalePathDriveFile123')) {
+        if (url.includes('fields=')) {
+          return makeJsonResponse({ name: 'fresh_resume.pdf', mimeType: 'application/pdf', size: String(redownloadedPdf.length) });
+        }
+        if (url.includes('alt=media')) {
+          driveDownloadCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            async arrayBuffer() {
+              return redownloadedPdf.buffer.slice(redownloadedPdf.byteOffset, redownloadedPdf.byteOffset + redownloadedPdf.byteLength);
+            },
+          };
+        }
+      }
+      return makeJsonResponse({ error: { message: 'Unexpected' } }, 404);
+    };
+
+    const conn = await verifyAndConnectSheet(
+      'admin_1',
+      { jobId: job.id, spreadsheetUrl: sheetUrl },
+      { dbClient: db, env: TEST_ENV, fetchImpl: mockFetch }
+    );
+
+    const stalePath = path.join(tmpDir, 'admin_1', 'missing_old_file.pdf');
+    const sourceRowKey = `${conn.connection.spreadsheetId}:${conn.connection.worksheetName}:row:2`;
+    const nowIso = '2026-12-21T08:00:00.000Z';
+    await db.execute(
+      `INSERT INTO shortlist_candidates
+        (id, user_id, job_id, full_name, email, applied_position, resume_filename, resume_storage_path,
+         status, analysis_error, source, source_connection_id, source_row_key, applied_at, drive_file_id,
+         sheet_sync_status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'failed', ?, 'google_sheets_sync', ?, ?, ?, ?, 'synced', ?, ?)`,
+      [
+        'cand_stale_1',
+        'admin_1',
+        job.id,
+        'Stale Path Cand',
+        'stale@example.com',
+        'Frontend Developer',
+        'original_stale.pdf',
+        stalePath,
+        'Temporary Gemini timeout',
+        conn.connection.id,
+        sourceRowKey,
+        nowIso,
+        '1StalePathDriveFile123',
+        nowIso,
+        nowIso,
+      ]
+    );
+
+    const res = await syncConnectionRows('admin_1', conn.connection.id, {
+      triggerType: 'manual',
+      centralized: true,
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetch,
+      storageRoot: tmpDir,
+      parseDocImpl: async () => ({
+        extractedText: 'Frontend engineer with React and CSS experience.',
+        metadata: { isScannedPdf: false, pageCount: 1, charCount: 48 },
+      }),
+      analyzeImpl: async () => ({
+        fullName: 'Stale Path Cand',
+        email: 'stale@example.com',
+        phone: null,
+        experienceLabel: '2 years',
+        matchScore: 84,
+        scoreBreakdown: { skillMatch: 34, experience: 20, projects: 15, education: 15 },
+        matchedSkills: ['React', 'CSS'],
+        partialSkills: [],
+        missingSkills: [],
+        keyStrengths: ['Strong UI skills'],
+        missingEvidence: [],
+        educationSummary: 'B.Tech',
+        aiSummary: 'Solid fit',
+        analysisModel: 'gemini-2.5-flash',
+        recommendedStatus: 'shortlisted',
+      }),
+    });
+
+    assert.equal(res.importedCount, 1);
+    assert.equal(res.failedCount, 0);
+    assert.equal(driveDownloadCalls, 1);
+
+    const savedRow = await db.queryOne(
+      'SELECT id, user_id, status, match_score, resume_storage_path, resume_filename FROM shortlist_candidates WHERE id = ?',
+      ['cand_stale_1']
+    );
+    assert.equal(savedRow.status, 'shortlisted');
+    assert.equal(savedRow.match_score, 84);
+    assert.notEqual(savedRow.resume_storage_path, stalePath);
+    assert.equal(fs.existsSync(savedRow.resume_storage_path), true);
+    assert.deepEqual(fs.readFileSync(savedRow.resume_storage_path), redownloadedPdf);
+    assert.equal(savedRow.resume_filename, 'fresh_resume.pdf');
+
+    const total = await db.queryOne('SELECT COUNT(*) AS cnt FROM shortlist_candidates');
+    assert.equal(total.cnt, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    clearServiceAccountTokenCache();
+  }
+});
+
+test('syncConnectionRows reuses readable stored PDF without re-downloading or overwriting filename', async () => {
+  clearServiceAccountTokenCache();
+  const db = createTestDb();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gnanesh-reuse-existing-'));
+  try {
+    const job = await createShortlistJob(
+      'admin_1',
+      { title: 'Backend Developer', description: 'Node.js APIs' },
+      db
+    );
+    const sheetUrl = 'https://docs.google.com/spreadsheets/d/1ReusePdfSheet1234567890abcdefg/edit';
+    let driveDownloadCalls = 0;
+
+    const mockFetch = async (url) => {
+      if (url.includes('oauth2.googleapis.com/token')) {
+        return makeJsonResponse({ access_token: 'mock-reuse-token', expires_in: 3600 });
+      }
+      if (url.includes('sheets.googleapis.com/v4/spreadsheets/') && url.includes('fields=')) {
+        return makeJsonResponse({
+          properties: { title: 'Reuse PDF Sheet' },
+          sheets: [{ properties: { title: 'Form responses 1', sheetId: 0 } }],
+        });
+      }
+      if (url.includes('/values/')) {
+        return makeJsonResponse({
+          values: [
+            ['Timestamp', 'Full Name', 'Email Address', 'Position Applied', 'Upload your Resume'],
+            ['2026-12-21T09:00:00Z', 'Reuse Cand', 'reuse@example.com', 'Backend Developer', 'https://drive.google.com/open?id=1ReuseDriveFile123456'],
+          ],
+        });
+      }
+      if (url.includes('drive/v3/files/')) {
+        driveDownloadCalls += 1;
+        return makeJsonResponse({ error: { message: 'Should not hit Drive when stored PDF is valid' } }, 500);
+      }
+      return makeJsonResponse({ error: { message: 'Unexpected' } }, 404);
+    };
+
+    const conn = await verifyAndConnectSheet(
+      'admin_1',
+      { jobId: job.id, spreadsheetUrl: sheetUrl },
+      { dbClient: db, env: TEST_ENV, fetchImpl: mockFetch }
+    );
+
+    const existingDir = path.join(tmpDir, 'admin_1');
+    fs.mkdirSync(existingDir, { recursive: true });
+    const existingPath = path.join(existingDir, 'cand_reuse_1.pdf');
+    const existingBuf = makePdfBuffer('Pre-existing Valid PDF');
+    fs.writeFileSync(existingPath, existingBuf);
+    const fixedTime = new Date('2026-12-20T00:00:00.000Z');
+    fs.utimesSync(existingPath, fixedTime, fixedTime);
+
+    const sourceRowKey = `${conn.connection.spreadsheetId}:${conn.connection.worksheetName}:row:2`;
+    const nowIso = '2026-12-21T09:00:00.000Z';
+    await db.execute(
+      `INSERT INTO shortlist_candidates
+        (id, user_id, job_id, full_name, email, applied_position, resume_filename, resume_storage_path,
+         status, analysis_error, source, source_connection_id, source_row_key, applied_at, drive_file_id,
+         sheet_sync_status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'failed', ?, 'google_sheets_sync', ?, ?, ?, ?, 'synced', ?, ?)`,
+      [
+        'cand_reuse_1',
+        'admin_1',
+        job.id,
+        'Reuse Cand',
+        'reuse@example.com',
+        'Backend Developer',
+        'Alice_Original_CV.pdf',
+        existingPath,
+        'Gemini 503 temporary error',
+        conn.connection.id,
+        sourceRowKey,
+        nowIso,
+        '1ReuseDriveFile123456',
+        nowIso,
+        nowIso,
+      ]
+    );
+
+    const res = await syncConnectionRows('admin_1', conn.connection.id, {
+      triggerType: 'manual',
+      centralized: true,
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetch,
+      storageRoot: tmpDir,
+      parseDocImpl: async () => ({
+        extractedText: 'Backend developer with Node.js API experience.',
+        metadata: { isScannedPdf: false, pageCount: 1, charCount: 46 },
+      }),
+      analyzeImpl: async () => ({
+        fullName: 'Reuse Cand',
+        email: 'reuse@example.com',
+        phone: null,
+        experienceLabel: '3 years',
+        matchScore: 88,
+        scoreBreakdown: { skillMatch: 36, experience: 20, projects: 17, education: 15 },
+        matchedSkills: ['Node.js'],
+        partialSkills: [],
+        missingSkills: [],
+        keyStrengths: ['Strong backend experience'],
+        missingEvidence: [],
+        educationSummary: 'B.E.',
+        aiSummary: 'Strong fit',
+        analysisModel: 'gemini-2.5-flash',
+        recommendedStatus: 'shortlisted',
+      }),
+    });
+
+    assert.equal(res.importedCount, 1);
+    assert.equal(driveDownloadCalls, 0);
+    assert.equal(fs.statSync(existingPath).mtimeMs, fixedTime.getTime());
+
+    const savedRow = await db.queryOne(
+      'SELECT status, resume_storage_path, resume_filename FROM shortlist_candidates WHERE id = ?',
+      ['cand_reuse_1']
+    );
+    assert.equal(savedRow.status, 'shortlisted');
+    assert.equal(savedRow.resume_storage_path, existingPath);
+    assert.equal(savedRow.resume_filename, 'Alice_Original_CV.pdf');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    clearServiceAccountTokenCache();
+  }
+});
+
+test('syncConnectionRows does not mark candidate analyzed if re-storing downloaded PDF fails', async () => {
+  clearServiceAccountTokenCache();
+  const db = createTestDb();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gnanesh-store-fail-'));
+  try {
+    const job = await createShortlistJob(
+      'admin_1',
+      { title: 'Frontend Developer', description: 'React' },
+      db
+    );
+    const sheetUrl = 'https://docs.google.com/spreadsheets/d/1StoreFailSheet1234567890abcdef/edit';
+    const redownloadedPdf = makePdfBuffer('PDF Whose Write Will Fail');
+
+    const mockFetch = async (url) => {
+      if (url.includes('oauth2.googleapis.com/token')) {
+        return makeJsonResponse({ access_token: 'mock-fail-token', expires_in: 3600 });
+      }
+      if (url.includes('sheets.googleapis.com/v4/spreadsheets/') && url.includes('fields=')) {
+        return makeJsonResponse({
+          properties: { title: 'Store Fail Sheet' },
+          sheets: [{ properties: { title: 'Form responses 1', sheetId: 0 } }],
+        });
+      }
+      if (url.includes('/values/')) {
+        return makeJsonResponse({
+          values: [
+            ['Timestamp', 'Full Name', 'Email Address', 'Position Applied', 'Upload your Resume'],
+            ['2026-12-21T10:00:00Z', 'Store Fail Cand', 'storefail@example.com', 'Frontend Developer', 'https://drive.google.com/open?id=1StoreFailDriveFile123'],
+          ],
+        });
+      }
+      if (url.includes('drive/v3/files/1StoreFailDriveFile123')) {
+        if (url.includes('fields=')) {
+          return makeJsonResponse({ name: 'fail_write.pdf', mimeType: 'application/pdf', size: String(redownloadedPdf.length) });
+        }
+        if (url.includes('alt=media')) {
+          return {
+            ok: true,
+            status: 200,
+            async arrayBuffer() {
+              return redownloadedPdf.buffer.slice(redownloadedPdf.byteOffset, redownloadedPdf.byteOffset + redownloadedPdf.byteLength);
+            },
+          };
+        }
+      }
+      return makeJsonResponse({ error: { message: 'Unexpected' } }, 404);
+    };
+
+    const conn = await verifyAndConnectSheet(
+      'admin_1',
+      { jobId: job.id, spreadsheetUrl: sheetUrl },
+      { dbClient: db, env: TEST_ENV, fetchImpl: mockFetch }
+    );
+
+    const stalePath = path.join(tmpDir, 'nonexistent_old.pdf');
+    const sourceRowKey = `${conn.connection.spreadsheetId}:${conn.connection.worksheetName}:row:2`;
+    const nowIso = '2026-12-21T10:00:00.000Z';
+    await db.execute(
+      `INSERT INTO shortlist_candidates
+        (id, user_id, job_id, full_name, email, applied_position, resume_filename, resume_storage_path,
+         status, analysis_error, source, source_connection_id, source_row_key, applied_at, drive_file_id,
+         sheet_sync_status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'failed', ?, 'google_sheets_sync', ?, ?, ?, ?, 'synced', ?, ?)`,
+      [
+        'cand_store_fail',
+        'admin_1',
+        job.id,
+        'Store Fail Cand',
+        'storefail@example.com',
+        'Frontend Developer',
+        'old.pdf',
+        stalePath,
+        'Temporary error',
+        conn.connection.id,
+        sourceRowKey,
+        nowIso,
+        '1StoreFailDriveFile123',
+        nowIso,
+        nowIso,
+      ]
+    );
+
+    // Block storeResumePdf by making storageRoot a regular file (mkdir fails).
+    const blockingRootFile = path.join(tmpDir, 'not-a-directory');
+    fs.writeFileSync(blockingRootFile, 'blocker');
+
+    let analyzeCalled = false;
+    await assert.rejects(() =>
+      syncConnectionRows('admin_1', conn.connection.id, {
+        triggerType: 'manual',
+        centralized: true,
+        dbClient: db,
+        env: TEST_ENV,
+        fetchImpl: mockFetch,
+        storageRoot: blockingRootFile,
+        parseDocImpl: async () => {
+          analyzeCalled = true;
+          return { extractedText: 'should not parse', metadata: { isScannedPdf: false } };
+        },
+        analyzeImpl: async () => {
+          analyzeCalled = true;
+          throw new Error('Must not analyze when PDF storage write fails');
+        },
+      })
+    );
+
+    assert.equal(analyzeCalled, false);
+    const savedRow = await db.queryOne(
+      'SELECT status, match_score, resume_storage_path, analyzed_at FROM shortlist_candidates WHERE id = ?',
+      ['cand_store_fail']
+    );
+    assert.equal(savedRow.status, 'failed');
+    assert.equal(savedRow.match_score, null);
+    assert.equal(savedRow.analyzed_at, null);
+    assert.equal(savedRow.resume_storage_path, stalePath);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    clearServiceAccountTokenCache();
+  }
+});

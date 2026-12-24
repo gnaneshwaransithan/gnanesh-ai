@@ -55,6 +55,8 @@ import {
 } from '../controllers/documentController.js';
 import {
   auditWebsite,
+  getWebsiteAuditJobStatus,
+  startWebsiteAuditJob,
   assistWriting,
   compareProducts,
   listTrackedProductsHandler,
@@ -295,6 +297,8 @@ router.delete('/documents/:id', requireAuth, requireNotViewer, deleteDocument);
 
 // Protected Tools: Website Auditor, Language & Writing, Product Price Comparison
 router.post('/tools/audit-website', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), auditWebsite);
+router.post('/tools/audit-website/jobs', requireAuth, requireNotViewer, aiRateLimiter, startWebsiteAuditJob);
+router.get('/tools/audit-website/jobs/:jobId', requireAuth, requireNotViewer, getWebsiteAuditJobStatus);
 router.post('/tools/writing', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), assistWriting);
 router.post('/tools/price-compare', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), compareProducts);
 router.post('/tools/products/track', requireAuth, requireNotViewer, trackProductHandler);

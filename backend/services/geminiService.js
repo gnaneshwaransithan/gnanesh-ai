@@ -110,6 +110,42 @@ export function buildGeminiError(res, errBody, targetModel) {
 }
 
 const GEMINI_503_RETRY_DELAY_MS = 800;
+export const DEFAULT_GEMINI_TIMEOUT_MS = 45000;
+
+function createAttemptSignal(userSignal, timeoutMs) {
+  if (!(Number.isFinite(timeoutMs) && timeoutMs > 0)) {
+    return userSignal;
+  }
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!userSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([userSignal, timeoutSignal]);
+  }
+  const combined = new AbortController();
+  const cleanup = () => {
+    userSignal.removeEventListener('abort', onUserAbort);
+    timeoutSignal.removeEventListener('abort', onTimeoutAbort);
+  };
+  const onUserAbort = () => {
+    cleanup();
+    combined.abort(userSignal.reason);
+  };
+  const onTimeoutAbort = () => {
+    cleanup();
+    combined.abort(timeoutSignal.reason);
+  };
+  if (userSignal.aborted) {
+    combined.abort(userSignal.reason);
+    return combined.signal;
+  }
+  if (timeoutSignal.aborted) {
+    combined.abort(timeoutSignal.reason);
+    return combined.signal;
+  }
+  userSignal.addEventListener('abort', onUserAbort, { once: true });
+  timeoutSignal.addEventListener('abort', onTimeoutAbort, { once: true });
+  return combined.signal;
+}
 
 function sleepWithAbort(ms, signal) {
   if (signal?.aborted) {
@@ -132,17 +168,21 @@ async function fetchGeminiWithSingle503Retry(
   url,
   fetchInit,
   signal,
-  retryDelayMs = GEMINI_503_RETRY_DELAY_MS
+  retryDelayMs = GEMINI_503_RETRY_DELAY_MS,
+  timeoutMs = null
 ) {
-  const res = await fetch(url, { ...fetchInit, signal });
+  const attempt1Signal = createAttemptSignal(signal, timeoutMs);
+  const res = await fetch(url, { ...fetchInit, signal: attempt1Signal });
   if (res.status !== 503) {
     return res;
   }
 
-  // Drain/cancel first 503 body before waiting to retry once
+  // Drain/cancel first 503 body before waiting to retry once (wait respects only user signal)
   await res.body?.cancel?.().catch(() => {});
   await sleepWithAbort(retryDelayMs, signal);
-  return fetch(url, { ...fetchInit, signal });
+  // Fresh independent timeout signal for the retry attempt
+  const attempt2Signal = createAttemptSignal(signal, timeoutMs);
+  return fetch(url, { ...fetchInit, signal: attempt2Signal });
 }
 
 /**
@@ -251,16 +291,27 @@ export async function completeGeminiChat({
   messages,
   temperature = 0.2,
   maxTokens = 2048,
+  jsonMode = false,
+  onMeta = null,
   signal,
   retryDelayMs = GEMINI_503_RETRY_DELAY_MS,
+  timeoutMs = DEFAULT_GEMINI_TIMEOUT_MS,
 }) {
   const apiKey = getApiKeyOrThrow();
   const targetModel = (model && model.startsWith('gemini') ? model : GEMINI_MODEL).trim();
   const { systemInstruction, contents } = formatMessagesForGemini(messages);
+  const effectiveTimeoutMs =
+    Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? Number(timeoutMs)
+      : DEFAULT_GEMINI_TIMEOUT_MS;
+
+  const generationConfig = {
+    temperature,
+    maxOutputTokens: maxTokens,
+    ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
+  };
 
   const url = `${GEMINI_API_BASE}/${encodeURIComponent(targetModel)}:generateContent`;
-  const timeoutSignal = AbortSignal.timeout(45000);
-  const effectiveSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   const res = await fetchGeminiWithSingle503Retry(
     url,
     {
@@ -272,14 +323,12 @@ export async function completeGeminiChat({
       body: JSON.stringify({
         ...(systemInstruction ? { systemInstruction } : {}),
         contents,
-        generationConfig: {
-          temperature,
-          maxOutputTokens: maxTokens,
-        },
+        generationConfig,
       }),
     },
-    effectiveSignal,
-    retryDelayMs
+    signal,
+    retryDelayMs,
+    effectiveTimeoutMs
   );
 
   if (!res.ok) {
@@ -288,6 +337,21 @@ export async function completeGeminiChat({
   }
 
   const data = await res.json();
-  const parts = data.candidates?.[0]?.content?.parts || [];
+  const candidate = data.candidates?.[0];
+  if (typeof onMeta === 'function') {
+    const usage = data.usageMetadata || null;
+    onMeta({
+      finishReason: candidate?.finishReason || null,
+      usageMetadata: usage
+        ? {
+            promptTokenCount: usage.promptTokenCount ?? null,
+            candidatesTokenCount: usage.candidatesTokenCount ?? null,
+            thoughtsTokenCount: usage.thoughtsTokenCount ?? null,
+            totalTokenCount: usage.totalTokenCount ?? null,
+          }
+        : null,
+    });
+  }
+  const parts = candidate?.content?.parts || [];
   return parts.map((p) => p.text || '').join('');
 }

@@ -16,6 +16,10 @@ import {
   startGoogleSheetAutoSync,
   stopGoogleSheetAutoSync,
 } from './services/googleSheetSyncService.js';
+import {
+  startPriceTrackerScheduler,
+  stopPriceTrackerScheduler,
+} from './services/productComparisonService.js';
 import { getHealth } from './controllers/healthController.js';
 import { apiRateLimiter, getEffectiveJwtSecret } from './middleware/auth.js';
 import { isOriginAllowed, requireCsrf } from './middleware/csrf.js';
@@ -83,6 +87,14 @@ async function startServer() {
   getEffectiveJwtSecret();
   const storageInfo = assertProductionStorageConfigured();
   console.log(`[Storage] Active provider: ${storageInfo.provider} (persistent=${storageInfo.persistent})`);
+  if (!db.isPostgres && process.env.ALLOW_TEST_SQLITE !== '1') {
+    throw new Error(
+      '[Gnanesh AI] FATAL: PostgreSQL DATABASE_URL is required to start the server. ' +
+        'Refusing to fall back to SQLite (or any remote database). ' +
+        'For local development, run with PGSSLMODE=disable and DATABASE_URL pointing to your local gnanesh_ai_local database ' +
+        '(for example: env -u ALLOW_TEST_SQLITE PGSSLMODE=disable DATABASE_URL="postgresql://<local-user>@127.0.0.1:5432/gnanesh_ai_local" npm --prefix backend run dev).'
+    );
+  }
   await initDatabase();
   console.log(
     `[Database] Connected (provider=${db.isPostgres ? 'postgresql' : 'sqlite'}, target=${getDatabaseTargetCategory()})`
@@ -97,6 +109,7 @@ async function startServer() {
       console.log(`Gnanesh AI backend listening on http://0.0.0.0:${PORT} (provider=${provider})`);
       startReminderScheduler(30000);
       startGoogleSheetAutoSync(5 * 60 * 1000);
+      startPriceTrackerScheduler(6 * 60 * 60 * 1000);
       if (provider === 'ollama') {
         const settings = await getAllSettings();
         warmupOllamaModel(settings.ollamaUrl, settings.defaultModel);
@@ -113,6 +126,7 @@ async function startServer() {
     console.log(`[Shutdown] Received ${signal}, closing gracefully...`);
     stopReminderScheduler();
     stopGoogleSheetAutoSync();
+    stopPriceTrackerScheduler();
     await new Promise((resolve) => server.close(() => resolve()));
     await closeDatabase();
     process.exit(0);

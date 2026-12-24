@@ -145,13 +145,14 @@ export async function warmupOllamaModel(ollamaUrl = DEFAULT_OLLAMA_URL, model = 
     // Ignore warmup failure if Ollama is not running yet
   }
 }
-function buildChatPayload({ model, messages, temperature, stream, maxTokens }) {
+function buildChatPayload({ model, messages, temperature, stream, maxTokens, jsonMode = false }) {
   return {
     model,
     messages,
     stream,
     keep_alive: '30m',
     think: false,
+    ...(jsonMode ? { format: 'json' } : {}),
     options: {
       temperature,
       num_ctx: 8192,
@@ -284,6 +285,8 @@ export async function completeOllamaChat({
   messages,
   temperature = 0.2,
   maxTokens = DEFAULT_MAX_TOKENS,
+  jsonMode = false,
+  onMeta = null,
   signal,
 }) {
   const baseUrl = ollamaUrl.replace(/\/+$/, '');
@@ -299,6 +302,7 @@ export async function completeOllamaChat({
         temperature,
         stream: false,
         maxTokens,
+        jsonMode,
       })
     ),
   });
@@ -312,6 +316,21 @@ export async function completeOllamaChat({
 
   if (data.error) {
     throw new Error(data.error);
+  }
+
+  if (typeof onMeta === 'function') {
+    onMeta({
+      finishReason: data.done_reason || null,
+      usageMetadata: {
+        promptTokenCount: data.prompt_eval_count ?? null,
+        candidatesTokenCount: data.eval_count ?? null,
+        thoughtsTokenCount: null,
+        totalTokenCount:
+          Number.isFinite(data.prompt_eval_count) && Number.isFinite(data.eval_count)
+            ? data.prompt_eval_count + data.eval_count
+            : null,
+      },
+    });
   }
 
   return data.message?.content || '';

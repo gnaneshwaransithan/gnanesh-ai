@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Editor, { DiffEditor } from '@monaco-editor/react';
 import {
   AlertCircle,
@@ -10,17 +10,26 @@ import {
   Code2,
   Copy,
   Download,
+  ExternalLink,
+  Eye,
   FileCode2,
   FilePlus,
   FlaskConical,
   Folder,
   GitCompare,
+  Globe,
   Loader2,
+  Maximize2,
+  Minimize2,
+  Monitor,
   Play,
+  RefreshCw,
   RotateCcw,
   Save,
   Search,
+  Smartphone,
   Sparkles,
+  Tablet,
   Terminal,
   Trash2,
   Upload,
@@ -35,6 +44,13 @@ import {
   detectLanguageFromFilename,
   downloadTextFile,
 } from '../utils/languageUtils.js';
+import {
+  PREVIEW_VIEWPORTS,
+  buildIsolatedTabHtml,
+  buildPreviewDocument,
+  mergeGeneratedFiles,
+  sanitizePreviewFileName,
+} from '../utils/workspacePreview.js';
 
 const DEFAULT_STARTER_FILE = {
   id: 'starter-1',
@@ -65,7 +81,16 @@ export default function WorkspacePage({
   selectedModel,
   responseLanguage,
   onProjectSaved,
+  health,
 }) {
+  const workspaceDbLabel =
+    health?.database === 'postgresql'
+      ? health?.dbTarget === 'local'
+        ? 'Local PostgreSQL Workspace'
+        : 'PostgreSQL Workspace'
+      : health?.database === 'sqlite'
+        ? 'Local SQLite Workspace'
+        : 'Workspace';
   const [viewMode, setViewMode] = useState('editor'); // 'editor' | 'diff'
   const [mobilePane, setMobilePane] = useState('editor'); // 'files' | 'editor' | 'ai'
   const [editorTheme, setEditorTheme] = useState('vs-dark'); // 'vs-dark' | 'light'
@@ -80,7 +105,10 @@ export default function WorkspacePage({
   ]);
 
   const [updatedCode, setUpdatedCode] = useState('');
+  const [generatedFiles, setGeneratedFiles] = useState([]);
+  const [diffTargetFile, setDiffTargetFile] = useState(null);
   const [aiResponse, setAiResponse] = useState('');
+  const [responseMeta, setResponseMeta] = useState(null);
   const [aiPrompt, setAiPrompt] = useState('');
   const [selectedAction, setSelectedAction] = useState('analyze');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -90,10 +118,78 @@ export default function WorkspacePage({
   const [newFileName, setNewFileName] = useState('');
   const [showNewFileInput, setShowNewFileInput] = useState(false);
 
+  // Live Preview state
+  const [previewViewport, setPreviewViewport] = useState('desktop');
+  const [previewEntry, setPreviewEntry] = useState('');
+  const [previewRefreshKey, setPreviewRefreshKey] = useState(0);
+  const [previewFullscreen, setPreviewFullscreen] = useState(false);
+  const [previewError, setPreviewError] = useState('');
+  const [previewFiles, setPreviewFiles] = useState(files);
+
   const fileInputRef = useRef(null);
   const abortRef = useRef(null);
+  const previewIframeRef = useRef(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const activeFile = files.find((f) => f.id === activeFileId) || files[0] || DEFAULT_STARTER_FILE;
+
+  // Debounced sync of workspace files to Live Preview so edits refresh automatically without thrashing.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setPreviewFiles(files);
+      setPreviewError('');
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [files]);
+
+  const previewDoc = useMemo(
+    () => buildPreviewDocument(previewFiles, previewEntry),
+    [previewFiles, previewEntry]
+  );
+
+  useEffect(() => {
+    const onPreviewMsg = (e) => {
+      if (!previewIframeRef.current?.contentWindow || e.source !== previewIframeRef.current.contentWindow) {
+        return;
+      }
+      const msg = e.data;
+      if (!msg || typeof msg !== 'object' || msg.source !== 'gnanesh-preview') return;
+      if (msg.type === 'error') {
+        const safeMsg = String(msg.message || 'Runtime error in preview').slice(0, 500);
+        const safeLine = Number.isInteger(Number(msg.line)) && Number(msg.line) > 0 ? Number(msg.line) : null;
+        const lineSuffix = safeLine ? ` (line ${safeLine})` : '';
+        setPreviewError(`${safeMsg}${lineSuffix}`);
+      } else if (msg.type === 'navigate' && typeof msg.target === 'string') {
+        const cleanTarget = msg.target.trim().replace(/^(\.\/|\/|src\/)+/i, '').toLowerCase();
+        const allowed = (previewDoc.htmlFiles || []).find(
+          (name) => String(name || '').trim().replace(/^(\.\/|\/|src\/)+/i, '').toLowerCase() === cleanTarget
+        );
+        if (allowed) {
+          setPreviewEntry(allowed);
+          setPreviewError('');
+        }
+      }
+    };
+    window.addEventListener('message', onPreviewMsg);
+    return () => window.removeEventListener('message', onPreviewMsg);
+  }, [previewDoc.htmlFiles]);
+
+  useEffect(() => {
+    if (!previewFullscreen) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') setPreviewFullscreen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [previewFullscreen]);
 
   const totalBytes = useMemo(
     () => files.reduce((sum, f) => sum + String(f?.content || '').length, 0),
@@ -118,11 +214,22 @@ export default function WorkspacePage({
 
     try {
       const data = await api.uploadFiles(selected);
-      if (data.files?.length) {
+      if (!mountedRef.current) return;
+      const safeUploaded = [];
+      const rejectedNames = [];
+      for (const uploaded of data.files || []) {
+        const safeName = sanitizePreviewFileName(uploaded?.name);
+        if (!safeName) {
+          rejectedNames.push(String(uploaded?.name || 'unnamed'));
+          continue;
+        }
+        safeUploaded.push({ ...uploaded, name: safeName });
+      }
+      if (safeUploaded.length) {
         setFiles((prev) => {
           const existingNames = new Set(prev.map((f) => f.name));
           const merged = [...prev];
-          for (const uploaded of data.files) {
+          for (const uploaded of safeUploaded) {
             if (!existingNames.has(uploaded.name)) {
               merged.push(uploaded);
             } else {
@@ -132,16 +239,20 @@ export default function WorkspacePage({
           }
           return merged;
         });
-        setActiveFileId(data.files[0].id);
+        setActiveFileId(safeUploaded[0].id);
         setUpdatedCode('');
         setViewMode('editor');
-        setStatusMsg(`Loaded ${data.files.length} file(s) safely.`);
+        setStatusMsg(`Loaded ${safeUploaded.length} file(s) safely.`);
       }
-      if (data.rejected?.length) {
-        setError(data.rejected.map((r) => r.error).join(' '));
+      const errMsgs = (data.rejected || []).map((r) => r.error);
+      if (rejectedNames.length) {
+        errMsgs.push(`Skipped unsafe filename(s): ${rejectedNames.join(', ')}`);
+      }
+      if (errMsgs.length) {
+        setError(errMsgs.join(' '));
       }
     } catch (err) {
-      setError(err.message);
+      if (mountedRef.current) setError(err.message);
     } finally {
       e.target.value = '';
     }
@@ -149,8 +260,14 @@ export default function WorkspacePage({
 
   const handleCreateNewFile = (e) => {
     e.preventDefault();
-    const clean = newFileName.trim();
-    if (!clean) return;
+    const raw = newFileName.trim();
+    if (!raw) return;
+    const clean = sanitizePreviewFileName(raw);
+    if (!clean) {
+      setError('Invalid filename. Use letters, numbers, dots, hyphens, underscores, or relative folders only.');
+      return;
+    }
+    setError('');
     const created = {
       id: `file-${Date.now()}`,
       name: clean,
@@ -289,7 +406,9 @@ export default function WorkspacePage({
       settled = true;
       cleanup();
       const elapsed = Math.max(1, Math.round(performance.now() - t0));
-      const out = Array.isArray(ev.data.logs) ? ev.data.logs : [];
+      const out = Array.isArray(ev.data.logs)
+        ? ev.data.logs.slice(0, 200).map((line) => String(line ?? '').slice(0, 1000))
+        : [];
       if (ev.data.ok) {
         if (out.length === 0) out.push('> (no console output)');
         out.push('');
@@ -299,7 +418,7 @@ export default function WorkspacePage({
         setTerminalLogs([
           `$ node src/${activeFile.name}`,
           ...out,
-          `> Error: ${ev.data.error}`,
+          `> Error: ${String(ev.data.error ?? 'Unknown error').slice(0, 1000)}`,
           `> Process exited with code 1 (${elapsed}ms)`,
         ]);
       }
@@ -321,14 +440,17 @@ export default function WorkspacePage({
     document.body.appendChild(iframe);
   };
 
-  const handleRunAnalysis = async (actionOverride, promptOverride) => {
+  const handleRunAnalysis = async (actionOverride, promptOverride, extraOpts = {}) => {
     const action = actionOverride || selectedAction;
     if (isAnalyzing) return;
     setSelectedAction(action);
     setError('');
     setStatusMsg('');
     setAiResponse('');
+    setResponseMeta(null);
     setUpdatedCode('');
+    setGeneratedFiles([]);
+    setDiffTargetFile(null);
     setIsAnalyzing(true);
 
     const controller = new AbortController();
@@ -342,33 +464,60 @@ export default function WorkspacePage({
           activeFileName: activeFile.name,
           action,
           prompt: promptOverride !== undefined ? promptOverride : aiPrompt,
+          previewError: extraOpts.previewError ? String(extraOpts.previewError).slice(0, 500) : '',
           model: selectedModel,
           responseLanguage,
         },
         {
           signal: controller.signal,
+          onMeta: (meta) => {
+            if (!mountedRef.current) return;
+            if (meta?.model || meta?.provider) {
+              setResponseMeta({
+                provider: meta.provider || null,
+                model: meta.model || null,
+                fallbackUsed: Boolean(meta.fallbackUsed),
+                fallbackReason: meta.fallbackReason || null,
+              });
+            }
+          },
           onToken: (token) => {
+            if (!mountedRef.current) return;
             setAiResponse((prev) => prev + token);
           },
           onDone: (data) => {
+            if (!mountedRef.current) return;
             if (data?.response) setAiResponse(data.response);
+            if (data?.model || data?.provider) {
+              setResponseMeta({
+                provider: data.provider || null,
+                model: data.model || null,
+                fallbackUsed: Boolean(data.fallbackUsed),
+                fallbackReason: data.fallbackReason || null,
+              });
+            }
+            const nextGenerated = Array.isArray(data?.generatedFiles) ? data.generatedFiles : [];
+            if (nextGenerated.length > 0) {
+              setGeneratedFiles(nextGenerated);
+            }
             if (data?.updatedCode) {
               setUpdatedCode(data.updatedCode);
             }
             setIsAnalyzing(false);
           },
           onError: (err) => {
+            if (!mountedRef.current) return;
             setError(err.message);
             setIsAnalyzing(false);
           },
         }
       );
     } catch (err) {
-      if (err.name !== 'AbortError') {
+      if (mountedRef.current && err.name !== 'AbortError') {
         setError(err.message || 'Workspace analysis failed.');
       }
     } finally {
-      setIsAnalyzing(false);
+      if (mountedRef.current) setIsAnalyzing(false);
     }
   };
 
@@ -377,6 +526,46 @@ export default function WorkspacePage({
     updateActiveFile({ content: updatedCode });
     setViewMode('editor');
     setStatusMsg(`Applied AI changes to ${activeFile.name}.`);
+  };
+
+  const handleApplyAllGeneratedFiles = () => {
+    if (generatedFiles.length === 0) return;
+    const { files: nextFiles, created, updated } = mergeGeneratedFiles(files, generatedFiles);
+    setFiles(nextFiles);
+    setPreviewFiles(nextFiles);
+    const htmlCandidate = generatedFiles.find((f) => /\.html?$/i.test(f.name));
+    if (htmlCandidate) {
+      const target = nextFiles.find((f) => f.name.toLowerCase() === htmlCandidate.name.toLowerCase());
+      if (target) setActiveFileId(target.id);
+      setPreviewEntry(htmlCandidate.name);
+      setViewMode('preview');
+      setPreviewRefreshKey((k) => k + 1);
+    } else {
+      setViewMode('editor');
+    }
+    setPreviewError('');
+    setGeneratedFiles([]);
+    setDiffTargetFile(null);
+    const parts = [];
+    if (created.length) parts.push(`Created: ${created.join(', ')}`);
+    if (updated.length) parts.push(`Updated: ${updated.join(', ')}`);
+    setStatusMsg(parts.join(' • ') || 'Applied generated files.');
+  };
+
+  const handleRefreshPreview = () => {
+    setPreviewFiles(files);
+    setPreviewError('');
+    setPreviewRefreshKey((k) => k + 1);
+  };
+
+  const handleOpenPreviewInTab = () => {
+    if (!previewDoc.ok) return;
+    const safeEntry = sanitizePreviewFileName(previewDoc.entryName) || 'index.html';
+    const wrapperHtml = buildIsolatedTabHtml(previewDoc.srcDoc, `${safeEntry} — Preview`);
+    const blob = new Blob([wrapperHtml], { type: 'text/html;charset=utf-8' });
+    const blobUrl = URL.createObjectURL(blob);
+    window.open(blobUrl, '_blank', 'noopener,noreferrer');
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
   };
 
   return (
@@ -392,7 +581,7 @@ export default function WorkspacePage({
           <div className="ws-top-title-row">
             <Folder size={16} color="var(--text-secondary)" />
             <strong>{activeFile.name.replace(/\.[^.]+$/, '') || 'My'} Workspace</strong>
-            <span className="ws-sqlite-pill">Local SQLite Workspace</span>
+            <span className="ws-sqlite-pill">{workspaceDbLabel}</span>
           </div>
           <div className="ws-top-right-meta">
             <span>{files.length} Files</span>
@@ -484,6 +673,7 @@ export default function WorkspacePage({
         {[
           { id: 'files', label: `Files (${files.length})` },
           { id: 'editor', label: 'Editor' },
+          { id: 'preview', label: 'Preview' },
           { id: 'ai', label: 'AI Assistant' },
         ].map((tab) => (
           <button
@@ -492,7 +682,10 @@ export default function WorkspacePage({
             role="tab"
             aria-selected={mobilePane === tab.id}
             className={`workspace-mobile-tab ${mobilePane === tab.id ? 'active' : ''}`}
-            onClick={() => setMobilePane(tab.id)}
+            onClick={() => {
+              setMobilePane(tab.id);
+              if (tab.id === 'preview') setViewMode('preview');
+            }}
           >
             {tab.label}
           </button>
@@ -590,12 +783,12 @@ export default function WorkspacePage({
           </div>
 
           <div className="ws-explorer-footer">
-            Local SQLite Workspace &bull; {formatBytes(totalBytes)}
+            {workspaceDbLabel} &bull; {formatBytes(totalBytes)}
           </div>
         </aside>
 
         {/* CENTER: FILE TABS + MONACO EDITOR + TERMINAL */}
-        <section className={`editor-pane ${mobilePane === 'editor' ? 'mobile-active' : ''}`}>
+        <section className={`editor-pane ${mobilePane === 'editor' || mobilePane === 'preview' ? 'mobile-active' : ''}`}>
           {/* Open File Tabs */}
           <div className="ws-open-tabs">
             {files.map((file) => {
@@ -681,25 +874,176 @@ export default function WorkspacePage({
               <button
                 type="button"
                 className={`ws-sub-toggle ${viewMode === 'diff' ? 'active' : ''}`}
-                disabled={!updatedCode}
+                disabled={!updatedCode && !diffTargetFile}
                 onClick={() => setViewMode((v) => (v === 'diff' ? 'editor' : 'diff'))}
-                title={updatedCode ? 'Compare before/after diff' : 'Run AI refactor to view diff'}
+                title={updatedCode || diffTargetFile ? 'Compare before/after diff' : 'Run AI refactor to view diff'}
               >
                 <GitCompare size={12} />
                 <span>Diff</span>
               </button>
+              <button
+                type="button"
+                className={`ws-sub-toggle ${viewMode === 'preview' ? 'active' : ''}`}
+                onClick={() => {
+                  setPreviewFiles(files);
+                  setViewMode((v) => (v === 'preview' ? 'editor' : 'preview'));
+                }}
+                title="Live sandboxed website preview"
+              >
+                <Eye size={12} />
+                <span>Preview</span>
+              </button>
             </div>
           </div>
 
-          {/* Monaco Editor */}
-          <div style={{ flex: 1, minHeight: 0 }}>
-            {viewMode === 'diff' && updatedCode ? (
+          {/* Monaco Editor / Diff / Live Sandboxed Website Preview */}
+          <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+            {viewMode === 'preview' ? (
+              <div className={previewFullscreen ? 'ws-preview-fullscreen' : 'ws-preview-pane'}>
+                <div className="ws-preview-toolbar">
+                  <div className="ws-preview-devices">
+                    {PREVIEW_VIEWPORTS.map((vp) => {
+                      const Icon =
+                        vp.id === 'desktop' ? Monitor : vp.id === 'tablet' ? Tablet : Smartphone;
+                      return (
+                        <button
+                          key={vp.id}
+                          type="button"
+                          className={`ws-sub-toggle ${previewViewport === vp.id ? 'active' : ''}`}
+                          onClick={() => setPreviewViewport(vp.id)}
+                          title={`${vp.label} (${vp.width})`}
+                        >
+                          <Icon size={12} />
+                          <span>{vp.label}</span>
+                        </button>
+                      );
+                    })}
+                    {previewDoc.htmlFiles.length > 1 && (
+                      <select
+                        className="select-compact"
+                        value={previewDoc.entryName || ''}
+                        onChange={(e) => {
+                          setPreviewEntry(e.target.value);
+                          setPreviewError('');
+                        }}
+                        aria-label="Preview HTML page"
+                      >
+                        {previewDoc.htmlFiles.map((name) => (
+                          <option key={name} value={name}>
+                            {name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                  <div className="ws-preview-actions">
+                    <button
+                      type="button"
+                      className="ws-sub-toggle"
+                      onClick={handleRefreshPreview}
+                      title="Refresh live preview"
+                    >
+                      <RefreshCw size={12} />
+                      <span>Refresh</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ws-sub-toggle"
+                      disabled={!previewDoc.ok}
+                      onClick={handleOpenPreviewInTab}
+                      title="Open isolated preview in a separate tab"
+                    >
+                      <ExternalLink size={12} />
+                      <span>New Tab</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ws-sub-toggle"
+                      onClick={() => setPreviewFullscreen((v) => !v)}
+                      title={previewFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen preview'}
+                    >
+                      {previewFullscreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+                      <span>{previewFullscreen ? 'Exit' : 'Fullscreen'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {previewError && (
+                  <div className="ws-preview-error-bar">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <AlertCircle size={13} />
+                      <span>{previewError}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="ws-sub-toggle"
+                      disabled={isAnalyzing}
+                      onClick={() =>
+                        handleRunAnalysis(
+                          'debug',
+                          `Fix the current live preview runtime error: ${previewError}`,
+                          { previewError }
+                        )
+                      }
+                    >
+                      <Bug size={12} />
+                      <span>Fix with AI</span>
+                    </button>
+                  </div>
+                )}
+
+                <div className="ws-preview-stage">
+                  {!previewDoc.ok ? (
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 10,
+                        padding: 24,
+                        textAlign: 'center',
+                        color: 'var(--text-secondary)',
+                        fontSize: 13,
+                        width: '100%',
+                      }}
+                    >
+                      <Globe size={28} color="var(--text-muted)" />
+                      <div>{previewDoc.error}</div>
+                    </div>
+                  ) : (
+                    <div
+                      className="ws-preview-frame-wrap"
+                      style={{
+                        width:
+                          PREVIEW_VIEWPORTS.find((v) => v.id === previewViewport)?.width || '100%',
+                      }}
+                    >
+                      <iframe
+                        ref={previewIframeRef}
+                        key={`${previewDoc.entryName}-${previewRefreshKey}`}
+                        title="Isolated Live Website Preview"
+                        className="ws-preview-iframe"
+                        sandbox="allow-scripts"
+                        referrerPolicy="no-referrer"
+                        srcDoc={previewDoc.srcDoc}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : viewMode === 'diff' && (diffTargetFile || updatedCode) ? (
               <DiffEditor
                 height="100%"
                 theme={editorTheme}
-                language={activeFile.language}
-                original={activeFile.content}
-                modified={updatedCode}
+                language={diffTargetFile ? diffTargetFile.language : activeFile.language}
+                original={
+                  diffTargetFile
+                    ? files.find((f) => f.name.toLowerCase() === diffTargetFile.name.toLowerCase())
+                        ?.content || ''
+                    : activeFile.content
+                }
+                modified={diffTargetFile ? diffTargetFile.content : updatedCode}
                 options={{
                   readOnly: true,
                   renderSideBySide: true,
@@ -815,13 +1159,25 @@ export default function WorkspacePage({
               <Sparkles size={14} color="var(--accent-primary)" />
               <span>AI CODE ASSISTANT</span>
             </span>
-            <span className="ws-model-pill">
-              {selectedModel?.startsWith('gemini') ? 'Gnanesh AI' : selectedModel || 'Local'}
+            <span
+              className="ws-model-pill"
+              title={
+                responseMeta?.fallbackUsed
+                  ? `Fallback active: ${responseMeta.fallbackReason || 'Gemini quota reached'}`
+                  : responseMeta?.provider
+                    ? `Generated by ${responseMeta.provider} (${responseMeta.model})`
+                    : 'Primary provider is used first with automatic Qwen fallback on quota limits.'
+              }
+            >
+              {responseMeta?.model
+                ? `${responseMeta.model}${responseMeta.fallbackUsed ? ' (fallback)' : ''}`
+                : 'Auto (Gemini → Qwen)'}
             </span>
           </div>
 
           <div className="ws-ai-actions-grid">
             {[
+              { id: 'build_website', label: 'Build Website', icon: Globe },
               { id: 'explain', label: 'Explain Code', icon: Search },
               { id: 'debug', label: 'Debug Errors', icon: Bug },
               { id: 'refactor', label: 'Refactor & Optimize', icon: Zap },
@@ -875,6 +1231,31 @@ export default function WorkspacePage({
                   <Sparkles size={14} color="#6366F1" />
                   <strong>AI Suggestions for {activeFile.name}:</strong>
                 </div>
+                {responseMeta?.model && (
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: responseMeta.fallbackUsed ? '#B45309' : 'var(--text-muted)',
+                      background: responseMeta.fallbackUsed
+                        ? 'rgba(245, 158, 11, 0.12)'
+                        : 'transparent',
+                      padding: responseMeta.fallbackUsed ? '5px 8px' : 0,
+                      borderRadius: 6,
+                      marginBottom: 8,
+                    }}
+                  >
+                    {responseMeta.fallbackUsed ? (
+                      <>
+                        Generated by <strong>{responseMeta.model}</strong> ({responseMeta.provider})
+                        — Gemini quota fallback used.
+                      </>
+                    ) : (
+                      <>
+                        Generated by <strong>{responseMeta.model}</strong> ({responseMeta.provider})
+                      </>
+                    )}
+                  </div>
+                )}
                 {isAnalyzing && !aiResponse && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-secondary)' }}>
                     <Loader2 size={15} className="spin" />
@@ -882,12 +1263,57 @@ export default function WorkspacePage({
                   </div>
                 )}
                 {aiResponse && <MarkdownRenderer content={aiResponse} />}
-                {updatedCode && (
+                {generatedFiles.length > 0 && (
+                  <div className="ws-gen-files-box">
+                    <div style={{ fontSize: 12, fontWeight: 600 }}>
+                      Generated Files ({generatedFiles.length})
+                    </div>
+                    {generatedFiles.map((gf) => {
+                      const exists = files.some(
+                        (f) => f.name.toLowerCase() === gf.name.toLowerCase()
+                      );
+                      return (
+                        <div key={gf.name} className="ws-gen-file-row">
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            <strong>{gf.name}</strong>{' '}
+                            <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>
+                              ({exists ? 'update' : 'new'})
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            className="ws-sub-toggle"
+                            onClick={() => {
+                              setDiffTargetFile(gf);
+                              setViewMode('diff');
+                            }}
+                          >
+                            <GitCompare size={11} />
+                            <span>Diff</span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      style={{ justifyContent: 'center', fontSize: 12, padding: '6px 10px' }}
+                      onClick={handleApplyAllGeneratedFiles}
+                    >
+                      <Check size={13} />
+                      <span>Apply All Files ({generatedFiles.length})</span>
+                    </button>
+                  </div>
+                )}
+                {updatedCode && generatedFiles.length === 0 && (
                   <div className="ws-ai-card-actions">
                     <button
                       type="button"
                       className="btn-secondary"
-                      onClick={() => setViewMode('diff')}
+                      onClick={() => {
+                        setDiffTargetFile(null);
+                        setViewMode('diff');
+                      }}
                     >
                       View Diff
                     </button>

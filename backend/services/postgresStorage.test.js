@@ -334,7 +334,10 @@ test('getDatabaseTargetCategory and resolvePgSslConfig enforce safe Neon SSL def
     rejectUnauthorized: false,
   });
   assert.equal(resolvePgSslConfig(localDb, { PGSSLMODE: 'disable' }), false);
-  assert.deepEqual(resolvePgSslConfig(renderDb, {}), { rejectUnauthorized: false });
+  assert.deepEqual(resolvePgSslConfig(renderDb, {}), { rejectUnauthorized: true });
+  assert.deepEqual(resolvePgSslConfig(renderDb, { PGSSL_REJECT_UNAUTHORIZED: 'false' }), {
+    rejectUnauthorized: false,
+  });
   assert.deepEqual(resolvePgSslConfig(renderDb, { PGSSL_REJECT_UNAUTHORIZED: 'true' }), {
     rejectUnauthorized: true,
   });

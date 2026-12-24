@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -35,6 +35,12 @@ function isScannedPdfCandidate(c) {
   return /scanned or image-only pdf/i.test(String(c?.analysisError || ''));
 }
 
+function isDriveAccessErrorCandidate(c) {
+  return /drive pdf (not accessible|download blocked)|share the google form upload folder|\b404\b.*drive|drive.*\b404\b/i.test(
+    String(c?.analysisError || '')
+  );
+}
+
 function isJobNotConfiguredCandidate(c) {
   const errText = String(c?.analysisError || '');
   return Boolean(
@@ -44,6 +50,14 @@ function isJobNotConfiguredCandidate(c) {
       errText.startsWith('Job Description Not Configured')
   );
 }
+
+const DEFAULT_PAGE_SIZE = 5;
+const MIN_DYNAMIC_PAGE_SIZE = 1;
+const MAX_DYNAMIC_PAGE_SIZE = 25;
+const ESTIMATED_ROW_HEIGHT = 64;
+const ESTIMATED_THEAD_HEIGHT = 34;
+const ESTIMATED_PAGINATION_HEIGHT = 42;
+const TABLE_HEIGHT_SAFETY_PX = 6;
 
 function getDisplayRole(c) {
   return c?.appliedPosition || c?.jobTitle || 'Role N/A';
@@ -111,11 +125,20 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
       ? 'google_sheets'
       : 'manual_pdf'
   );
+  const userSelectedTabRef = useRef(false);
+  const prevCanReadAllRef = useRef(canReadAll);
+  const loadSeqRef = useRef(0);
   const [legacyFormCount, setLegacyFormCount] = useState(0);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deletingCandidate, setDeletingCandidate] = useState(false);
   const [page, setPage] = useState(1);
-  const pageSize = 5;
+  const [dynamicPageSize, setDynamicPageSize] = useState(DEFAULT_PAGE_SIZE);
+  const pageSize = activeSection === 'all' ? dynamicPageSize : DEFAULT_PAGE_SIZE;
+  const tableCardRef = useRef(null);
+  const filtersRef = useRef(null);
+  const tableRef = useRef(null);
+  const paginationRef = useRef(null);
+  const peakRowHeightRef = useRef(0);
 
   const [selectedId, setSelectedId] = useState(null);
   const [actionBusyId, setActionBusyId] = useState(null);
@@ -137,6 +160,7 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
   const [pdfBusyId, setPdfBusyId] = useState(null);
 
   const loadData = useCallback(async () => {
+    const requestSeq = ++loadSeqRef.current;
     setLoading(true);
     setError('');
     try {
@@ -151,7 +175,7 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
             search: search.trim() || undefined,
             minScore: minScore > 0 ? minScore : undefined,
             status: statusFilter !== 'all' ? statusFilter : undefined,
-            source: sourceFilter !== 'all' ? sourceFilter : undefined,
+            source: sourceFilter || 'all',
           })
           .catch((err) => {
             if (err?.status === 404 || err?.status === 501) {
@@ -160,6 +184,8 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
             throw err;
           }),
       ]);
+
+      if (requestSeq !== loadSeqRef.current) return;
 
       const loadedJobs = Array.isArray(jobsRes?.jobs) ? jobsRes.jobs : [];
       const loadedCandidates = Array.isArray(candRes?.candidates) ? candRes.candidates : [];
@@ -201,9 +227,12 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
         return loadedCandidates[0]?.id || null;
       });
     } catch (err) {
+      if (requestSeq !== loadSeqRef.current) return;
       setError(err?.message || 'Unable to load Resume Shortlister data.');
     } finally {
-      setLoading(false);
+      if (requestSeq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [selectedJobId, search, minScore, statusFilter, sourceFilter]);
 
@@ -240,6 +269,20 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
   };
 
   useEffect(() => {
+    const wasCanReadAll = prevCanReadAllRef.current;
+    prevCanReadAllRef.current = canReadAll;
+    if (canReadAll && !wasCanReadAll && !userSelectedTabRef.current) {
+      setActiveSection('google_sheets');
+      setSourceFilter('google_sheets');
+      setPage(1);
+    } else if (!canReadAll && activeSection !== 'manual_pdf') {
+      setActiveSection('manual_pdf');
+      setSourceFilter('manual_pdf');
+      setPage(1);
+    }
+  }, [canReadAll, activeSection]);
+
+  useEffect(() => {
     loadData();
   }, [loadData]);
 
@@ -274,26 +317,31 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
 
   const filteredCandidates = useMemo(() => {
     const q = search.trim().toLowerCase();
+    const normalizedSource = String(sourceFilter || 'all').trim().toLowerCase();
     return candidates.filter((c) => {
       if (selectedJobId && c.jobId !== selectedJobId) return false;
       if (minScore > 0 && (Number(c.matchScore) || 0) < minScore) return false;
       if (statusFilter !== 'all' && (c.status || 'in_review') !== statusFilter) return false;
-      if (sourceFilter && sourceFilter !== 'all') {
-        const s = String(c.source || 'manual_pdf');
-        if (sourceFilter === 'form_submissions') {
+      if (normalizedSource && normalizedSource !== 'all') {
+        const s = String(c.source || 'manual_pdf').trim().toLowerCase();
+        if (normalizedSource === 'form_submissions') {
           if (s !== 'public_form' && !s.startsWith('google_sheets')) return false;
-        } else if (sourceFilter === 'google_sheets') {
+        } else if (normalizedSource === 'google_sheets') {
           if (!s.startsWith('google_sheets')) return false;
-        } else if (s !== sourceFilter) {
+        } else if (s !== normalizedSource) {
           return false;
         }
       }
       if (q) {
         const haystack = [
           c.fullName,
+          c.email || '',
           c.jobTitle,
+          c.appliedPosition || '',
           ...(Array.isArray(c.skills) ? c.skills : []),
           ...(Array.isArray(c.matchedSkills) ? c.matchedSkills : []),
+          ...(Array.isArray(c.partialSkills) ? c.partialSkills : []),
+          ...(Array.isArray(c.submittedSkills) ? c.submittedSkills : []),
         ]
           .filter(Boolean)
           .join(' ')
@@ -309,7 +357,78 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
   const paginatedCandidates = useMemo(() => {
     const start = (currentPage - 1) * pageSize;
     return filteredCandidates.slice(start, start + pageSize);
-  }, [filteredCandidates, currentPage]);
+  }, [filteredCandidates, currentPage, pageSize]);
+
+  useEffect(() => {
+    if (activeSection !== 'all') {
+      peakRowHeightRef.current = 0;
+      setDynamicPageSize(DEFAULT_PAGE_SIZE);
+      return undefined;
+    }
+
+    const recalculatePageSize = (resetPeak = false) => {
+      if (resetPeak) {
+        peakRowHeightRef.current = 0;
+      }
+      if (typeof window === 'undefined' || window.innerWidth < 1200) {
+        setDynamicPageSize(DEFAULT_PAGE_SIZE);
+        return;
+      }
+      const cardEl = tableCardRef.current;
+      if (!cardEl) return;
+
+      const cardStyle = window.getComputedStyle(cardEl);
+      const padTop = parseFloat(cardStyle.paddingTop) || 0;
+      const padBottom = parseFloat(cardStyle.paddingBottom) || 0;
+      const rowGap = parseFloat(cardStyle.rowGap || cardStyle.gap) || 10;
+      const innerHeight = cardEl.clientHeight - padTop - padBottom;
+      if (innerHeight <= 0) return;
+
+      const filtersH = filtersRef.current?.offsetHeight || 0;
+      const paginationH = paginationRef.current?.offsetHeight || ESTIMATED_PAGINATION_HEIGHT;
+      const theadH =
+        tableRef.current?.querySelector('thead')?.offsetHeight || ESTIMATED_THEAD_HEIGHT;
+
+      const renderedRows = tableRef.current?.querySelectorAll('tbody tr');
+      if (renderedRows && renderedRows.length > 0) {
+        let maxRowH = 0;
+        renderedRows.forEach((tr) => {
+          const h = tr.getBoundingClientRect().height;
+          if (h > maxRowH) maxRowH = h;
+        });
+        if (maxRowH > peakRowHeightRef.current) {
+          peakRowHeightRef.current = maxRowH;
+        }
+      }
+
+      const rowHeight = Math.max(44, Math.ceil(peakRowHeightRef.current || ESTIMATED_ROW_HEIGHT));
+      const availableBodyHeight =
+        innerHeight - filtersH - paginationH - theadH - rowGap * 2 - TABLE_HEIGHT_SAFETY_PX;
+      const nextSize = Math.max(
+        MIN_DYNAMIC_PAGE_SIZE,
+        Math.min(MAX_DYNAMIC_PAGE_SIZE, Math.floor(availableBodyHeight / rowHeight))
+      );
+      setDynamicPageSize((prev) => (prev === nextSize ? prev : nextSize));
+    };
+
+    recalculatePageSize(false);
+
+    const handleResize = () => recalculatePageSize(true);
+    window.addEventListener('resize', handleResize);
+
+    let observer = null;
+    if (typeof ResizeObserver !== 'undefined' && tableCardRef.current) {
+      observer = new ResizeObserver(() => recalculatePageSize(false));
+      observer.observe(tableCardRef.current);
+      if (filtersRef.current) observer.observe(filtersRef.current);
+      if (paginationRef.current) observer.observe(paginationRef.current);
+    }
+
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      if (observer) observer.disconnect();
+    };
+  }, [activeSection, loading, filteredCandidates.length, paginatedCandidates.length]);
 
   const selectedCandidate = useMemo(
     () =>
@@ -597,6 +716,7 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
                 type="button"
                 className={activeSection === 'google_sheets' ? 'btn-primary' : 'btn-secondary'}
                 onClick={() => {
+                  userSelectedTabRef.current = true;
                   setActiveSection('google_sheets');
                   setSourceFilter('google_sheets');
                   setPage(1);
@@ -610,6 +730,7 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
               type="button"
               className={activeSection === 'manual_pdf' ? 'btn-primary' : 'btn-secondary'}
               onClick={() => {
+                userSelectedTabRef.current = true;
                 setActiveSection('manual_pdf');
                 setSourceFilter('manual_pdf');
                 setPage(1);
@@ -623,6 +744,7 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
                 type="button"
                 className={activeSection === 'public_form' ? 'btn-primary' : 'btn-secondary'}
                 onClick={() => {
+                  userSelectedTabRef.current = true;
                   setActiveSection('public_form');
                   setSourceFilter('public_form');
                   setPage(1);
@@ -637,6 +759,7 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
                 type="button"
                 className={activeSection === 'all' ? 'btn-primary' : 'btn-secondary'}
                 onClick={() => {
+                  userSelectedTabRef.current = true;
                   setActiveSection('all');
                   setSourceFilter('all');
                   setPage(1);
@@ -720,9 +843,9 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
 
         {/* Main Workspace: Candidate Table + Quick Preview */}
         <div className="shortlister-main-grid">
-          <section className="card shortlister-table-card" aria-label="Candidate List">
+          <section ref={tableCardRef} className="card shortlister-table-card" aria-label="Candidate List">
             {/* Filters */}
-            <div className="shortlister-filters">
+            <div ref={filtersRef} className="shortlister-filters">
               <div className="shortlister-search-wrap">
                 <Search size={14} color="var(--text-muted)" />
                 <input
@@ -841,7 +964,7 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
             ) : (
               <>
                 <div className="shortlister-table-scroll">
-                  <table className="shortlister-table">
+                  <table ref={tableRef} className="shortlister-table">
                     <thead>
                       <tr>
                         <th>Candidate Name</th>
@@ -902,6 +1025,24 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
                                     style={{ fontSize: 12, color: '#B45309', fontWeight: 600 }}
                                   >
                                     Scanned PDF
+                                  </span>
+                                ) : isDriveAccessErrorCandidate(c) ? (
+                                  <span
+                                    title={
+                                      c.analysisError ||
+                                      'Share the Google Form file upload folder with the Service Account as Viewer, then click Retry.'
+                                    }
+                                    style={{
+                                      display: 'inline-block',
+                                      fontSize: 11.5,
+                                      color: '#B45309',
+                                      fontWeight: 600,
+                                      background: 'rgba(245, 158, 11, 0.14)',
+                                      padding: '2px 7px',
+                                      borderRadius: 6,
+                                    }}
+                                  >
+                                    Drive 404 / Share Needed
                                   </span>
                                 ) : (
                                   <span style={{ fontSize: 12, color: '#DC2626', fontWeight: 600 }}>
@@ -1065,7 +1206,7 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
                 </div>
 
                 {/* Pagination */}
-                <div className="shortlister-pagination">
+                <div ref={paginationRef} className="shortlister-pagination">
                   <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                     Showing {(currentPage - 1) * pageSize + 1}–
                     {Math.min(currentPage * pageSize, filteredCandidates.length)} of{' '}
@@ -1226,16 +1367,33 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
                         Retry unavailable — ask the candidate to upload a text-based PDF.
                       </div>
                     ) : (
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        style={{ width: '100%', justifyContent: 'center' }}
-                        disabled={actionBusyId === selectedCandidate.id}
-                        onClick={() => handleRetryAnalysis(selectedCandidate.id)}
-                      >
-                        <RefreshCw size={14} />
-                        <span>Retry Analysis</span>
-                      </button>
+                      <>
+                        {isDriveAccessErrorCandidate(selectedCandidate) && (
+                          <div
+                            style={{
+                              padding: '8px 11px',
+                              borderRadius: 8,
+                              background: 'rgba(245, 158, 11, 0.12)',
+                              color: '#92400E',
+                              fontSize: 12,
+                              lineHeight: 1.4,
+                              marginBottom: 8,
+                            }}
+                          >
+                            <strong>Google Drive access needed:</strong> Share the Google Form file upload folder with the configured Service Account as Viewer, then click Retry Analysis.
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ width: '100%', justifyContent: 'center' }}
+                          disabled={actionBusyId === selectedCandidate.id}
+                          onClick={() => handleRetryAnalysis(selectedCandidate.id)}
+                        >
+                          <RefreshCw size={14} />
+                          <span>Retry Analysis</span>
+                        </button>
+                      </>
                     )
                   ) : (
                     <button

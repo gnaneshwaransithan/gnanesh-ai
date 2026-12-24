@@ -433,8 +433,13 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported, pre
               <div style={{ fontWeight: 700, fontSize: 15 }}>{docData.title}</div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                 {docData.categoryName} • {docData.sections.length} Sections • ~{docData.metadata?.totalWords || 0} Words •{' '}
-                {docData.metadata?.actualPages ? `${docData.metadata.actualPages} PDF Pages` : `~${docData.metadata?.estimatedPages || 1} Pages`} •{' '}
-                {docData.metadata?.diagramCount || 0} Diagrams
+                {docData.metadata?.actualPages
+                  ? `${docData.metadata.actualPages}${docData.metadata?.maxPages ? ` / max ${docData.metadata.maxPages}` : ''} PDF Pages`
+                  : `~${docData.metadata?.estimatedPages || 1} Pages`}{' '}
+                {docData.metadata?.lastContentOccupancyPct != null
+                  ? `• Last Page ${docData.metadata.lastContentOccupancyPct}% `
+                  : ''}
+                • {(docData.metadata?.diagramCount || 0) + (docData.metadata?.imageCount || 0)} Visuals
               </div>
             </div>
 
@@ -483,6 +488,29 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported, pre
               </button>
             </div>
           </div>
+
+          {(docData.metadata?.limitWarning || docData.metadata?.pageLimitExceeded || docData.metadata?.missingSections?.length > 0) && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 8,
+                padding: '10px 12px',
+                borderRadius: 8,
+                border: '1px solid rgba(217, 119, 6, 0.45)',
+                background: 'rgba(245, 158, 11, 0.12)',
+                color: 'var(--text-primary)',
+                fontSize: 12.5,
+                lineHeight: 1.45,
+              }}
+            >
+              <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 2, color: '#D97706' }} />
+              <span>
+                {docData.metadata?.limitWarning ||
+                  `Missing requested section(s): ${(docData.metadata?.missingSections || []).join(', ')}.`}
+              </span>
+            </div>
+          )}
 
           {lastDownload && (
             <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
@@ -695,6 +723,26 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported, pre
                     {(currentSection.paragraphs || []).map((p, pIdx) => (
                       <p key={pIdx} style={{ margin: 0, fontSize: 14, lineHeight: 1.65 }}>{p}</p>
                     ))}
+                    {currentSection.image?.dataUrl &&
+                      /^data:image\/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(
+                        String(currentSection.image.dataUrl).trim()
+                      ) && (
+                      <div style={{ background: '#F8FAFC', border: '1px solid #CBD5E1', borderRadius: 8, padding: 12 }}>
+                        <img
+                          src={currentSection.image.dataUrl}
+                          alt={currentSection.image.alt || currentSection.image.caption || currentSection.heading}
+                          style={{ display: 'block', maxWidth: '100%', maxHeight: 320, width: 'auto', height: 'auto', objectFit: 'contain', borderRadius: 6, margin: '0 auto' }}
+                        />
+                        <div style={{ marginTop: 8, fontWeight: 700, fontSize: 12.5, color: palette.primary }}>
+                          {currentSection.image.caption || currentSection.image.title}
+                        </div>
+                        {currentSection.image.explanation && (
+                          <div style={{ marginTop: 4, fontSize: 12, color: '#475569' }}>
+                            {currentSection.image.explanation}
+                          </div>
+                        )}
+                      </div>
+                    )}
                     {currentSection.diagram?.svg && (
                       <div style={{ background: '#F8FAFC', border: '1px solid #CBD5E1', borderRadius: 8, padding: 12 }}>
                         <img

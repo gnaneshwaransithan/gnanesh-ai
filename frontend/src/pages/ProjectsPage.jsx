@@ -82,7 +82,15 @@ function loadDeletedIds() {
   }
 }
 
-export default function ProjectsPage({ projects = [], onOpenProject, onDeleteProject }) {
+export default function ProjectsPage({ projects = [], onOpenProject, onDeleteProject, health }) {
+  const dbLabel =
+    health?.database === 'postgresql'
+      ? health?.dbTarget === 'local'
+        ? 'Local PostgreSQL'
+        : 'PostgreSQL'
+      : health?.database === 'sqlite'
+        ? 'Local SQLite'
+        : 'Database';
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState('recent');
   const [viewMode, setViewMode] = useState('cards');
@@ -277,7 +285,7 @@ export default function ProjectsPage({ projects = [], onOpenProject, onDeletePro
             <div>
               <h1 className="projects-title">Saved Projects</h1>
               <p className="projects-subtitle">
-                Multi-file workspaces saved locally in SQLite. Open any project to resume editing,
+                Multi-file workspaces saved in {dbLabel}. Open any project to resume editing,
                 testing, and AI analysis.
               </p>
             </div>
@@ -338,7 +346,7 @@ export default function ProjectsPage({ projects = [], onOpenProject, onDeletePro
           <div className="card projects-kpi-card">
             <div className="projects-kpi-top">
               <span>Storage Used</span>
-              <span className="projects-kpi-pill">Local SQLite / IndexedDB</span>
+              <span className="projects-kpi-pill">{dbLabel}</span>
             </div>
             <strong>{formatBytes(stats.totalBytes)}</strong>
           </div>
@@ -403,7 +411,7 @@ export default function ProjectsPage({ projects = [], onOpenProject, onDeletePro
                     {formatBytes(stats.totalBytes)} Used
                   </strong>
                   <span className="projects-storage-sub">
-                    Local SQLite Database{storageEstimate.quota > 0 ? ` (${(rawStorageRatio * 100).toFixed(rawStorageRatio * 100 >= 0.1 ? 1 : 3)}%)` : ''}
+                    {dbLabel} Database{storageEstimate.quota > 0 ? ` (${(rawStorageRatio * 100).toFixed(rawStorageRatio * 100 >= 0.1 ? 1 : 3)}%)` : ''}
                   </span>
                 </div>
               </div>
@@ -797,7 +805,7 @@ export default function ProjectsPage({ projects = [], onOpenProject, onDeletePro
                     </div>
                     <div>
                       <Check size={13} color="#16A34A" />
-                      <span>Local SQLite storage verified</span>
+                      <span>{dbLabel} storage verified</span>
                     </div>
                     <div>
                       <Check size={13} color="#16A34A" />

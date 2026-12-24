@@ -91,7 +91,7 @@ export async function createJobHandler(req, res, next) {
 export async function listCandidatesHandler(req, res, next) {
   try {
     const canReadAll = canReadAllCandidates(req);
-    const requestedSource = String(req.query.source || '').trim();
+    const requestedSource = String(req.query.source || '').trim().toLowerCase();
     if (!canReadAll && isRestrictedSubmissionSource(requestedSource)) {
       return res.status(403).json({
         error: 'Administrator privileges required to access Google Form submissions.',
@@ -102,7 +102,7 @@ export async function listCandidatesHandler(req, res, next) {
       search: req.query.search,
       minScore: req.query.minScore,
       status: req.query.status,
-      source: canReadAll ? req.query.source : 'manual_pdf',
+      source: canReadAll ? requestedSource || 'all' : 'manual_pdf',
       includeGoogleForm: canReadAll,
       includeAllUsers: canReadAll,
     });
@@ -181,6 +181,7 @@ export async function retryCandidateHandler(req, res, next) {
     }
     const detail = await retryCandidateAnalysis(req.user.id, req.params.id, {
       includeAllUsers: admin,
+      recoverDrivePdfImpl: recoverDriveResumePdf,
     });
     return res.json(detail);
   } catch (err) {
@@ -447,6 +448,7 @@ export async function connectGoogleSheetHandler(req, res, next) {
       try {
         syncResult = await syncConnectionRows(req.user.id, result.connection.id, {
           triggerType: 'initial',
+          centralized: true,
         });
       } catch (syncErr) {
         syncResult = { status: 'failed', error: syncErr?.message || 'Initial sync failed.' };
@@ -484,6 +486,7 @@ export async function connectGoogleFormHandler(req, res, next) {
       try {
         syncResult = await syncConnectionRows(req.user.id, result.connection.id, {
           triggerType: 'initial',
+          centralized: true,
         });
       } catch (syncErr) {
         syncResult = { status: 'failed', error: syncErr?.message || 'Initial sync failed.' };

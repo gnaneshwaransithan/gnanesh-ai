@@ -642,10 +642,14 @@ export default function ImageStudioPage() {
                   >
                     <span className="img-studio-ratio-box" style={{ width: r.w, height: r.h }} />
                     <span className="img-studio-ratio-id">{r.id}</span>
-                    <span className="img-studio-ratio-sub">
+                    <span className="img-studio-ratio-sub" style={{ whiteSpace: 'nowrap' }}>
                       {r.label}
-                      {r.sub ? ` ${r.sub}` : ''}
                     </span>
+                    {r.sub && (
+                      <span className="img-studio-ratio-sub" style={{ whiteSpace: 'nowrap', fontSize: '9.5px' }}>
+                        {r.sub}
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>

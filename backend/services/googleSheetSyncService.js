@@ -817,19 +817,22 @@ export async function syncConnectionRows(
       const sourceRowKey = `${conn.spreadsheet_id}:${conn.worksheet_name}:row:${rowNumber}`;
 
       // Duplicate row prevention before downloading PDF or calling Gemini.
-      // Safe retry: if a previous attempt failed without downloading the PDF OR because the
-      // Job Description was not yet configured, allow manual/initial sync to retry and UPDATE
-      // that exact existing row (zero duplicates).
+      // Safe retry: if a previous attempt failed (Drive 404 / missing PDF, unconfigured JD,
+      // or transient AI failure — NOT scanned PDF), allow manual/initial sync to retry and
+      // UPDATE that exact existing row (zero duplicates).
       const existingByRow = await dbClient.queryOne(
-        `SELECT id, status, job_id, resume_storage_path
+        `SELECT id, status, job_id, resume_storage_path, resume_filename, analysis_error
          FROM shortlist_candidates
          WHERE user_id = ? AND source_connection_id = ? AND source_row_key = ?`,
         [ownerUserId, connectionId, sourceRowKey]
       );
+      const isExistingScannedPdf = /scanned or image-only pdf/i.test(
+        String(existingByRow?.analysis_error || '')
+      );
       const isRetryableFailedRow =
         Boolean(existingByRow) &&
         existingByRow.status === 'failed' &&
-        (!existingByRow.resume_storage_path || existingByRow.job_id === UNCONFIGURED_JOB_ID) &&
+        !isExistingScannedPdf &&
         (triggerType === 'manual' || triggerType === 'initial');
 
       if (existingByRow && !isRetryableFailedRow) {
@@ -904,19 +907,27 @@ export async function syncConnectionRows(
       }
 
       let pdfData = null;
+      let reusedExistingPdf = false;
       if (isRetryableFailedRow && existingByRow?.resume_storage_path) {
         try {
           const existingBuf = await readResumePdf({
             storageRef: existingByRow.resume_storage_path,
             storageRoot,
             ownerUserId,
+            dbClient,
             env,
             fetchImpl,
           });
           if (existingBuf) {
-            pdfData = { buffer: existingBuf, filename: path.basename(existingByRow.resume_storage_path) };
+            reusedExistingPdf = true;
+            pdfData = {
+              buffer: existingBuf,
+              filename:
+                existingByRow.resume_filename || path.basename(existingByRow.resume_storage_path),
+            };
           }
         } catch {
+          reusedExistingPdf = false;
           pdfData = null;
         }
       }
@@ -978,7 +989,7 @@ export async function syncConnectionRows(
       }
 
       const storagePath =
-        isRetryableFailedRow && existingByRow?.resume_storage_path && pdfData
+        reusedExistingPdf && existingByRow?.resume_storage_path
           ? existingByRow.resume_storage_path
           : await storeResumePdf({
               userId: ownerUserId,
@@ -986,6 +997,7 @@ export async function syncConnectionRows(
               buffer: pdfData.buffer,
               storageRoot,
               maxBytes: MAX_SYNC_PDF_BYTES,
+              dbClient,
               env,
               fetchImpl,
             });
@@ -1058,6 +1070,7 @@ export async function syncConnectionRows(
                 storageRef: storagePath,
                 storageRoot,
                 ownerUserId,
+                dbClient,
                 env,
                 fetchImpl,
               });
@@ -1144,6 +1157,7 @@ export async function syncConnectionRows(
               storageRef: storagePath,
               storageRoot,
               ownerUserId,
+              dbClient,
               env,
               fetchImpl,
             });
