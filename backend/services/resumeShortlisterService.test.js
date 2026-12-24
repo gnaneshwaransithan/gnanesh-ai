@@ -24,6 +24,7 @@ import {
   updateCandidateDecision,
   validatePdfUpload,
 } from './resumeShortlisterService.js';
+import { resolveCandidatePdfResult } from '../controllers/resumeShortlisterController.js';
 
 function createTestShortlisterDb() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gnanesh-shortlist-'));
@@ -445,4 +446,342 @@ test('processSingleResumeUpload and retryCandidateAnalysis handle scanned PDFs c
   } finally {
     cleanup();
   }
+});
+
+test('ST-02: getAuthorizedCandidatePdf supports structured Drive recovery while preserving strict auth and 404 guards', async () => {
+  const { client, storageRoot, cleanup } = createTestShortlisterDb();
+  try {
+    await runMigration005ResumeShortlister(client);
+    await client.execute('ALTER TABLE shortlist_candidates ADD COLUMN drive_file_id TEXT');
+
+    const job = await createShortlistJob(
+      'owner-1',
+      { title: 'Support Role', description: 'Verify missing-PDF Drive recovery.' },
+      client
+    );
+    const pdfBuf = makeFakePdfBuffer('st02-existing');
+    const uploaded = await processSingleResumeUpload({
+      userId: 'owner-1',
+      job,
+      file: { originalname: 'alice.pdf', size: pdfBuf.length, buffer: pdfBuf },
+      dbClient: client,
+      storageRoot,
+      parseDocImpl: async () => ({ extractedText: 'Valid extracted resume text with enough length.' }),
+      analyzeImpl: async () => ({
+        fullName: 'Alice Test',
+        email: 'alice@example.invalid',
+        phone: null,
+        experienceLabel: '3 years',
+        educationSummary: 'B.E.',
+        aiSummary: 'Solid match',
+        matchScore: 80,
+        recommendedStatus: 'shortlisted',
+        scoreBreakdown: {
+          skillsScore: 30,
+          experienceScore: 20,
+          depthScore: 15,
+          transferableScore: 10,
+          educationScore: 5,
+        },
+        matchedSkills: [],
+        partialSkills: [],
+        missingSkills: [],
+        keyStrengths: [],
+        missingEvidence: [],
+        analysisModel: 'gemini-test',
+      }),
+    });
+
+    // 1. Existing local PDF still works identically (missing: false)
+    const existingInfo = await getAuthorizedCandidatePdf(
+      'owner-1',
+      uploaded.candidateId,
+      client,
+      storageRoot,
+      { allowDriveRecovery: true }
+    );
+    assert.equal(existingInfo.missing, false);
+    assert.equal(existingInfo.isRemote, false);
+    assert.equal(fs.existsSync(existingInfo.filePath), true);
+
+    // Delete local file to simulate ephemeral disk loss
+    fs.unlinkSync(existingInfo.filePath);
+
+    // 2. Missing local PDF with NO drive_file_id still throws 404
+    await assert.rejects(
+      () =>
+        getAuthorizedCandidatePdf('owner-1', uploaded.candidateId, client, storageRoot, {
+          allowDriveRecovery: true,
+        }),
+      (err) => err.status === 404
+    );
+
+    // 3. Invalid drive_file_id does not trigger recovery
+    await client.execute('UPDATE shortlist_candidates SET drive_file_id = ? WHERE id = ?', [
+      '../bad',
+      uploaded.candidateId,
+    ]);
+    await assert.rejects(
+      () =>
+        getAuthorizedCandidatePdf('owner-1', uploaded.candidateId, client, storageRoot, {
+          allowDriveRecovery: true,
+        }),
+      (err) => err.status === 404
+    );
+
+    // 4. Valid drive_file_id + allowDriveRecovery:false (legacy default) still throws 404
+    const validDriveId = '1AbCdEfGhIjKlMnOpQrStUvWx';
+    await client.execute('UPDATE shortlist_candidates SET drive_file_id = ? WHERE id = ?', [
+      validDriveId,
+      uploaded.candidateId,
+    ]);
+    await assert.rejects(
+      () => getAuthorizedCandidatePdf('owner-1', uploaded.candidateId, client, storageRoot),
+      (err) => err.status === 404
+    );
+
+    // 5. Unauthorized user NEVER gets recoverable result
+    await assert.rejects(
+      () =>
+        getAuthorizedCandidatePdf('intruder-2', uploaded.candidateId, client, storageRoot, {
+          allowDriveRecovery: true,
+        }),
+      (err) => err.status === 404
+    );
+
+    // 6. Missing local PDF + valid drive_file_id + authorized owner returns structured missing result
+    const missingRes = await getAuthorizedCandidatePdf(
+      'owner-1',
+      uploaded.candidateId,
+      client,
+      storageRoot,
+      { allowDriveRecovery: true }
+    );
+    assert.deepEqual(missingRes, {
+      storageRef: null,
+      filePath: null,
+      ownerUserId: 'owner-1',
+      isRemote: false,
+      missing: true,
+      driveFileId: validDriveId,
+      filename: 'alice.pdf',
+    });
+
+    // 7. Out-of-root local path + valid drive_file_id returns missing:true with null filePath/storageRef
+    await client.execute('UPDATE shortlist_candidates SET resume_storage_path = ? WHERE id = ?', [
+      '/Users/dev/old-path/alice.pdf',
+      uploaded.candidateId,
+    ]);
+    const migratedPathRes = await getAuthorizedCandidatePdf(
+      'owner-1',
+      uploaded.candidateId,
+      client,
+      storageRoot,
+      { allowDriveRecovery: true }
+    );
+    assert.equal(migratedPathRes.missing, true);
+    assert.equal(migratedPathRes.filePath, null);
+    assert.equal(migratedPathRes.storageRef, null);
+    assert.equal(migratedPathRes.driveFileId, validDriveId);
+
+    // 8. NULL resume_storage_path + valid drive_file_id returns missing:true
+    await client.execute('UPDATE shortlist_candidates SET resume_storage_path = NULL WHERE id = ?', [
+      uploaded.candidateId,
+    ]);
+    const nullPathRes = await getAuthorizedCandidatePdf(
+      'owner-1',
+      uploaded.candidateId,
+      client,
+      storageRoot,
+      { allowDriveRecovery: true }
+    );
+    assert.equal(nullPathRes.missing, true);
+    assert.equal(nullPathRes.driveFileId, validDriveId);
+
+    // 9. Remote pg:// ownership mismatch still throws 403 even with allowDriveRecovery:true
+    await client.execute('UPDATE shortlist_candidates SET resume_storage_path = ? WHERE id = ?', [
+      'pg://resumes/other-user/cand.pdf',
+      uploaded.candidateId,
+    ]);
+    await assert.rejects(
+      () =>
+        getAuthorizedCandidatePdf('owner-1', uploaded.candidateId, client, storageRoot, {
+          allowDriveRecovery: true,
+        }),
+      (err) => err.status === 403
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test('ST-02: resolveCandidatePdfResult handles Drive recovery success, failure, invalid bytes, missing Drive ID, and existing files', async () => {
+  const validPdf = makeFakePdfBuffer('st02-recovered');
+  const existing = { candidate: { id: 'cand-1', driveFileId: '1AbCdEfGhIjKlMnOpQrStUvWx' } };
+
+  // 1. Missing local PDF + recovery succeeds with valid PDF
+  let recoverCalls = 0;
+  const okLocal = await resolveCandidatePdfResult({
+    userId: 'owner-1',
+    candidateId: 'cand-1',
+    existing,
+    canReadAll: true,
+    getAuthorizedPdfFn: async () => ({
+      storageRef: null,
+      filePath: null,
+      ownerUserId: 'owner-1',
+      isRemote: false,
+      missing: true,
+      driveFileId: existing.candidate.driveFileId,
+      filename: 'alice.pdf',
+    }),
+    recoverDrivePdfFn: async ({ candidateRow }) => {
+      recoverCalls += 1;
+      assert.equal(candidateRow.user_id, 'owner-1');
+      assert.equal(candidateRow.drive_file_id, existing.candidate.driveFileId);
+      return { buffer: validPdf };
+    },
+  });
+  assert.equal(recoverCalls, 1);
+  assert.equal(okLocal.status, 'buffer');
+  assert.deepEqual(okLocal.buffer, validPdf);
+
+  // 2. Drive recovery throws -> safe missing status (no unhandled exception)
+  const thrown = await resolveCandidatePdfResult({
+    userId: 'owner-1',
+    candidateId: 'cand-1',
+    existing,
+    canReadAll: true,
+    getAuthorizedPdfFn: async () => ({
+      storageRef: null,
+      filePath: null,
+      ownerUserId: 'owner-1',
+      isRemote: false,
+      missing: true,
+      driveFileId: existing.candidate.driveFileId,
+      filename: 'alice.pdf',
+    }),
+    recoverDrivePdfFn: async () => {
+      throw new Error('Drive API 403 simulated');
+    },
+  });
+  assert.deepEqual(thrown, { status: 'missing', error: 'Resume PDF file is unavailable.' });
+
+  // 3. Drive recovery returns invalid non-PDF bytes -> rejected
+  const invalidBytes = await resolveCandidatePdfResult({
+    userId: 'owner-1',
+    candidateId: 'cand-1',
+    existing,
+    canReadAll: true,
+    getAuthorizedPdfFn: async () => ({
+      storageRef: null,
+      filePath: null,
+      ownerUserId: 'owner-1',
+      isRemote: false,
+      missing: true,
+      driveFileId: existing.candidate.driveFileId,
+      filename: 'alice.pdf',
+    }),
+    recoverDrivePdfFn: async () => ({ buffer: Buffer.from('<html>not a pdf</html>') }),
+  });
+  assert.deepEqual(invalidBytes, { status: 'missing', error: 'Resume PDF file is unavailable.' });
+
+  // 4. Remote pg:// missing + valid Drive ID -> recovers from Drive
+  const okRemote = await resolveCandidatePdfResult({
+    userId: 'owner-1',
+    candidateId: 'cand-1',
+    existing,
+    canReadAll: true,
+    getAuthorizedPdfFn: async () => ({
+      storageRef: 'pg://resumes/owner-1/cand-1.pdf',
+      filePath: null,
+      ownerUserId: 'owner-1',
+      isRemote: true,
+      missing: false,
+      driveFileId: existing.candidate.driveFileId,
+      filename: 'alice.pdf',
+    }),
+    readResumePdfFn: async () => null,
+    recoverDrivePdfFn: async () => ({ buffer: validPdf }),
+  });
+  assert.equal(okRemote.status, 'buffer');
+  assert.deepEqual(okRemote.buffer, validPdf);
+
+  // 5. Remote missing + NO Drive ID -> returns missing without calling recover
+  let neverCalled = false;
+  const noDrive = await resolveCandidatePdfResult({
+    userId: 'owner-1',
+    candidateId: 'cand-1',
+    existing: { candidate: { id: 'cand-1', driveFileId: null } },
+    canReadAll: true,
+    getAuthorizedPdfFn: async () => ({
+      storageRef: 'pg://resumes/owner-1/cand-1.pdf',
+      filePath: null,
+      ownerUserId: 'owner-1',
+      isRemote: true,
+      missing: false,
+      driveFileId: null,
+      filename: 'alice.pdf',
+    }),
+    readResumePdfFn: async () => null,
+    recoverDrivePdfFn: async () => {
+      neverCalled = true;
+      return { buffer: validPdf };
+    },
+  });
+  assert.equal(neverCalled, false);
+  assert.equal(noDrive.status, 'missing');
+
+  // 5b. Remote missing + malformed existing Drive ID (rejected by getAuthorizedCandidatePdf) -> never calls recover
+  let malformedCalled = false;
+  const malformedRemote = await resolveCandidatePdfResult({
+    userId: 'owner-1',
+    candidateId: 'cand-1',
+    existing: { candidate: { id: 'cand-1', driveFileId: '../bad' } },
+    canReadAll: true,
+    getAuthorizedPdfFn: async () => ({
+      storageRef: 'pg://resumes/owner-1/cand-1.pdf',
+      filePath: null,
+      ownerUserId: 'owner-1',
+      isRemote: true,
+      missing: false,
+      driveFileId: null,
+      filename: 'alice.pdf',
+    }),
+    readResumePdfFn: async () => null,
+    recoverDrivePdfFn: async () => {
+      malformedCalled = true;
+      return { buffer: validPdf };
+    },
+  });
+  assert.equal(malformedCalled, false);
+  assert.deepEqual(malformedRemote, { status: 'missing', error: 'Resume PDF file is unavailable.' });
+
+  // 6. Existing local file -> returns file path without calling recover
+  const existingLocal = await resolveCandidatePdfResult({
+    userId: 'owner-1',
+    candidateId: 'cand-1',
+    existing,
+    canReadAll: true,
+    getAuthorizedPdfFn: async () => ({
+      storageRef: '/safe/root/owner-1/cand-1.pdf',
+      filePath: '/safe/root/owner-1/cand-1.pdf',
+      ownerUserId: 'owner-1',
+      isRemote: false,
+      missing: false,
+      driveFileId: existing.candidate.driveFileId,
+      filename: 'alice.pdf',
+    }),
+    existsSyncFn: () => true,
+    recoverDrivePdfFn: async () => {
+      neverCalled = true;
+      return { buffer: validPdf };
+    },
+  });
+  assert.equal(neverCalled, false);
+  assert.deepEqual(existingLocal, {
+    status: 'file',
+    filePath: '/safe/root/owner-1/cand-1.pdf',
+    filename: 'alice.pdf',
+  });
 });
