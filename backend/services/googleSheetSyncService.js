@@ -29,8 +29,20 @@ export const SERVICE_ACCOUNT_SCOPES = [
 
 export const GOOGLE_SHEETS_SYNC_SOURCE = 'google_sheets_sync';
 export const MAX_SYNC_PDF_BYTES = 5 * 1024 * 1024;
+export const DEFAULT_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const GOOGLE_API_TIMEOUT_MS = 15000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const PRIMARY_OWNER_EMAIL = 'thalagnanesh101@gmail.com';
+
+export const DEFAULT_CENTRALIZED_GOOGLE_FORM = Object.freeze({
+  spreadsheetId: '1258Afe4HRWMfB9DbC5c439DnjjmHg-IXw8L4rDtimOU',
+  spreadsheetName: 'Gnanesh AI Job Application Form (Responses)',
+  worksheetName: 'Form responses 1',
+  formUrl:
+    'https://docs.google.com/forms/d/e/1FAIpQLSfMjpjKCmv51fo6JlOAICW_9PKv5jyLb-_m7_3VEYn_XQMEhQ/viewform?usp=dialog',
+  targetJobTitle: 'technical support',
+  syncIntervalMs: DEFAULT_SYNC_INTERVAL_MS,
+});
 
 let tokenCache = {
   email: '',
@@ -40,6 +52,57 @@ let tokenCache = {
 
 const activeConnectionSyncs = new Set();
 let autoSyncTimer = null;
+let autoSyncInitialTimer = null;
+let centralizedBootstrapPromise = null;
+
+export function getCentralizedGoogleFormConfig(env = process.env) {
+  const rawSheetId = String(
+    env.GOOGLE_CENTRAL_SPREADSHEET_ID || DEFAULT_CENTRALIZED_GOOGLE_FORM.spreadsheetId
+  ).trim();
+  const spreadsheetId = extractSpreadsheetId(rawSheetId);
+  const rawFormUrl = String(
+    env.GOOGLE_CENTRAL_FORM_URL || DEFAULT_CENTRALIZED_GOOGLE_FORM.formUrl
+  ).trim();
+  const formCheck = parseGoogleFormUrl(rawFormUrl);
+  const worksheetName =
+    String(
+      env.GOOGLE_CENTRAL_WORKSHEET_NAME || DEFAULT_CENTRALIZED_GOOGLE_FORM.worksheetName
+    )
+      .trim()
+      .slice(0, 120) || DEFAULT_CENTRALIZED_GOOGLE_FORM.worksheetName;
+  const spreadsheetName =
+    String(
+      env.GOOGLE_CENTRAL_SPREADSHEET_NAME || DEFAULT_CENTRALIZED_GOOGLE_FORM.spreadsheetName
+    )
+      .trim()
+      .slice(0, 200) || DEFAULT_CENTRALIZED_GOOGLE_FORM.spreadsheetName;
+  const targetJobTitle =
+    String(
+      env.GOOGLE_CENTRAL_JOB_TITLE || DEFAULT_CENTRALIZED_GOOGLE_FORM.targetJobTitle
+    )
+      .trim()
+      .slice(0, 120) || DEFAULT_CENTRALIZED_GOOGLE_FORM.targetJobTitle;
+  const rawInterval = Number(env.GOOGLE_CENTRAL_SYNC_INTERVAL_MS);
+  const syncIntervalMs =
+    Number.isFinite(rawInterval) && rawInterval > 0
+      ? Math.max(60_000, Math.min(60 * 60 * 1000, Math.round(rawInterval)))
+      : DEFAULT_SYNC_INTERVAL_MS;
+
+  const missing = [];
+  if (!spreadsheetId) missing.push('GOOGLE_CENTRAL_SPREADSHEET_ID');
+  if (!formCheck.valid) missing.push('GOOGLE_CENTRAL_FORM_URL');
+
+  return {
+    valid: Boolean(spreadsheetId && formCheck.valid),
+    spreadsheetId: spreadsheetId || null,
+    spreadsheetName,
+    worksheetName,
+    formUrl: formCheck.valid ? formCheck.url : '',
+    targetJobTitle,
+    syncIntervalMs,
+    missing,
+  };
+}
 
 function isUniqueConstraintError(err) {
   const code = String(err?.code || '');
@@ -63,15 +126,52 @@ export function clearServiceAccountTokenCache() {
   tokenCache = { email: '', accessToken: '', expiresAtMs: 0 };
 }
 
+function stripWrappingQuotes(val) {
+  const s = String(val || '').trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function isValidPemPrivateKey(key) {
+  return (
+    typeof key === 'string' &&
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(key) &&
+    /-----END [A-Z0-9 ]*PRIVATE KEY-----/.test(key)
+  );
+}
+
 export function getServiceAccountConfig(env = process.env) {
-  const email = String(env.GOOGLE_SERVICE_ACCOUNT_EMAIL || '').trim();
-  const rawKey = String(env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY || '').trim();
-  const privateKey = rawKey.replace(/\\n/g, '\n');
-  const configured = Boolean(email && privateKey);
+  const email = stripWrappingQuotes(env.GOOGLE_SERVICE_ACCOUNT_EMAIL);
+  const rawKey = stripWrappingQuotes(env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY);
+  const privateKey = rawKey.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\r\n?/g, '\n').trim();
+  const hasEmail = Boolean(email);
+  const hasPrivateKey = Boolean(privateKey);
+  const keyFormatValid = hasPrivateKey && isValidPemPrivateKey(privateKey);
+  const missingVars = [];
+  if (!hasEmail) missingVars.push('GOOGLE_SERVICE_ACCOUNT_EMAIL');
+  if (!hasPrivateKey) missingVars.push('GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY');
+
+  let reason = null;
+  if (!hasEmail && !hasPrivateKey) reason = 'missing_both';
+  else if (!hasEmail) reason = 'missing_email';
+  else if (!hasPrivateKey) reason = 'missing_private_key';
+  else if (!keyFormatValid) reason = 'invalid_private_key_format';
+
+  const configured = hasEmail && hasPrivateKey && keyFormatValid;
   return {
     configured,
     email: configured ? email : null,
     privateKey: configured ? privateKey : null,
+    diagnostic: {
+      configured,
+      hasEmail,
+      hasPrivateKey,
+      keyFormatValid,
+      missingVars,
+      reason,
+    },
   };
 }
 
@@ -80,9 +180,17 @@ export async function getServiceAccountAccessToken({
   fetchImpl = fetch,
   nowMs = Date.now(),
 } = {}) {
-  const { configured, email, privateKey } = getServiceAccountConfig(env);
+  const { configured, email, privateKey, diagnostic } = getServiceAccountConfig(env);
   if (!configured) {
-    const err = new Error('Service Account not configured by admin.');
+    let detail = 'Set GOOGLE_SERVICE_ACCOUNT_EMAIL and GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY.';
+    if (diagnostic?.reason === 'missing_email') {
+      detail = 'Missing GOOGLE_SERVICE_ACCOUNT_EMAIL.';
+    } else if (diagnostic?.reason === 'missing_private_key') {
+      detail = 'Missing GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY.';
+    } else if (diagnostic?.reason === 'invalid_private_key_format') {
+      detail = 'GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY is not a valid PEM private key.';
+    }
+    const err = new Error(`Service Account not configured by admin. ${detail}`);
     err.status = 503;
     throw err;
   }
@@ -462,6 +570,266 @@ export async function listGoogleSheetConnections(
   return (rows || []).map(mapConnectionRow);
 }
 
+async function resolveCentralizedOwnerAndJob({
+  dbClient,
+  actorUserId = null,
+  targetJobTitle = '',
+}) {
+  let ownerRow = await dbClient.queryOne(
+    `SELECT id, email, role FROM users WHERE LOWER(email) = ? LIMIT 1`,
+    [PRIMARY_OWNER_EMAIL]
+  );
+  if (!ownerRow) {
+    ownerRow = await dbClient.queryOne(
+      `SELECT id, email, role FROM users WHERE role = 'main_admin' ORDER BY created_at ASC LIMIT 1`
+    );
+  }
+  if (!ownerRow && actorUserId) {
+    ownerRow = await dbClient.queryOne(
+      `SELECT id, email, role FROM users WHERE id = ? LIMIT 1`,
+      [actorUserId]
+    );
+  }
+  if (!ownerRow?.id) {
+    return { ownerUserId: null, job: null, reason: 'no_admin_user' };
+  }
+
+  const allJobs = await listShortlistJobs(ownerRow.id, dbClient, { includeAll: true });
+  if (!allJobs.length) {
+    return { ownerUserId: ownerRow.id, job: null, reason: 'no_job_opening' };
+  }
+
+  const normTitle = String(targetJobTitle || '').trim().toLowerCase();
+  const matchedJob =
+    (normTitle &&
+      allJobs.find(
+        (j) =>
+          j.userId === ownerRow.id && String(j.title || '').trim().toLowerCase() === normTitle
+      )) ||
+    (normTitle &&
+      allJobs.find((j) => String(j.title || '').trim().toLowerCase() === normTitle)) ||
+    allJobs.find((j) => j.userId === ownerRow.id) ||
+    allJobs[0];
+
+  return { ownerUserId: ownerRow.id, job: matchedJob, reason: null };
+}
+
+/**
+ * Automatically ensures the single centralized Google Form & Response Sheet
+ * connection exists in shortlist_google_connections using Service Account credentials.
+ * - Strictly idempotent and safe under concurrent calls.
+ * - Respects explicit admin Disconnect unless forceReconnect is true.
+ * - Never invents Spreadsheet IDs, Form URLs, or fake job openings.
+ * - Never deletes or modifies existing candidates.
+ */
+export async function ensureCentralizedGoogleFormConnection({
+  actorUserId = null,
+  forceReconnect = false,
+  fetchHeaders = true,
+  dbClient = db,
+  env = process.env,
+  fetchImpl = fetch,
+} = {}) {
+  const run = async () => {
+    const central = getCentralizedGoogleFormConfig(env);
+    if (!central.valid) {
+      return { ensured: false, reason: 'missing_central_config', missing: central.missing, connection: null };
+    }
+
+    const saConfig = getServiceAccountConfig(env);
+    const existing = await dbClient.queryOne(
+      `SELECT * FROM shortlist_google_connections WHERE spreadsheet_id = ? LIMIT 1`,
+      [central.spreadsheetId]
+    );
+
+    if (existing) {
+      if (existing.status === 'disconnected' && !forceReconnect) {
+        return { ensured: false, reason: 'disconnected', connection: mapConnectionRow(existing) };
+      }
+
+      if (
+        existing.auth_mode === 'service_account' &&
+        existing.status === 'active' &&
+        !forceReconnect
+      ) {
+        // Fill missing _formUrl or spreadsheet_name cleanly without clobbering working config
+        let mapping = {};
+        try {
+          mapping = existing.column_mapping_json ? JSON.parse(existing.column_mapping_json) : {};
+        } catch {
+          mapping = {};
+        }
+        const needsFormUrl = !mapping._formUrl && central.formUrl;
+        const needsName = !existing.spreadsheet_name && central.spreadsheetName;
+        if (needsFormUrl || needsName) {
+          const nextMapping = needsFormUrl ? { ...mapping, _formUrl: central.formUrl } : mapping;
+          await dbClient.execute(
+            `UPDATE shortlist_google_connections
+             SET spreadsheet_name = ?, column_mapping_json = ?, updated_at = ?
+             WHERE id = ?`,
+            [
+              existing.spreadsheet_name || central.spreadsheetName,
+              JSON.stringify(nextMapping),
+              new Date().toISOString(),
+              existing.id,
+            ]
+          );
+          const refreshed = await dbClient.queryOne(
+            `SELECT * FROM shortlist_google_connections WHERE id = ?`,
+            [existing.id]
+          );
+          return { ensured: true, created: false, updated: true, connection: mapConnectionRow(refreshed) };
+        }
+        return { ensured: true, created: false, updated: false, connection: mapConnectionRow(existing) };
+      }
+    }
+
+    const { ownerUserId, job, reason } = await resolveCentralizedOwnerAndJob({
+      dbClient,
+      actorUserId,
+      targetJobTitle: central.targetJobTitle,
+    });
+    if (!ownerUserId || !job) {
+      return { ensured: false, reason: reason || 'unresolved_owner_or_job', connection: null };
+    }
+
+    let spreadsheetName = central.spreadsheetName;
+    let worksheetName = central.worksheetName;
+    let mapping = { _formUrl: central.formUrl };
+    let lastError = null;
+
+    if (saConfig.configured && fetchHeaders) {
+      try {
+        const accessToken = await getServiceAccountAccessToken({ env, fetchImpl });
+        const meta = await fetchSpreadsheetMetadata(accessToken, central.spreadsheetId, fetchImpl);
+        spreadsheetName = meta.spreadsheetName || spreadsheetName;
+        const exactTab = meta.tabs.find(
+          (t) => String(t.title || '').trim().toLowerCase() === worksheetName.toLowerCase()
+        );
+        if (exactTab?.title) {
+          worksheetName = exactTab.title;
+        } else if (meta.tabs[0]?.title) {
+          worksheetName = meta.tabs[0].title;
+        }
+        const { headers } = await fetchWorksheetValues(
+          accessToken,
+          central.spreadsheetId,
+          worksheetName,
+          fetchImpl
+        );
+        mapping = {
+          ...suggestColumnMapping(headers),
+          _formUrl: central.formUrl,
+        };
+      } catch (err) {
+        if (err?.status === 403 || err?.status === 404) {
+          lastError = `Cannot access spreadsheet. Please share "${spreadsheetName}" with ${saConfig.email} as Viewer.`;
+        } else {
+          lastError = String(err?.message || 'Unable to verify Google Spreadsheet metadata.').slice(0, 400);
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
+    if (existing) {
+      let existingMapping = {};
+      try {
+        existingMapping = existing.column_mapping_json ? JSON.parse(existing.column_mapping_json) : {};
+      } catch {
+        existingMapping = {};
+      }
+      const mergedMapping =
+        Object.keys(mapping).length > 1
+          ? mapping
+          : { ...existingMapping, _formUrl: existingMapping._formUrl || central.formUrl };
+      await dbClient.execute(
+        `UPDATE shortlist_google_connections
+         SET job_id = ?, auth_mode = 'service_account', google_email = ?,
+             spreadsheet_name = ?, worksheet_name = ?, column_mapping_json = ?,
+             auto_sync_enabled = 1, status = 'active', last_error = ?, updated_at = ?
+         WHERE id = ?`,
+        [
+          existing.job_id || job.id,
+          saConfig.email || existing.google_email || '',
+          spreadsheetName,
+          worksheetName,
+          JSON.stringify(mergedMapping),
+          lastError,
+          now,
+          existing.id,
+        ]
+      );
+      const updated = await dbClient.queryOne(
+        `SELECT * FROM shortlist_google_connections WHERE id = ?`,
+        [existing.id]
+      );
+      return {
+        ensured: true,
+        created: false,
+        reconnected: true,
+        connection: mapConnectionRow(updated),
+        warning: lastError,
+      };
+    }
+
+    const id = `gconn_${crypto.randomUUID()}`;
+    try {
+      await dbClient.execute(
+        `INSERT INTO shortlist_google_connections
+          (id, user_id, job_id, auth_mode, google_email, spreadsheet_id, spreadsheet_name, worksheet_name,
+           column_mapping_json, auto_sync_enabled, status, last_error, created_at, updated_at)
+         VALUES (?, ?, ?, 'service_account', ?, ?, ?, ?, ?, 1, 'active', ?, ?, ?)`,
+        [
+          id,
+          ownerUserId,
+          job.id,
+          saConfig.email || '',
+          central.spreadsheetId,
+          spreadsheetName,
+          worksheetName,
+          JSON.stringify(mapping),
+          lastError,
+          now,
+          now,
+        ]
+      );
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        const concurrent = await dbClient.queryOne(
+          `SELECT * FROM shortlist_google_connections WHERE spreadsheet_id = ? LIMIT 1`,
+          [central.spreadsheetId]
+        );
+        return {
+          ensured: Boolean(concurrent && concurrent.status !== 'disconnected'),
+          created: false,
+          connection: mapConnectionRow(concurrent),
+        };
+      }
+      throw err;
+    }
+
+    const inserted = await dbClient.queryOne(
+      `SELECT * FROM shortlist_google_connections WHERE id = ?`,
+      [id]
+    );
+    return {
+      ensured: true,
+      created: true,
+      connection: mapConnectionRow(inserted),
+      warning: lastError,
+    };
+  };
+
+  if (dbClient === db) {
+    if (centralizedBootstrapPromise) return centralizedBootstrapPromise;
+    centralizedBootstrapPromise = run().finally(() => {
+      centralizedBootstrapPromise = null;
+    });
+    return centralizedBootstrapPromise;
+  }
+  return run();
+}
+
 export async function verifyAndConnectSheet(
   userId,
   { jobId, spreadsheetUrl, formUrl = '', worksheetName, autoSyncEnabled = true } = {},
@@ -777,6 +1145,7 @@ export async function syncConnectionRows(
   const startedAt = new Date().toISOString();
   let totalRows = 0;
   let importedCount = 0;
+  let updatedCount = 0;
   let skippedDuplicateCount = 0;
   let failedCount = 0;
   let lastErrorMsg = null;
@@ -817,28 +1186,22 @@ export async function syncConnectionRows(
       const sourceRowKey = `${conn.spreadsheet_id}:${conn.worksheet_name}:row:${rowNumber}`;
 
       // Duplicate row prevention before downloading PDF or calling Gemini.
-      // Safe retry: if a previous attempt failed (Drive 404 / missing PDF, unconfigured JD,
-      // or transient AI failure — NOT scanned PDF), allow manual/initial sync to retry and
-      // UPDATE that exact existing row (zero duplicates).
+      // Uses stable row key `${spreadsheet_id}:${worksheet_name}:row:${rowNumber}`.
+      // Handles edited responses safely in place (zero duplicates):
+      // - Unchanged non-failed row -> skipped as duplicate.
+      // - Metadata-only edit (same drive_file_id) -> updates contact/metadata fields in place
+      //   while preserving recruiter decision, score, and stored PDF.
+      // - Resume link replaced (drive_file_id changed) -> re-downloads & re-analyzes in place
+      //   without deleting valid existing data on download failure.
+      // - Failed row (non-scanned) -> retried on manual/initial sync, or auto-sync when edited.
       const existingByRow = await dbClient.queryOne(
-        `SELECT id, status, job_id, resume_storage_path, resume_filename, analysis_error
+        `SELECT id, status, job_id, full_name, email, phone, experience_label, applied_position,
+                portfolio_url, submitted_skills_json, resume_storage_path, resume_filename,
+                drive_file_id, analysis_error
          FROM shortlist_candidates
          WHERE user_id = ? AND source_connection_id = ? AND source_row_key = ?`,
         [ownerUserId, connectionId, sourceRowKey]
       );
-      const isExistingScannedPdf = /scanned or image-only pdf/i.test(
-        String(existingByRow?.analysis_error || '')
-      );
-      const isRetryableFailedRow =
-        Boolean(existingByRow) &&
-        existingByRow.status === 'failed' &&
-        !isExistingScannedPdf &&
-        (triggerType === 'manual' || triggerType === 'initial');
-
-      if (existingByRow && !isRetryableFailedRow) {
-        skippedDuplicateCount += 1;
-        continue;
-      }
 
       const rowData = mapRowValues(headers, rowArr, mapping);
       const normalizedPortfolio = normalizeSubmittedPortfolioUrl(rowData.portfolioUrl);
@@ -854,6 +1217,7 @@ export async function syncConnectionRows(
         .map((s) => s.trim())
         .filter(Boolean)
         .slice(0, 40);
+      const submittedSkillsJson = JSON.stringify(submittedSkills);
 
       let appliedAt = new Date().toISOString();
       if (rowData.appliedAt) {
@@ -862,8 +1226,64 @@ export async function syncConnectionRows(
       }
 
       const fileId = extractDriveFileId(rowData.resumeUrl);
-      const candidateId = isRetryableFailedRow ? existingByRow.id : `cand_${crypto.randomUUID()}`;
+      const existingDriveId = String(existingByRow?.drive_file_id || '').trim() || null;
+      const driveFileChanged = Boolean(existingByRow && fileId && fileId !== existingDriveId);
+      const nextFullName = rowData.fullName.slice(0, 120);
+      const nextPhone = rowData.phone || null;
+      const nextExp = rowData.experience.slice(0, 100);
+      const nextPosition = (appliedRoleLabel || (matchedJob?.title || 'Unspecified Role')).slice(0, 120);
+      const metadataChanged = Boolean(
+        existingByRow &&
+          (nextFullName !== String(existingByRow.full_name || '') ||
+            (email || null) !== (existingByRow.email || null) ||
+            (nextPhone || null) !== (existingByRow.phone || null) ||
+            nextExp !== String(existingByRow.experience_label || '') ||
+            (appliedRoleLabel &&
+              appliedRoleLabel.slice(0, 120) !== String(existingByRow.applied_position || '')) ||
+            (portfolioUrlValue || null) !== (existingByRow.portfolio_url || null) ||
+            submittedSkillsJson !== String(existingByRow.submitted_skills_json || '[]'))
+      );
+
+      const isExistingScannedPdf = /scanned or image-only pdf/i.test(
+        String(existingByRow?.analysis_error || '')
+      );
+      const isRetryableFailedRow =
+        Boolean(existingByRow) &&
+        existingByRow.status === 'failed' &&
+        ((!isExistingScannedPdf && (triggerType === 'manual' || triggerType === 'initial')) ||
+          driveFileChanged ||
+          (existingByRow.job_id === UNCONFIGURED_JOB_ID && Boolean(matchedJob)));
       const nowIso = new Date().toISOString();
+
+      if (existingByRow && !isRetryableFailedRow && !driveFileChanged) {
+        if (metadataChanged) {
+          await dbClient.execute(
+            `UPDATE shortlist_candidates
+             SET full_name = ?, email = ?, phone = ?, experience_label = ?,
+                 applied_position = ?, portfolio_url = ?, submitted_skills_json = ?, updated_at = ?
+             WHERE id = ? AND user_id = ?`,
+            [
+              nextFullName,
+              email,
+              nextPhone,
+              nextExp,
+              appliedRoleLabel ? appliedRoleLabel.slice(0, 120) : existingByRow.applied_position,
+              portfolioUrlValue,
+              submittedSkillsJson,
+              nowIso,
+              existingByRow.id,
+              ownerUserId,
+            ]
+          );
+          updatedCount += 1;
+        } else {
+          skippedDuplicateCount += 1;
+        }
+        continue;
+      }
+
+      const isUpdatingExistingRow = Boolean(existingByRow && (isRetryableFailedRow || driveFileChanged));
+      const candidateId = isUpdatingExistingRow ? existingByRow.id : `cand_${crypto.randomUUID()}`;
 
       if (!fileId) {
         failedCount += 1;
@@ -908,7 +1328,7 @@ export async function syncConnectionRows(
 
       let pdfData = null;
       let reusedExistingPdf = false;
-      if (isRetryableFailedRow && existingByRow?.resume_storage_path) {
+      if (isRetryableFailedRow && !driveFileChanged && existingByRow?.resume_storage_path) {
         try {
           const existingBuf = await readResumePdf({
             storageRef: existingByRow.resume_storage_path,
@@ -937,6 +1357,11 @@ export async function syncConnectionRows(
         } catch (dlErr) {
           failedCount += 1;
           lastErrorMsg = dlErr?.message || `Row ${rowNumber}: Drive PDF download failed.`;
+          // If an existing analyzed candidate replaced their Drive file and download fails,
+          // preserve their existing valid PDF, score, and recruiter status instead of wiping them.
+          if (driveFileChanged && existingByRow?.status !== 'failed') {
+            continue;
+          }
           if (isRetryableFailedRow) {
             await dbClient.execute(
               `UPDATE shortlist_candidates
@@ -1008,7 +1433,7 @@ export async function syncConnectionRows(
         failedCount += 1;
         lastErrorMsg = missingMsg;
         try {
-          if (isRetryableFailedRow) {
+          if (isUpdatingExistingRow) {
             await dbClient.execute(
               `UPDATE shortlist_candidates
                SET job_id = ?, applied_position = ?, portfolio_url = ?, resume_storage_path = ?, resume_sha256 = ?,
@@ -1090,7 +1515,7 @@ export async function syncConnectionRows(
       const job = matchedJob;
 
       try {
-        if (isRetryableFailedRow) {
+        if (isUpdatingExistingRow) {
           await dbClient.execute(
             `UPDATE shortlist_candidates
              SET job_id = ?, full_name = ?, email = ?, phone = ?, experience_label = ?, applied_position = ?,
@@ -1233,7 +1658,7 @@ export async function syncConnectionRows(
     }
 
     const finishedAt = new Date().toISOString();
-    const runStatus = failedCount > 0 && importedCount === 0 ? 'failed' : 'completed';
+    const runStatus = failedCount > 0 && importedCount === 0 && updatedCount === 0 ? 'failed' : 'completed';
 
     await dbClient.execute(
       `UPDATE shortlist_sync_runs
@@ -1242,22 +1667,33 @@ export async function syncConnectionRows(
        WHERE id = ?`,
       [runStatus, totalRows, importedCount, skippedDuplicateCount, failedCount, lastErrorMsg, finishedAt, runId]
     );
-    await dbClient.execute(
-      `UPDATE shortlist_google_connections
-       SET last_synced_at = ?, last_error = ?, updated_at = ?
-       WHERE id = ? AND user_id = ?`,
-      [finishedAt, lastErrorMsg, finishedAt, connectionId, ownerUserId]
-    );
+    // Only advance last_synced_at on successful/completed syncs; preserve prior timestamp on failure.
+    if (runStatus === 'completed') {
+      await dbClient.execute(
+        `UPDATE shortlist_google_connections
+         SET last_synced_at = ?, last_error = ?, updated_at = ?
+         WHERE id = ? AND user_id = ?`,
+        [finishedAt, lastErrorMsg, finishedAt, connectionId, ownerUserId]
+      );
+    } else {
+      await dbClient.execute(
+        `UPDATE shortlist_google_connections
+         SET last_error = ?, updated_at = ?
+         WHERE id = ? AND user_id = ?`,
+        [lastErrorMsg, finishedAt, connectionId, ownerUserId]
+      );
+    }
 
     return {
       runId,
       status: runStatus,
       totalRows,
       importedCount,
+      updatedCount,
       skippedDuplicateCount,
       failedCount,
       lastError: lastErrorMsg,
-      syncedAt: finishedAt,
+      syncedAt: runStatus === 'completed' ? finishedAt : conn.last_synced_at || null,
     };
   } catch (err) {
     const finishedAt = new Date().toISOString();
@@ -1345,9 +1781,28 @@ export async function runAutoSyncCycle({ dbClient = db, env = process.env, fetch
   }
 }
 
-export function startGoogleSheetAutoSync(intervalMs = 5 * 60 * 1000) {
+export function startGoogleSheetAutoSync(
+  intervalMs = getCentralizedGoogleFormConfig().syncIntervalMs,
+  { runInitialDelayMs = 3000 } = {}
+) {
   if (autoSyncTimer) return autoSyncTimer;
   if (!getServiceAccountConfig().configured) return null;
+
+  if (runInitialDelayMs >= 0 && !autoSyncInitialTimer) {
+    autoSyncInitialTimer = setTimeout(() => {
+      autoSyncInitialTimer = null;
+      ensureCentralizedGoogleFormConnection({ fetchHeaders: true })
+        .catch(() => {})
+        .finally(() => {
+          runAutoSyncCycle().catch((err) => {
+            console.error('[GoogleSheetAutoSync] Initial cycle error:', err?.message || 'Unknown error');
+          });
+        });
+    }, runInitialDelayMs);
+    if (typeof autoSyncInitialTimer.unref === 'function') {
+      autoSyncInitialTimer.unref();
+    }
+  }
 
   autoSyncTimer = setInterval(() => {
     runAutoSyncCycle().catch((err) => {
@@ -1361,6 +1816,10 @@ export function startGoogleSheetAutoSync(intervalMs = 5 * 60 * 1000) {
 }
 
 export function stopGoogleSheetAutoSync() {
+  if (autoSyncInitialTimer) {
+    clearTimeout(autoSyncInitialTimer);
+    autoSyncInitialTimer = null;
+  }
   if (autoSyncTimer) {
     clearInterval(autoSyncTimer);
     autoSyncTimer = null;

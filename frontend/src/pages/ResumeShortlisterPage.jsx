@@ -246,6 +246,11 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
       const url = api.shortlister.getExportExcelUrl(params);
       const res = await fetch(url, { credentials: 'include' });
       if (!res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const body = await res.json().catch(() => null);
+          throw new Error(body?.error || `Excel export failed (HTTP ${res.status}).`);
+        }
         const errText = await res.text().catch(() => '');
         throw new Error(errText || `Excel export failed (HTTP ${res.status}).`);
       }

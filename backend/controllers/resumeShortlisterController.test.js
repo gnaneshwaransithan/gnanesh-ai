@@ -178,6 +178,13 @@ test('Resume Shortlister HTTP API enforces auth, CSRF, validation, ownership, an
     const xlsxBuf = Buffer.from(await xlsxRes.arrayBuffer());
     assert.ok(xlsxBuf.length > 0 && xlsxBuf[0] === 0x50 && xlsxBuf[1] === 0x4b);
 
+    // Uppercase/padded restricted source must still be normalized and blocked with 403 for regular users
+    const upperRestrictedRes = await fetch(
+      `${srv.ctrlUrl}/api/shortlister/export.xlsx?source=%20GOOGLE_SHEETS%20&scope=all`,
+      { headers: userAHeaders }
+    );
+    assert.equal(upperRestrictedRes.status, 403);
+
     assert.equal((await fetch(`${srv.prodUrl}/api/public/apply/test-slug`)).status, 404);
     assert.equal((await fetch(`${srv.prodUrl}/api/shortlister/export.csv`)).status, 404);
   } finally {

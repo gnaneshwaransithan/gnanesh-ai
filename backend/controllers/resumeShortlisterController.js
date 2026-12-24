@@ -3,6 +3,8 @@ import db from '../database/db.js';
 import {
   connectGoogleForm,
   disconnectGoogleSheetConnection,
+  ensureCentralizedGoogleFormConnection,
+  getCentralizedGoogleFormConfig,
   getServiceAccountConfig,
   listGoogleSheetConnections,
   syncConnectionRows,
@@ -362,7 +364,9 @@ export async function downloadCandidatePdfHandler(req, res, next) {
 export async function exportCandidatesExcelHandler(req, res, next) {
   try {
     const canReadAll = canReadAllCandidates(req);
-    const rawSource = String(req.query.source || (canReadAll ? 'all' : 'manual_pdf'));
+    const rawSource = String(req.query.source || (canReadAll ? 'all' : 'manual_pdf'))
+      .trim()
+      .toLowerCase();
     const allowedSources = new Set([
       'google_sheets',
       'form_submissions',
@@ -426,6 +430,11 @@ export async function exportCandidatesExcelHandler(req, res, next) {
 export async function getGoogleSheetStatusHandler(req, res, next) {
   try {
     const config = getServiceAccountConfig();
+    const centralizedForm = getCentralizedGoogleFormConfig();
+    await ensureCentralizedGoogleFormConnection({
+      actorUserId: req.user?.id || null,
+      fetchHeaders: config.configured,
+    }).catch(() => {});
     const connections = await listGoogleSheetConnections(req.user.id, {
       jobId: req.query.jobId || undefined,
       centralized: true,
@@ -433,7 +442,48 @@ export async function getGoogleSheetStatusHandler(req, res, next) {
     return res.json({
       configured: config.configured,
       serviceAccountEmail: config.email,
+      serviceAccountStatus: config.diagnostic,
+      centralizedForm,
       connections,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function reconnectCentralizedGoogleFormHandler(req, res, next) {
+  try {
+    const result = await ensureCentralizedGoogleFormConnection({
+      actorUserId: req.user?.id || null,
+      forceReconnect: true,
+      fetchHeaders: true,
+    });
+    if (!result.ensured || !result.connection?.id) {
+      const status = result.reason === 'missing_central_config' ? 503 : 400;
+      const msg =
+        result.reason === 'no_job_opening'
+          ? 'Create a job opening in Resume Shortlister first to connect the centralized Google Form.'
+          : result.reason === 'missing_central_config'
+            ? `Centralized Google Form configuration is incomplete (${(result.missing || []).join(', ')}).`
+            : 'Unable to reconnect the centralized Google Form.';
+      return res.status(status).json({ error: msg, reason: result.reason });
+    }
+    let syncResult = null;
+    if (req.body?.syncImmediately !== false && getServiceAccountConfig().configured) {
+      try {
+        syncResult = await syncConnectionRows(req.user.id, result.connection.id, {
+          triggerType: 'manual',
+          centralized: true,
+        });
+      } catch (syncErr) {
+        syncResult = { status: 'failed', error: syncErr?.message || 'Initial sync failed.' };
+      }
+    }
+    return res.json({
+      connected: true,
+      connection: result.connection,
+      warning: result.warning || null,
+      syncResult,
     });
   } catch (err) {
     return next(err);
@@ -504,9 +554,19 @@ export async function connectGoogleFormHandler(req, res, next) {
 export async function getAdminOverviewHandler(req, res, next) {
   try {
     const config = getServiceAccountConfig();
-    const [jobs, connections, sourceCountRows, userData] = await Promise.all([
+    const centralizedForm = getCentralizedGoogleFormConfig();
+    const bootstrapResult = await ensureCentralizedGoogleFormConnection({
+      actorUserId: req.user?.id || null,
+      fetchHeaders: config.configured,
+    }).catch((bootErr) => ({ ensured: false, reason: 'error', warning: bootErr?.message || null }));
+    const [jobs, connections, legacyConnRows, sourceCountRows, userData] = await Promise.all([
       listShortlistJobs(req.user.id, undefined, { includeAll: true }),
       listGoogleSheetConnections(req.user.id, { centralized: true }),
+      db.query(
+        `SELECT COUNT(*) AS cnt
+         FROM shortlist_google_connections
+         WHERE auth_mode != 'service_account' AND status != 'disconnected'`
+      ),
       db.query(
         `SELECT COALESCE(source, 'manual_pdf') AS source, COUNT(*) AS cnt
          FROM shortlist_candidates
@@ -514,6 +574,7 @@ export async function getAdminOverviewHandler(req, res, next) {
       ),
       listManagedUsers({ limit: 1 }),
     ]);
+    const legacyConnectionsCount = Number(legacyConnRows?.[0]?.cnt) || 0;
     let googleFormCount = 0;
     let manualUploadCount = 0;
     let publicFormCount = 0;
@@ -530,9 +591,16 @@ export async function getAdminOverviewHandler(req, res, next) {
     return res.json({
       configured: config.configured,
       serviceAccountEmail: config.email,
+      serviceAccountStatus: config.diagnostic,
+      centralizedForm: {
+        ...centralizedForm,
+        disconnected: bootstrapResult?.reason === 'disconnected',
+        missingJobOpening: bootstrapResult?.reason === 'no_job_opening',
+      },
       counts: {
         jobs: jobs.length,
         connectedForms: connections.length,
+        legacyConnectionsCount,
         googleFormCandidates: googleFormCount,
         publicFormCandidates: publicFormCount,
         manualUploadCandidates: manualUploadCount,

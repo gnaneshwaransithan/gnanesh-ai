@@ -104,7 +104,8 @@ export default function AdminPanelPage({ user, onOpenShortlister }) {
   const [section, setSection] = useState('accounts'); // 'accounts' | 'audit' | 'google'
   const [loading, setLoading] = useState(true);
   const [configured, setConfigured] = useState(false);
-  const [serviceAccountEmail, setServiceAccountEmail] = useState('');
+  const [serviceAccountStatus, setServiceAccountStatus] = useState(null);
+  const [centralizedForm, setCentralizedForm] = useState(null);
   const [jobs, setJobs] = useState([]);
   const [connections, setConnections] = useState([]);
   const [counts, setCounts] = useState({});
@@ -164,13 +165,8 @@ export default function AdminPanelPage({ user, onOpenShortlister }) {
   const [auditLoading, setAuditLoading] = useState(false);
 
   // Google Form integration state
-  const [targetJobId, setTargetJobId] = useState('');
-  const [formUrl, setFormUrl] = useState('');
-  const [spreadsheetUrl, setSpreadsheetUrl] = useState('');
-  const [needsSheetUrl, setNeedsSheetUrl] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
   const [syncingId, setSyncingId] = useState(null);
-  const [copiedEmail, setCopiedEmail] = useState(false);
 
   const [err, setErr] = useState('');
   const [msg, setMsg] = useState('');
@@ -207,12 +203,10 @@ export default function AdminPanelPage({ user, onOpenShortlister }) {
         }),
       ]);
       setConfigured(Boolean(overviewRes?.configured));
-      setServiceAccountEmail(overviewRes?.serviceAccountEmail || '');
+      setServiceAccountStatus(overviewRes?.serviceAccountStatus || null);
+      setCentralizedForm(overviewRes?.centralizedForm || null);
       const loadedJobs = Array.isArray(overviewRes?.jobs) ? overviewRes.jobs : [];
       setJobs(loadedJobs);
-      setTargetJobId((prev) =>
-        prev && loadedJobs.some((j) => j.id === prev) ? prev : loadedJobs[0]?.id || ''
-      );
       setConnections(Array.isArray(overviewRes?.connections) ? overviewRes.connections : []);
       if (overviewRes?.counts) setCounts(overviewRes.counts);
       setUsers(Array.isArray(usersRes?.users) ? usersRes.users : []);
@@ -403,58 +397,28 @@ export default function AdminPanelPage({ user, onOpenShortlister }) {
     }
   };
 
-  const handleCopyServiceEmail = async () => {
-    if (!serviceAccountEmail) return;
-    try {
-      await navigator.clipboard.writeText(serviceAccountEmail);
-      setCopiedEmail(true);
-      setTimeout(() => setCopiedEmail(false), 2000);
-    } catch {
-      setErr('Could not copy email automatically.');
-    }
-  };
-
-  const handleConnectForm = async (e) => {
-    e.preventDefault();
-    if (!targetJobId) {
-      setErr('Please select a target job opening first.');
-      return;
-    }
-    if (!formUrl.trim()) {
-      setErr('Please paste your Google Form URL.');
-      return;
-    }
+  const handleReconnectCentralized = async () => {
     setGoogleBusy(true);
     setErr('');
     setMsg('');
     try {
-      const res = await api.shortlister.connectGoogleForm({
-        jobId: targetJobId,
-        formUrl: formUrl.trim(),
-        spreadsheetUrl: spreadsheetUrl.trim() || undefined,
-        autoSyncEnabled: true,
-        syncImmediately: true,
-      });
-      if (res?.needsResponseSheetUrl) {
-        setNeedsSheetUrl(true);
-        setMsg(
-          res.message ||
-            'Paste the linked Google Response Sheet URL once below to complete connection.'
-        );
-        return;
-      }
-      setNeedsSheetUrl(false);
-      setFormUrl('');
-      setSpreadsheetUrl('');
+      const res = await api.shortlister.reconnectCentralizedGoogleForm({ syncImmediately: true });
       const s = res?.syncResult || {};
-      setMsg(
-        s.error
-          ? `Google Form connected, but initial sync reported: ${s.error}`
-          : `Google Form connected! Synced ${s.importedCount ?? 0} new, ${s.skippedDuplicateCount ?? 0} duplicate(s)${s.failedCount ? `, ${s.failedCount} failed` : ''}.`
-      );
+      if (s.status === 'failed' || s.error) {
+        setErr(
+          s.lastError ||
+            s.error ||
+            res?.warning ||
+            'Centralized Google Form reconnected, but initial sync reported an error.'
+        );
+      } else {
+        setMsg(
+          `Centralized Google Form reconnected! Synced ${s.importedCount ?? 0} new, ${s.updatedCount ?? 0} updated, ${s.skippedDuplicateCount ?? 0} duplicate(s) skipped${s.failedCount ? `, ${s.failedCount} failed` : ''}.`
+        );
+      }
       await loadOverviewAndUsers();
     } catch (error) {
-      setErr(error?.message || 'Failed to connect Google Form.');
+      setErr(error?.message || 'Failed to reconnect centralized Google Form.');
     } finally {
       setGoogleBusy(false);
     }
@@ -467,9 +431,16 @@ export default function AdminPanelPage({ user, onOpenShortlister }) {
     try {
       const res = await api.shortlister.syncGoogleSheetNow(connectionId);
       const s = res?.syncResult || {};
-      setMsg(
-        `Sync complete: ${s.importedCount ?? 0} imported, ${s.skippedDuplicateCount ?? 0} duplicate(s) skipped${s.failedCount ? `, ${s.failedCount} failed` : ''}.`
-      );
+      if (s.status === 'failed') {
+        setErr(
+          s.lastError ||
+            `Sync failed: ${s.failedCount ?? 0} row(s) failed, ${s.importedCount ?? 0} imported.`
+        );
+      } else {
+        setMsg(
+          `Sync complete: ${s.importedCount ?? 0} imported${s.updatedCount ? `, ${s.updatedCount} updated` : ''}, ${s.skippedDuplicateCount ?? 0} duplicate(s) skipped${s.failedCount ? `, ${s.failedCount} failed` : ''}.`
+        );
+      }
       await loadOverviewAndUsers();
     } catch (error) {
       setErr(error?.message || 'Sync failed.');
@@ -1214,12 +1185,32 @@ export default function AdminPanelPage({ user, onOpenShortlister }) {
           </div>
 
           {!configured && !loading ? (
-            <div className="alert alert-error" style={{ fontSize: 13 }}>
-              <AlertCircle size={15} />
-              <span>
-                <strong>Service Account not configured by admin.</strong> Set{' '}
-                <code>GOOGLE_SERVICE_ACCOUNT_EMAIL</code> and <code>GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY</code> in backend environment settings.
-              </span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="alert alert-error" style={{ fontSize: 13 }}>
+                <AlertCircle size={15} />
+                <span>
+                  <strong>Service Account not configured by admin.</strong>{' '}
+                  {serviceAccountStatus?.reason === 'invalid_private_key_format' ? (
+                    <>
+                      <code>GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY</code> is set but is not a valid PEM private key. Paste the full key including <code>-----BEGIN PRIVATE KEY-----</code> and <code>-----END PRIVATE KEY-----</code>.
+                    </>
+                  ) : serviceAccountStatus?.missingVars?.length > 0 ? (
+                    <>
+                      Missing backend environment variable(s):{' '}
+                      <code>{serviceAccountStatus.missingVars.join(', ')}</code>.
+                    </>
+                  ) : (
+                    <>
+                      Set <code>GOOGLE_SERVICE_ACCOUNT_EMAIL</code> and <code>GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY</code> in backend environment settings.
+                    </>
+                  )}
+                </span>
+              </div>
+              {(counts.legacyConnectionsCount || 0) > 0 && (
+                <div style={{ fontSize: 12.5, color: '#64748B' }}>
+                  Note: {counts.legacyConnectionsCount} legacy non-Service-Account connection record(s) exist in the database. Configure the Service Account environment variables and reconnect the Google Form to resume automatic syncing.
+                </div>
+              )}
             </div>
           ) : connections.length > 0 ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -1274,47 +1265,52 @@ export default function AdminPanelPage({ user, onOpenShortlister }) {
             </div>
           ) : jobs.length === 0 ? (
             <div style={{ fontSize: 13, color: '#64748B' }}>
-              Create a job opening in <strong>Resume Shortlister</strong> first to connect your Google Form.
+              Create a job opening in <strong>Resume Shortlister</strong> first so the centralized Google Form can connect automatically.
             </div>
           ) : (
-            <form onSubmit={handleConnectForm} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 220 }}>
-                  <label htmlFor="admin-job-select" style={{ fontSize: 12.5, fontWeight: 600 }}>Target Job Opening</label>
-                  <select id="admin-job-select" className="form-input" value={targetJobId} onChange={(e) => setTargetJobId(e.target.value)}>
-                    {jobs.map((j) => (
-                      <option key={j.id} value={j.id}>{j.title}</option>
-                    ))}
-                  </select>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 12,
+                flexWrap: 'wrap',
+                padding: '14px 16px',
+                borderRadius: 10,
+                border: '1px solid #E2E8F0',
+                background: '#F8FAFC',
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 240, flex: 1 }}>
+                <div style={{ fontSize: 14, fontWeight: 600 }}>
+                  {centralizedForm?.spreadsheetName || 'Centralized Google Form'}{' '}
+                  {centralizedForm?.targetJobTitle && (
+                    <span style={{ fontWeight: 400, color: '#64748B' }}>&middot; {centralizedForm.targetJobTitle}</span>
+                  )}
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, flex: 1, minWidth: 260 }}>
-                  <label htmlFor="admin-form-url" style={{ fontSize: 12.5, fontWeight: 600 }}>Google Form URL</label>
-                  <input id="admin-form-url" type="url" className="form-input" placeholder="https://docs.google.com/forms/d/e/.../viewform" value={formUrl} onChange={(e) => setFormUrl(e.target.value)} required />
+                <div style={{ fontSize: 12, color: '#64748B' }}>
+                  Tab: {centralizedForm?.worksheetName || 'Form responses 1'} &middot; Status:{' '}
+                  {centralizedForm?.disconnected ? 'disconnected' : 'awaiting automatic connection'}
                 </div>
-                <button type="submit" className="adm-btn-primary" disabled={googleBusy}>
+                {centralizedForm?.formUrl && /^https?:\/\//i.test(centralizedForm.formUrl) && (
+                  <a href={centralizedForm.formUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize: 12, color: '#4F46E5', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <ExternalLink size={12} />
+                    <span>Open linked Google Form</span>
+                  </a>
+                )}
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="adm-btn-primary"
+                  disabled={googleBusy || !configured}
+                  onClick={handleReconnectCentralized}
+                >
                   {googleBusy ? <Loader2 size={14} className="spin" /> : <Link2 size={14} />}
-                  <span>{needsSheetUrl ? 'Connect & Sync' : 'Connect Form'}</span>
+                  <span>Reconnect Centralized Form</span>
                 </button>
               </div>
-              {needsSheetUrl && (
-                <div style={{ border: '1px solid #C7D2FE', borderRadius: 10, padding: 14, background: '#F5F7FF', display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  <div style={{ fontSize: 12.5 }}>
-                    <strong>One-Time Setup:</strong> Share your Form&rsquo;s linked <strong>Google Sheet</strong> and <strong>Drive resume upload folder</strong> as <strong>Viewer</strong> with this email:
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    <input readOnly className="form-input" value={serviceAccountEmail} style={{ flex: 1, minWidth: 240, fontFamily: 'monospace', fontSize: 12 }} />
-                    <button type="button" className="adm-tool-btn" onClick={handleCopyServiceEmail}>
-                      {copiedEmail ? <Check size={13} /> : <Copy size={13} />}
-                      <span>{copiedEmail ? 'Copied!' : 'Copy Email'}</span>
-                    </button>
-                  </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <label htmlFor="admin-sheet-url" style={{ fontSize: 12.5, fontWeight: 600 }}>Linked Google Response Sheet URL</label>
-                    <input id="admin-sheet-url" type="url" className="form-input" placeholder="https://docs.google.com/spreadsheets/d/..." value={spreadsheetUrl} onChange={(e) => setSpreadsheetUrl(e.target.value)} required />
-                  </div>
-                </div>
-              )}
-            </form>
+            </div>
           )}
         </section>
       )}
