@@ -35,12 +35,13 @@ function safeExternalHttpUrl(rawUrl) {
 
 function formatStatusLabel(status) {
   const map = {
-    price_found: 'Success',
+    price_found: 'Verified',
     price_unavailable: 'Unavailable',
-    access_blocked: 'Blocked/Restricted',
+    access_blocked: 'Blocked / Restricted',
     invalid_url: 'Invalid URL',
     product_mismatch: 'Mismatch',
     timed_out: 'Timed Out',
+    error: 'Error',
   };
   return map[status] || status || 'Checked';
 }
@@ -141,6 +142,20 @@ export default function ProductComparisonPage() {
   const runComparison = async (nextQuery, { trackedId = null } = {}) => {
     const q = String(nextQuery || '').trim();
     if (!q || loading) return;
+    const tokens = q.split(/[\n,\s]+/).map((s) => s.trim()).filter(Boolean);
+    const hasDangerousScheme = tokens.some((t) => /^(?:javascript|data|vbscript):/i.test(t));
+    const hasInvalidScheme = tokens.some(
+      (t) =>
+        /^(?:javascript|data|vbscript|file|ftp|mailto|tel|about|blob):/i.test(t) ||
+        (/^[a-z][a-z0-9+.-]*:\/\//i.test(t) && !/^https?:\/\//i.test(t))
+    );
+    const hasValidHttpUrl = tokens.some((t) => /^https?:\/\//i.test(t) || /^www\./i.test(t));
+    if (hasDangerousScheme || (hasInvalidScheme && !hasValidHttpUrl)) {
+      setQuery(q);
+      setComparison(null);
+      setError('Only http:// and https:// product URLs are supported.');
+      return;
+    }
     setQuery(q);
     setLoading(true);
     setCheckingTrackedId(trackedId);
@@ -223,9 +238,15 @@ export default function ProductComparisonPage() {
       };
     }
     const offers = comparison.offers || [];
-    const priced = offers
-      .map((o) => Number(o.currentPrice))
-      .filter((n) => Number.isFinite(n) && n > 0);
+    const pricedOffers = offers.filter((o) => Number.isFinite(Number(o.currentPrice)) && Number(o.currentPrice) > 0);
+    const currencySet = new Set(
+      pricedOffers.map((o) => String(o.currency || '').trim().toUpperCase()).filter(Boolean)
+    );
+    const hasMissingCurrency = pricedOffers.some((o) => !String(o.currency || '').trim());
+    const mixedCurrency =
+      comparison.offersCurrencyUniform === false ||
+      (pricedOffers.length > 1 && (hasMissingCurrency || currencySet.size > 1));
+    const priced = mixedCurrency ? [] : pricedOffers.map((o) => Number(o.currentPrice));
     const currency =
       offers.find((o) => o.currency)?.currency || comparison.priceHistory?.currency || 'INR';
     const min = priced.length > 0 ? Math.min(...priced) : null;
@@ -236,17 +257,19 @@ export default function ProductComparisonPage() {
     const retailerStatuses =
       comparison.sourceGroups?.retailers || comparison.retailerStatuses || [];
     const blockedCount = retailerStatuses.filter((r) => r.status !== 'price_found').length;
-    const totalStores = offers.length + blockedCount;
+    const availableCount = offers.length;
+    const totalStores = Math.max(availableCount, availableCount + blockedCount);
 
     return {
-      bestPrice: min !== null ? formatCurrencyPrice(currency, min) : '—',
-      highestPrice: max !== null ? formatCurrencyPrice(currency, max) : '—',
-      savings: savingsVal > 0 ? formatCurrencyPrice(currency, savingsVal) : formatCurrencyPrice(currency, 0),
-      savingsPct,
-      availableCount: offers.length,
-      totalStores: Math.max(offers.length, totalStores),
+      bestPrice: mixedCurrency ? 'N/A' : min !== null ? formatCurrencyPrice(currency, min) : '—',
+      highestPrice: mixedCurrency ? 'N/A' : max !== null ? formatCurrencyPrice(currency, max) : '—',
+      savings: mixedCurrency ? 'N/A' : savingsVal > 0 ? formatCurrencyPrice(currency, savingsVal) : formatCurrencyPrice(currency, 0),
+      savingsPct: mixedCurrency ? null : savingsPct,
+      availableCount,
+      totalStores,
       blockedCount,
       currency,
+      mixedCurrency,
     };
   }, [comparison]);
 
@@ -263,11 +286,28 @@ export default function ProductComparisonPage() {
 
   const relatedCards = useMemo(() => {
     if (!comparison) return [];
-    const combined = [
-      ...(Array.isArray(comparison.similarProducts) ? comparison.similarProducts : []),
-      ...(Array.isArray(comparison.moreCategoryProducts) ? comparison.moreCategoryProducts : []),
-    ];
-    return combined.slice(0, 6);
+    const sp = comparison.similarProducts;
+    const tagged = [];
+    if (Array.isArray(sp)) {
+      for (const item of sp) tagged.push({ ...item, matchLabel: 'Similar' });
+    } else if (sp && typeof sp === 'object') {
+      for (const item of sp.sameBrand || []) tagged.push({ ...item, matchLabel: 'Same Brand' });
+      for (const item of sp.sameCategory || []) tagged.push({ ...item, matchLabel: 'Same Category' });
+      for (const item of sp.otherBrands || []) tagged.push({ ...item, matchLabel: 'Alternative' });
+    }
+    if (Array.isArray(comparison.moreCategoryProducts)) {
+      for (const item of comparison.moreCategoryProducts) {
+        tagged.push({ ...item, matchLabel: 'Same Category' });
+      }
+    }
+    const seen = new Set();
+    const unique = [];
+    for (const item of tagged) {
+      if (!item?.url || seen.has(item.url)) continue;
+      seen.add(item.url);
+      unique.push(item);
+    }
+    return unique.slice(0, 6);
   }, [comparison]);
 
   return (
@@ -386,9 +426,19 @@ export default function ProductComparisonPage() {
                   )}
 
                   <div className="price-comp-product-meta">
+                    {comparison.product?.category && (
+                      <div>
+                        Category: <strong>{comparison.product.category}</strong>
+                      </div>
+                    )}
                     <div>
-                      Model: <strong>{comparison.product?.model || 'Not verified'}</strong>
+                      Model: <strong>{comparison.product?.model || comparison.product?.sku || 'Not verified'}</strong>
                     </div>
+                    {comparison.product?.gtin && (
+                      <div>
+                        GTIN: <strong>{comparison.product.gtin}</strong>
+                      </div>
+                    )}
                     {comparison.product?.variant && (
                       <div>
                         Variant: <strong>{comparison.product.variant}</strong>
@@ -399,6 +449,16 @@ export default function ProductComparisonPage() {
                         {comparison.product.specs.colour && (
                           <span className="feature-pill" style={{ fontSize: 11 }}>
                             Colour: {comparison.product.specs.colour}
+                          </span>
+                        )}
+                        {comparison.product.specs.capacity && (
+                          <span className="feature-pill" style={{ fontSize: 11 }}>
+                            Capacity: {comparison.product.specs.capacity}
+                          </span>
+                        )}
+                        {comparison.product.specs.size && (
+                          <span className="feature-pill" style={{ fontSize: 11 }}>
+                            Size: {comparison.product.specs.size}
                           </span>
                         )}
                         {comparison.product.specs.ram && (
@@ -486,7 +546,10 @@ export default function ProductComparisonPage() {
             {/* Similar Products Card */}
             {relatedCards.length > 0 && (
               <section className="card price-comp-card">
-                <div style={{ fontSize: 14, fontWeight: 700 }}>Similar Products</div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <div style={{ fontSize: 14, fontWeight: 700 }}>Similar Products &amp; Alternatives</div>
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Not exact matches</span>
+                </div>
                 <div className="price-comp-similar-grid">
                   {relatedCards.map((item) => (
                     <div
@@ -507,8 +570,13 @@ export default function ProductComparisonPage() {
                         <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--text-primary)', marginTop: 2 }}>
                           {formatCurrencyPrice(item.currency, item.currentPrice)}
                         </div>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          {item.retailer}
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          <span>{item.retailer}</span>
+                          {item.matchLabel && (
+                            <span style={{ color: 'var(--accent-primary)', fontWeight: 600 }}>
+                              • {item.matchLabel}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -569,8 +637,13 @@ export default function ProductComparisonPage() {
             <section className="card price-comp-card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>
-                  Retailer Price Comparison ({filteredOffers.length}{' '}
-                  {filteredOffers.length === 1 ? 'Store' : 'Stores'} Verified)
+                  {loading
+                    ? 'Retailer Price Comparison (Checking…)'
+                    : !comparison
+                      ? 'Retailer Price Comparison'
+                      : retailerFilter !== 'All Retailers' && filteredOffers.length !== kpiStats.availableCount
+                        ? `Retailer Price Comparison (${filteredOffers.length} of ${kpiStats.availableCount} ${kpiStats.availableCount === 1 ? 'Store' : 'Stores'} Verified)`
+                        : `Retailer Price Comparison (${kpiStats.availableCount} ${kpiStats.availableCount === 1 ? 'Store' : 'Stores'} Verified)`}
                 </h2>
               </div>
 
@@ -642,6 +715,14 @@ export default function ProductComparisonPage() {
                             <div className="price-comp-offer-sub">
                               {offer.title || comparison.product?.title}
                               {offer.availability ? ` • ${offer.availability}` : ''}
+                              {offer.deliveryCharge ? ` • Delivery: ${offer.deliveryCharge}` : ''}
+                              {offer.discountPercent ? ` • ${offer.discountPercent}% off` : ''}
+                            </div>
+                            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                              Last verified:{' '}
+                              {offer.lastCheckedAt
+                                ? new Date(offer.lastCheckedAt).toLocaleString()
+                                : new Date(comparison.lastCheckedAt).toLocaleString()}
                             </div>
                           </div>
                         </div>
@@ -685,15 +766,20 @@ export default function ProductComparisonPage() {
                     <TrendingDown size={16} color="var(--accent-primary)" />
                     <span>Price History &amp; Trend Tracker</span>
                   </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    {['7d', '30d', '90d'].map((w) => (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {[
+                      { id: '7d', label: 'Last 7 days' },
+                      { id: '30d', label: 'Last 30 days' },
+                      { id: '90d', label: 'Last 90 days' },
+                      { id: 'all', label: 'All History' },
+                    ].map((w) => (
                       <button
-                        key={w}
+                        key={w.id}
                         type="button"
-                        className={`img-studio-preset-pill ${historyWindow === w ? 'active' : ''}`}
-                        onClick={() => setHistoryWindow(w)}
+                        className={`img-studio-preset-pill ${historyWindow === w.id ? 'active' : ''}`}
+                        onClick={() => setHistoryWindow(w.id)}
                       >
-                        Last {w.replace('d', ' days')}
+                        {w.label}
                       </button>
                     ))}
                   </div>
@@ -710,37 +796,130 @@ export default function ProductComparisonPage() {
                   }
                   const curCode = ph.currency || kpiStats.currency;
                   const winStats = ph.windows?.[historyWindow] || null;
-                  const hasHistory = Boolean(ph.historyAvailable);
+                  const hasHistory = Boolean(ph.hasHistory ?? ph.historyAvailable);
                   const cur = winStats ? winStats.currentPrice : ph.currentPrice;
                   const low = winStats ? winStats.lowestPrice : ph.lowestPrice;
                   const high = winStats ? winStats.highestPrice : ph.highestPrice;
+                  const firstVal = winStats?.firstPrice ?? ph.firstPrice ?? ph.currentPrice;
+                  const changePct = winStats ? winStats.dropPercent : ph.overallChangePercent;
+                  const changeAmt = winStats
+                    ? typeof winStats.changeAmount === 'number'
+                      ? winStats.changeAmount
+                      : null
+                    : ph.overallChangeAmount;
+                  const isIncomparable =
+                    (winStats && winStats.comparable === false) ||
+                    (!winStats && ph.priceTrend === 'unavailable');
                   const chartPoints = winStats?.points || ph.points || [];
+                  const pointRetailers = new Set(
+                    chartPoints
+                      .map((p) => String(p?.retailer || '').trim().toLowerCase())
+                      .filter(Boolean)
+                  );
+                  const pointCurrencies = new Set(
+                    chartPoints
+                      .map((p) => String(p?.currency || '').trim().toUpperCase())
+                      .filter(Boolean)
+                  );
+                  const hasMissingCurrency = chartPoints.some(
+                    (p) => !String(p?.currency || '').trim()
+                  );
+                  const isSingleComparableSeries =
+                    chartPoints.length >= 2 &&
+                    !hasMissingCurrency &&
+                    pointRetailers.size === 1 &&
+                    pointCurrencies.size === 1 &&
+                    (winStats ? winStats.seriesComparable !== false : ph.seriesComparable !== false);
+                  const canDrawChart =
+                    isSingleComparableSeries && (hasHistory || historyWindow === 'all');
+                  const isMixedSeries =
+                    chartPoints.length >= 2 && !isSingleComparableSeries;
+                  const isMixedCurrency =
+                    hasMissingCurrency ||
+                    pointCurrencies.size > 1 ||
+                    (winStats ? winStats.currencyUniform === false : ph.currencyUniform === false);
 
                   return (
                     <div style={{ display: 'grid', gap: 12 }}>
                       <div className="price-comp-history-grid">
                         <div>
-                          {hasHistory && chartPoints.length >= 2 ? (
+                          {canDrawChart ? (
                             <PriceHistoryChart points={chartPoints} currency={curCode} />
+                          ) : isMixedSeries ? (
+                            <div className="price-comp-history-empty">
+                              Chart unavailable as a single trend because observations span{' '}
+                              {pointRetailers.size > 1
+                                ? `${pointRetailers.size} different retailers`
+                                : hasMissingCurrency || pointCurrencies.size > 1
+                                  ? 'multiple or missing currencies'
+                                  : 'incomparable observations'}
+                              . Check per-retailer verified prices above.
+                            </div>
                           ) : (
                             <div className="price-comp-history-empty">
                               {ph.note ||
-                                'Tracking started from the first verified observation. Trends build across multiple dates.'}
+                                `Tracking started on ${String(ph.dateRange?.from || comparison.lastCheckedAt).slice(0, 10)}. Trends build across multiple dates.`}
                             </div>
                           )}
                         </div>
                         <div className="price-comp-history-stats">
                           <div>
+                            <span>First Observed</span>
+                            <strong>
+                              {isMixedCurrency || firstVal == null
+                                ? 'N/A'
+                                : formatCurrencyPrice(curCode, firstVal)}
+                            </strong>
+                          </div>
+                          <div>
                             <span>Current</span>
-                            <strong>{formatCurrencyPrice(curCode, cur)}</strong>
+                            <strong>
+                              {isMixedCurrency || cur == null
+                                ? 'N/A'
+                                : formatCurrencyPrice(curCode, cur)}
+                            </strong>
                           </div>
                           <div>
                             <span>Lowest</span>
-                            <strong>{formatCurrencyPrice(curCode, low)}</strong>
+                            <strong>
+                              {isMixedCurrency || low == null
+                                ? 'N/A'
+                                : formatCurrencyPrice(curCode, low)}
+                            </strong>
                           </div>
                           <div>
                             <span>Highest</span>
-                            <strong>{formatCurrencyPrice(curCode, high)}</strong>
+                            <strong>
+                              {isMixedCurrency || high == null
+                                ? 'N/A'
+                                : formatCurrencyPrice(curCode, high)}
+                            </strong>
+                          </div>
+                          <div>
+                            <span>Change</span>
+                            <strong
+                              title={
+                                isIncomparable
+                                  ? 'Overall delta requires first and latest observations from the same retailer and currency.'
+                                  : undefined
+                              }
+                              style={{
+                                color:
+                                  typeof changeAmt === 'number' && changeAmt < 0
+                                    ? '#16A34A'
+                                    : typeof changeAmt === 'number' && changeAmt > 0
+                                      ? '#DC2626'
+                                      : 'var(--text-primary)',
+                              }}
+                            >
+                              {isIncomparable
+                                ? 'N/A'
+                                : typeof changeAmt === 'number' && changeAmt !== 0
+                                  ? `${changeAmt > 0 ? '+' : '-'}${formatCurrencyPrice(curCode, Math.abs(changeAmt))}${typeof changePct === 'number' ? ` (${changePct > 0 ? '+' : ''}${changePct}%)` : ''}`
+                                  : (winStats ? winStats.comparable !== false && winStats.changeAmount === 0 : ph.priceTrend === 'stable')
+                                    ? 'Stable (0%)'
+                                    : '—'}
+                            </strong>
                           </div>
                           <div>
                             <span>Status</span>
@@ -758,7 +937,7 @@ export default function ProductComparisonPage() {
                   );
                 })()}
 
-                {/* Crawler & Store Status Pills */}
+                {/* Crawler & Store Status Pills (deduplicated server-side; never double-rendered) */}
                 <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 10 }}>
                   <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 8 }}>
                     Crawler &amp; Store Status
@@ -768,28 +947,36 @@ export default function ProductComparisonPage() {
                       (rs, i) => {
                         const isOk = rs.status === 'price_found';
                         const isBlocked = rs.status === 'access_blocked';
-                        return (
-                          <span
+                        const statusHref = safeExternalHttpUrl(rs.url);
+                        const pillClass = isOk
+                          ? 'audit-tag-green'
+                          : isBlocked
+                            ? 'audit-tag-red'
+                            : 'audit-tag-amber';
+                        const label = `● ${rs.retailer}: ${formatStatusLabel(rs.status)}`;
+                        return statusHref ? (
+                          <a
                             key={`${rs.retailer}-${i}`}
-                            className={
-                              isOk
-                                ? 'audit-tag-green'
-                                : isBlocked
-                                ? 'audit-tag-red'
-                                : 'audit-tag-amber'
-                            }
+                            href={statusHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className={pillClass}
+                            style={{ textDecoration: 'none' }}
                             title={rs.message}
                           >
-                            ● {rs.retailer}: {formatStatusLabel(rs.status)}
+                            {label}
+                          </a>
+                        ) : (
+                          <span
+                            key={`${rs.retailer}-${i}`}
+                            className={pillClass}
+                            title={rs.message}
+                          >
+                            {label}
                           </span>
                         );
                       }
                     )}
-                    {comparison.offers.map((o, idx) => (
-                      <span key={`ok-${idx}`} className="audit-tag-green">
-                        ● {o.retailerName || o.retailer}: Verified
-                      </span>
-                    ))}
                   </div>
                 </div>
               </section>

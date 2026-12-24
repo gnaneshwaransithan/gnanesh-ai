@@ -227,17 +227,24 @@ function requestPinnedUrl({ parsed, pinnedIp, signal, maxBytes = MAX_RESPONSE_BY
       req.destroy(new Error('Website request timed out after 8 seconds.'));
     });
 
+    const onAbort = () => req.destroy(new Error('Request aborted.'));
+    const cleanupAbort = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
     if (signal) {
       if (signal.aborted) {
         req.destroy(new Error('Request aborted.'));
         return;
       }
-      signal.addEventListener('abort', () => req.destroy(new Error('Request aborted.')), {
-        once: true,
-      });
+      signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    req.on('error', (err) => reject(err));
+    req.on('close', cleanupAbort);
+    req.on('error', (err) => {
+      cleanupAbort();
+      reject(err);
+    });
     req.end();
   });
 }

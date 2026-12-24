@@ -299,6 +299,14 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       }),
+    startWebsiteAudit: (payload) =>
+      request('/tools/audit-website/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    getWebsiteAuditStatus: (jobId) =>
+      request(`/tools/audit-website/jobs/${encodeURIComponent(jobId)}`),
     assistWriting: (payload) =>
       request('/tools/writing', {
         method: 'POST',

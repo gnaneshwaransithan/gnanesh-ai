@@ -5,6 +5,7 @@ import { fetchRawHtmlSecure } from './webFetchService.js';
 import { renderPageHtmlWithBrowser } from './browserRenderService.js';
 import {
   RETAILER_ADAPTERS,
+  canonicalizeRetailerUrl,
   extractProductSpecs,
   inferBrandFromText,
   resolveRetailerDisplayName,
@@ -343,6 +344,8 @@ export function extractProductFromHtml(html, pageUrl, options = {}) {
   let productTitle = ogTitle;
   let brand = ogBrand || null;
   let model = cleanText($('[itemprop="model"], [itemprop="sku"], [itemprop="mpn"]').first().text()) || null;
+  let sku = cleanText($('[itemprop="sku"]').first().text()) || null;
+  let gtin = cleanText($('[itemprop="gtin13"], [itemprop="gtin12"], [itemprop="gtin"]').first().text()) || null;
   let image = sanitizeHttpUrl(ogImage);
   let price = metaPrice;
   let originalPrice = null;
@@ -381,6 +384,12 @@ export function extractProductFromHtml(html, pageUrl, options = {}) {
         }
         if (n.model || n.mpn || n.sku) {
           model = cleanText(n.model || n.mpn || n.sku);
+        }
+        if (n.sku) {
+          sku = cleanText(n.sku);
+        }
+        if (n.gtin13 || n.gtin12 || n.gtin14 || n.gtin8 || n.gtin) {
+          gtin = cleanText(n.gtin13 || n.gtin12 || n.gtin14 || n.gtin8 || n.gtin);
         }
         if (n.color || n.size) {
           variant = [n.color, n.size].filter(Boolean).map(cleanText).join(' / ') || variant;
@@ -577,16 +586,28 @@ export function extractProductFromHtml(html, pageUrl, options = {}) {
   const specs = extractProductSpecs(productTitle || retailer, pageUrl);
   const retailerName = resolveRetailerDisplayName(retailer);
 
+  if (!model && retailer.includes('amazon.')) {
+    const asinMatch = parsedUrl.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})/i);
+    if (asinMatch?.[1]) {
+      sku = sku || asinMatch[1].toUpperCase();
+    }
+  }
+
+  const canonicalUrl = canonicalizeRetailerUrl(pageUrl) || pageUrl;
+
   return {
     retailer,
     retailerName,
     seller: seller || retailerName || retailer,
-    url: pageUrl,
+    url: canonicalUrl,
     title: productTitle || retailer,
     brand,
     model,
+    sku,
+    gtin,
     variant,
     specs,
+    category: specs.category || 'General',
     image,
     hasProductSchema,
     currentPrice: price,
@@ -649,8 +670,16 @@ export function tokenizeProductQuery(query = '') {
   return [...new Set(rawTokens.filter((t) => !stopWords.has(t)))];
 }
 
+function normalizeCapacityToken(text = '') {
+  return cleanText(text)
+    .toLowerCase()
+    .replace(/\b(\d{1,3}(?:\.\d)?)\s*(?:litres|liters|litre|liter|ltrs?|l)\b/gi, '$1l')
+    .replace(/\b(\d(?:\.\d)?)\s*(?:inches|inch)\b/gi, '$1 inch')
+    .replace(/\b(\d(?:\.\d)?)\s*(?:watts|watt)\b/gi, '$1w');
+}
+
 function extractVariantAttributes(text = '') {
-  const lower = cleanText(text).toLowerCase();
+  const lower = normalizeCapacityToken(text);
   const ramMatch = lower.match(/\b(\d+)\s*gb\s*ram\b/i);
   const ram = ramMatch ? `${ramMatch[1]}gb` : null;
 
@@ -667,12 +696,25 @@ function extractVariantAttributes(text = '') {
   });
   const storage = storageCandidate ? storageCandidate.raw : null;
 
-  const colourMatch = lower.match(
-    /\b(prismatic green|titan black|midnight black|obsidian black|titanium black|natural titanium|starlight|silver|blue|green|black|white|gold|purple|pink|red|gray|grey|cyan)\b/i
-  );
-  const colour = colourMatch ? colourMatch[1].toLowerCase() : null;
+  const capMatch = lower.match(/\b(\d{1,3}(?:\.\d)?)l\b/i);
+  const capacity = capMatch ? `${capMatch[1]}l` : null;
 
-  return { ram, storage, colour };
+  const applianceCapMatch = lower.match(/\b(\d(?:\.\d)?)\s*(ton|kg|inch|w)\b/i);
+  const applianceCapacity = applianceCapMatch ? `${applianceCapMatch[1]}${applianceCapMatch[2]}` : null;
+
+  const sizeMatch =
+    lower.match(/\b(uk|us|eu)\s*(\d{1,2}(?:\.\d)?)\b/i) ||
+    lower.match(/\bsize\s*[:\-]?\s*(xs|s|m|l|xl|xxl|xxxl)\b/i);
+  const size = sizeMatch
+    ? (sizeMatch[2] ? `${sizeMatch[1]}${sizeMatch[2]}` : sizeMatch[1]).toLowerCase()
+    : null;
+
+  const colourMatch = lower.match(
+    /\b(prismatic green|titan black|midnight black|obsidian black|titanium black|natural titanium|navy blue|olive green|forest green|starlight|silver|blue|green|black|white|gold|purple|pink|red|gray|grey|cyan|orange|yellow|brown|beige|maroon|teal|khaki|charcoal)\b/i
+  );
+  const colour = colourMatch ? colourMatch[1].toLowerCase().replace(/\bgrey\b/g, 'gray') : null;
+
+  return { ram, storage, capacity, applianceCapacity, size, colour };
 }
 
 export function isRelevantProductOffer(offer, query) {
@@ -684,7 +726,7 @@ export function isRelevantProductOffer(offer, query) {
     return false;
   }
 
-  const queryLower = cleanText(query).toLowerCase();
+  const queryLower = normalizeCapacityToken(query);
   if (NON_PRODUCT_HOST_PATTERNS.some((re) => re.test(host))) {
     return false;
   }
@@ -695,10 +737,19 @@ export function isRelevantProductOffer(offer, query) {
     return false;
   }
 
-  const titleLower = cleanText(offer.title || '').toLowerCase();
+  const titleLower = normalizeCapacityToken(offer.title || '');
+  const isMainBagProduct = /\b(backpack|rucksack|trekking\s*bag|hiking\s*bag|travel\s*bag|daypack|duffel|luggage|suitcase|trolley)\b/i.test(
+    titleLower
+  );
   const queryAsksAccessory = ACCESSORY_WORDS.some((w) => queryLower.includes(w));
-  if (!queryAsksAccessory && ACCESSORY_WORDS.some((w) => new RegExp(`\\b${w}\\b`, 'i').test(titleLower))) {
-    return false;
+  if (!queryAsksAccessory) {
+    const hasStandaloneAccessory = ACCESSORY_WORDS.some((w) => {
+      if (isMainBagProduct && (w === 'cover' || w === 'sleeve' || w === 'pouch' || w === 'strap')) {
+        return false;
+      }
+      return new RegExp(`\\b${w}\\b`, 'i').test(titleLower);
+    });
+    if (hasStandaloneAccessory) return false;
   }
 
   const hasProductSignal =
@@ -707,11 +758,12 @@ export function isRelevantProductOffer(offer, query) {
     return false;
   }
 
-  const tokens = tokenizeProductQuery(query);
+  const tokens = tokenizeProductQuery(normalizeCapacityToken(query));
   if (tokens.length === 0) return true;
 
-  const haystack = `${offer.title || ''} ${offer.brand || ''} ${offer.model || ''} ${offer.variant || ''} ${offer.url || ''}`
-    .toLowerCase()
+  const haystack = normalizeCapacityToken(
+    `${offer.title || ''} ${offer.brand || ''} ${offer.model || ''} ${offer.sku || ''} ${offer.gtin || ''} ${offer.variant || ''} ${offer.url || ''}`
+  )
     .replace(/([a-z])(\d)/gi, '$1 $2')
     .replace(/(\d)([a-z])/gi, '$1 $2');
 
@@ -720,7 +772,7 @@ export function isRelevantProductOffer(offer, query) {
     if (!haystack.includes(mt)) return false;
   }
 
-  // Strict exact variant matching: RAM, storage, and colour (when specified in query)
+  // Strict exact variant matching across smartphones, laptops, bags, shoes, clothing & appliances
   const queryVariant = extractVariantAttributes(queryLower);
   const offerVariant = extractVariantAttributes(
     `${offer.title || ''} ${offer.variant || ''} ${offer.url || ''}`
@@ -734,29 +786,67 @@ export function isRelevantProductOffer(offer, query) {
   if (queryVariant.colour && offerVariant.colour !== queryVariant.colour) {
     return false;
   }
+  if (queryVariant.capacity && offerVariant.capacity && offerVariant.capacity !== queryVariant.capacity) {
+    return false;
+  }
+  if (
+    queryVariant.applianceCapacity &&
+    offerVariant.applianceCapacity &&
+    offerVariant.applianceCapacity !== queryVariant.applianceCapacity
+  ) {
+    return false;
+  }
+  if (queryVariant.size && offerVariant.size && offerVariant.size !== queryVariant.size) {
+    return false;
+  }
 
   const matchedCount = tokens.filter((t) => haystack.includes(t)).length;
   return matchedCount >= Math.max(1, Math.ceil(tokens.length * 0.6));
 }
 
 export function deduplicateOffers(rawOffers = []) {
-  const seen = new Set();
+  const byKey = new Map();
   const deduped = [];
   for (const o of rawOffers) {
     if (!o) continue;
-    let normPath = '';
-    try {
-      const u = new URL(o.url);
-      normPath = `${u.hostname.replace(/^www\./, '').toLowerCase()}${u.pathname.replace(/\/+$/, '')}`;
-    } catch {
-      normPath = String(o.url || '').toLowerCase();
-    }
+    const normUrl = canonicalizeRetailerUrl(o.url).split('?')[0];
     const normTitle = cleanText(o.title || '').toLowerCase();
-    const normModel = cleanText(o.model || '').toLowerCase();
-    const priceKey = o.currentPrice !== null && o.currentPrice !== undefined ? String(o.currentPrice) : 'unverified';
-    const key = `${o.retailer || ''}::${normPath}::${normModel || normTitle}::${priceKey}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const normModel = cleanText(o.model || o.gtin || '').toLowerCase();
+    const retailerKey = String(o.retailer || '').toLowerCase();
+
+    // Collapse duplicate listings for the same retailer & canonical product URL (keep lowest verified price).
+    const urlKey = `${retailerKey}::${normUrl}::${normModel || normTitle}`;
+    const existingIdx = byKey.get(urlKey);
+    if (existingIdx !== undefined) {
+      const prev = deduped[existingIdx];
+      const prevHasPrice = prev.currentPrice !== null && prev.currentPrice !== undefined;
+      const nextHasPrice = o.currentPrice !== null && o.currentPrice !== undefined;
+      if (!prevHasPrice && nextHasPrice) {
+        deduped[existingIdx] = o;
+      } else if (prevHasPrice && nextHasPrice && o.currentPrice < prev.currentPrice) {
+        deduped[existingIdx] = o;
+      }
+      continue;
+    }
+
+    // For Amazon ASIN URLs, also dedupe across differing SEO title slugs pointing to the same ASIN.
+    if (retailerKey.includes('amazon.') && /\/dp\/[A-Z0-9]{10}$/i.test(normUrl)) {
+      const asinKey = `${retailerKey}::asin::${normUrl}`;
+      const asinIdx = byKey.get(asinKey);
+      if (asinIdx !== undefined) {
+        const prev = deduped[asinIdx];
+        if (
+          o.currentPrice !== null &&
+          (prev.currentPrice === null || o.currentPrice < prev.currentPrice)
+        ) {
+          deduped[asinIdx] = o;
+        }
+        continue;
+      }
+      byKey.set(asinKey, deduped.length);
+    }
+
+    byKey.set(urlKey, deduped.length);
     deduped.push(o);
   }
   return deduped;
@@ -927,7 +1017,30 @@ function combineSignals(parentSignal, timeoutMs) {
   if (typeof AbortSignal.any === 'function') {
     return AbortSignal.any([parentSignal, timeoutSignal]);
   }
-  return timeoutSignal;
+  const combined = new AbortController();
+  const cleanup = () => {
+    parentSignal.removeEventListener('abort', onParent);
+    timeoutSignal.removeEventListener('abort', onTimeout);
+  };
+  const onParent = () => {
+    cleanup();
+    combined.abort(parentSignal.reason);
+  };
+  const onTimeout = () => {
+    cleanup();
+    combined.abort(timeoutSignal.reason);
+  };
+  if (parentSignal.aborted) {
+    combined.abort(parentSignal.reason);
+    return combined.signal;
+  }
+  if (timeoutSignal.aborted) {
+    combined.abort(timeoutSignal.reason);
+    return combined.signal;
+  }
+  parentSignal.addEventListener('abort', onParent, { once: true });
+  timeoutSignal.addEventListener('abort', onTimeout, { once: true });
+  return combined.signal;
 }
 
 export async function searchAcrossPublicEngines(
@@ -1119,7 +1232,27 @@ export function parseComparisonInput(rawInput = '') {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const hasDangerousScheme = tokens.some((t) =>
+    /^(?:javascript|data|vbscript):/i.test(t)
+  );
+  const hasInvalidScheme = tokens.some(
+    (t) =>
+      /^(?:javascript|data|vbscript|file|ftp|mailto|tel|about|blob):/i.test(t) ||
+      (/^[a-z][a-z0-9+.-]*:\/\//i.test(t) && !/^https?:\/\//i.test(t))
+  );
   const urlTokens = tokens.filter((t) => /^[a-z]+:\/\//i.test(t) || /^www\./i.test(t));
+  const validHttpTokens = urlTokens.filter((t) => /^https?:\/\//i.test(t) || /^www\./i.test(t));
+
+  // Always reject executable/data schemes immediately (even alongside a valid https:// URL)
+  // and reject non-HTTP/HTTPS schemes when no valid http(s) URLs are present.
+  if (hasDangerousScheme || (hasInvalidScheme && validHttpTokens.length === 0)) {
+    return {
+      mode: 'invalid',
+      urls: [],
+      invalidScheme: true,
+      query: trimmed,
+    };
+  }
   if (urlTokens.length > 1) {
     return {
       mode: 'multi_url',
@@ -1134,10 +1267,21 @@ export function parseComparisonInput(rawInput = '') {
   return { mode: 'search', urls: [], query: trimmed };
 }
 
-export function buildProductHistoryKey({ brand, model, title, variant, query }) {
-  const baseText = model ? `${brand || ''} ${model}` : title || query || '';
+export function buildProductHistoryKey({ brand, model, gtin, title, variant, query }) {
+  const baseText = gtin
+    ? `gtin ${gtin}`
+    : model
+      ? `${brand || ''} ${model}`
+      : title || query || '';
   const attrs = extractVariantAttributes(`${title || ''} ${variant || ''} ${query || ''}`);
-  const variantSuffix = [attrs.ram ? `${attrs.ram} ram` : '', attrs.storage || '', attrs.colour || '']
+  const variantSuffix = [
+    attrs.ram ? `${attrs.ram} ram` : '',
+    attrs.storage || '',
+    attrs.capacity || '',
+    attrs.applianceCapacity || '',
+    attrs.size || '',
+    attrs.colour || '',
+  ]
     .filter(Boolean)
     .join(' ');
   const raw = cleanText(`${baseText} ${variantSuffix}`)
@@ -1176,9 +1320,10 @@ export async function recordAndBuildPriceHistory({
   checkedAt,
   dbClient = db,
   dedupeWindowMs = OBSERVATION_DEDUPE_WINDOW_MS,
+  dedupeUnchanged = false,
 }) {
   if (!productKey || !dbClient) {
-    return { available: false, historyStage: 'unavailable', note: 'Price history unavailable.' };
+    return { available: false, historyAvailable: false, historyStage: 'unavailable', note: 'Price history unavailable.' };
   }
 
   try {
@@ -1187,19 +1332,22 @@ export async function recordAndBuildPriceHistory({
     for (const off of priced) {
       let skipInsert = false;
       if (typeof dbClient.queryOne === 'function') {
+        const offCurrency = String(off.currency || 'USD').trim().toUpperCase();
         const latest = await dbClient.queryOne(
-          `SELECT price, checked_at FROM product_price_history
-           WHERE product_key = ? AND retailer = ?
+          `SELECT price, currency, availability, checked_at FROM product_price_history
+           WHERE product_key = ? AND retailer = ? AND UPPER(COALESCE(currency, '')) = ?
            ORDER BY checked_at DESC LIMIT 1`,
-          [productKey, off.retailer]
+          [productKey, off.retailer, offCurrency]
         );
         if (latest && Number(latest.price) === Number(off.currentPrice)) {
+          const sameAvailability =
+            String(latest.availability || '') === String(off.availability || '');
           const latestMs = new Date(latest.checked_at).getTime();
-          if (
+          const withinWindow =
             Number.isFinite(checkedMs) &&
             Number.isFinite(latestMs) &&
-            Math.abs(checkedMs - latestMs) < dedupeWindowMs
-          ) {
+            Math.abs(checkedMs - latestMs) < dedupeWindowMs;
+          if ((dedupeUnchanged && sameAvailability) || withinWindow) {
             skipInsert = true;
           }
         }
@@ -1264,18 +1412,65 @@ export async function recordAndBuildPriceHistory({
       historyStage = 'limited_history';
     }
 
+    const areComparableHistoryRows = (a, b) => {
+      if (!a || !b) return false;
+      const retA = String(a.retailer || '').trim().toLowerCase();
+      const retB = String(b.retailer || '').trim().toLowerCase();
+      if (!retA || !retB || retA !== retB) return false;
+      const curA = String(a.currency || '').trim().toUpperCase();
+      const curB = String(b.currency || '').trim().toUpperCase();
+      if (!curA || !curB || curA !== curB) return false;
+      return true;
+    };
+
+    const hasUniformCurrency = (list) => {
+      if (!Array.isArray(list) || list.length === 0) return false;
+      const base = String(list[0]?.currency || '').trim().toUpperCase();
+      if (!base) return false;
+      return list.every((r) => String(r?.currency || '').trim().toUpperCase() === base);
+    };
+    const seriesComparable = rows.every((r) => areComparableHistoryRows(r, rows[0]));
+    const currencyUniform = hasUniformCurrency(rows);
     const hasHistory = historyStage === 'trend_available';
     const isFirstObservation = historyStage === 'tracking_started';
     const prevRow = rows.length >= 2 ? rows[rows.length - 2] : null;
+    const firstPrice = Number(firstRow.price);
     const currentPrice = Number(latestRow.price);
     const previousPrice = prevRow ? Number(prevRow.price) : null;
-    const lowestPrice = Math.min(...prices);
-    const highestPrice = Math.max(...prices);
-    const averagePrice = Math.round((prices.reduce((a, b) => a + b, 0) / prices.length) * 100) / 100;
+    const lowestPrice = currencyUniform && prices.length > 0 ? Math.min(...prices) : null;
+    const highestPrice = currencyUniform && prices.length > 0 ? Math.max(...prices) : null;
+    const averagePrice =
+      currencyUniform && prices.length > 0
+        ? Math.round((prices.reduce((a, b) => a + b, 0) / prices.length) * 100) / 100
+        : null;
+    const prevAndLatestComparable = areComparableHistoryRows(prevRow, latestRow);
+    const firstAndLatestComparable = areComparableHistoryRows(firstRow, latestRow);
+    const priceChangeAmount =
+      rows.length >= 2 && prevAndLatestComparable && previousPrice !== null
+        ? Math.round((currentPrice - previousPrice) * 100) / 100
+        : null;
     const priceChangePercent =
-      hasHistory && previousPrice && previousPrice > 0
+      hasHistory && prevAndLatestComparable && previousPrice && previousPrice > 0
         ? Math.round(((currentPrice - previousPrice) / previousPrice) * 10000) / 100
         : null;
+    const overallChangeAmount =
+      rows.length >= 2 && firstAndLatestComparable
+        ? Math.round((currentPrice - firstPrice) * 100) / 100
+        : null;
+    const overallChangePercent =
+      rows.length >= 2 && firstAndLatestComparable && firstPrice > 0
+        ? Math.round(((currentPrice - firstPrice) / firstPrice) * 10000) / 100
+        : null;
+    const priceTrend =
+      rows.length < 2
+        ? 'initial'
+        : !firstAndLatestComparable
+          ? 'unavailable'
+          : currentPrice < firstPrice
+            ? 'down'
+            : currentPrice > firstPrice
+              ? 'up'
+              : 'stable';
 
     const nowMs = Date.now();
     const buildWindowStats = (days) => {
@@ -1294,19 +1489,28 @@ export async function recordAndBuildPriceHistory({
       if (winPrices.length < 2) return null;
       const firstP = winPrices[0];
       const curP = winPrices[winPrices.length - 1];
+      const winComparable = areComparableHistoryRows(winRows[0], winRows[winRows.length - 1]);
+      const winSeriesComparable = winRows.every((r) => areComparableHistoryRows(r, winRows[0]));
+      const winCurrencyUniform = hasUniformCurrency(winRows);
       return {
         days,
         coverageDays: winDistinctDays,
         fromDate: winRows[0].checked_at,
         toDate: winRows[winRows.length - 1].checked_at,
         observations: winRows.length,
-        lowestPrice: Math.min(...winPrices),
-        highestPrice: Math.max(...winPrices),
-        averagePrice: Math.round((winPrices.reduce((a, b) => a + b, 0) / winPrices.length) * 100) / 100,
+        lowestPrice: winCurrencyUniform ? Math.min(...winPrices) : null,
+        highestPrice: winCurrencyUniform ? Math.max(...winPrices) : null,
+        averagePrice: winCurrencyUniform
+          ? Math.round((winPrices.reduce((a, b) => a + b, 0) / winPrices.length) * 100) / 100
+          : null,
         firstPrice: firstP,
         currentPrice: curP,
+        changeAmount: winComparable ? Math.round((curP - firstP) * 100) / 100 : null,
         dropPercent:
-          firstP > 0 ? Math.round(((curP - firstP) / firstP) * 10000) / 100 : null,
+          winComparable && firstP > 0 ? Math.round(((curP - firstP) / firstP) * 10000) / 100 : null,
+        comparable: winComparable,
+        seriesComparable: winSeriesComparable,
+        currencyUniform: winCurrencyUniform,
         points: winRows.slice(-24).map((r) => ({
           retailer: r.retailer,
           price: Number(r.price),
@@ -1318,6 +1522,7 @@ export async function recordAndBuildPriceHistory({
 
     const priceChanges = [];
     for (let i = 1; i < rows.length; i += 1) {
+      if (!areComparableHistoryRows(rows[i - 1], rows[i])) continue;
       const prev = Number(rows[i - 1].price);
       const curr = Number(rows[i].price);
       if (Number.isFinite(prev) && Number.isFinite(curr) && prev > 0 && curr !== prev) {
@@ -1340,27 +1545,47 @@ export async function recordAndBuildPriceHistory({
 
     const byRetailer = [];
     for (const [ret, rRows] of byRetailerMap.entries()) {
-      const rPrices = rRows.map((x) => Number(x.price));
+      const rPrices = rRows.map((x) => Number(x.price)).filter((n) => Number.isFinite(n) && n > 0);
       const rLatest = rRows[rRows.length - 1];
       const rPrev = rRows.length >= 2 ? rRows[rRows.length - 2] : null;
       const rCur = Number(rLatest.price);
       const rPrevNum = rPrev ? Number(rPrev.price) : null;
+      const rComparable = areComparableHistoryRows(rPrev, rLatest);
+      const rAllComparable = rRows.every((x) => areComparableHistoryRows(x, rLatest));
+      const rPriceChangeAmount =
+        rPrev && rComparable && rPrevNum !== null
+          ? Math.round((rCur - rPrevNum) * 100) / 100
+          : null;
+      const rPriceChangePercent =
+        rPrev && rComparable && rPrevNum && rPrevNum > 0
+          ? Math.round(((rCur - rPrevNum) / rPrevNum) * 10000) / 100
+          : null;
+      const rPriceTrend =
+        rRows.length < 2
+          ? 'initial'
+          : !rComparable
+            ? 'unavailable'
+            : rCur < rPrevNum
+              ? 'down'
+              : rCur > rPrevNum
+                ? 'up'
+                : 'stable';
       byRetailer.push({
         retailer: ret,
-        currency: rLatest.currency || 'USD',
+        currency: rLatest.currency || null,
         currentPrice: rCur,
-        previousPrice: rPrevNum,
-        lowestPrice: Math.min(...rPrices),
-        highestPrice: Math.max(...rPrices),
-        priceChangePercent:
-          rPrevNum && rPrevNum > 0
-            ? Math.round(((rCur - rPrevNum) / rPrevNum) * 10000) / 100
-            : null,
+        previousPrice: rComparable ? rPrevNum : null,
+        lowestPrice: rAllComparable && rPrices.length > 0 ? Math.min(...rPrices) : null,
+        highestPrice: rAllComparable && rPrices.length > 0 ? Math.max(...rPrices) : null,
+        priceChangeAmount: rPriceChangeAmount,
+        priceChangePercent: rPriceChangePercent,
+        priceTrend: rPriceTrend,
+        comparable: rAllComparable,
         lastCheckedAt: rLatest.checked_at,
         observations: rRows.length,
         history: rRows.slice(-15).map((x) => ({
           price: Number(x.price),
-          currency: x.currency,
+          currency: x.currency || null,
           checkedAt: x.checked_at,
         })),
       });
@@ -1375,6 +1600,7 @@ export async function recordAndBuildPriceHistory({
 
     return {
       available: true,
+      historyAvailable: hasHistory,
       historyStage,
       hasHistory,
       isFirstObservation,
@@ -1387,18 +1613,51 @@ export async function recordAndBuildPriceHistory({
       },
       productKey,
       currency: latestRow.currency || 'USD',
+      firstPrice,
       currentPrice,
       previousPrice,
       lowestPrice,
       highestPrice,
       averagePrice,
+      priceChangeAmount,
       priceChangePercent,
+      overallChangeAmount,
+      overallChangePercent,
+      priceTrend,
+      seriesComparable,
+      currencyUniform,
       lastCheckedAt: latestRow.checked_at,
       totalObservations: rows.length,
       windows: {
         '7d': buildWindowStats(7),
         '30d': buildWindowStats(30),
         '90d': buildWindowStats(90),
+        all:
+          rows.length >= 2
+            ? {
+                days: spanHours > 0 ? Math.max(1, Math.ceil(spanHours / 24)) : 1,
+                coverageDays: distinctDays,
+                fromDate: firstRow.checked_at,
+                toDate: latestRow.checked_at,
+                observations: rows.length,
+                lowestPrice,
+                highestPrice,
+                averagePrice,
+                firstPrice,
+                currentPrice,
+                changeAmount: overallChangeAmount,
+                dropPercent: overallChangePercent,
+                comparable: firstAndLatestComparable,
+                seriesComparable,
+                currencyUniform,
+                points: rows.slice(-48).map((r) => ({
+                  retailer: r.retailer,
+                  price: Number(r.price),
+                  currency: r.currency,
+                  checkedAt: r.checked_at,
+                })),
+              }
+            : null,
       },
       priceChanges: priceChanges.slice(-10).reverse(),
       byRetailer,
@@ -1490,6 +1749,35 @@ const RETAILER_HOST_HINTS = [
   'books.toscrape.com',
 ];
 
+const RETAILER_STATUS_PRIORITY = {
+  price_found: 6,
+  price_unavailable: 5,
+  product_mismatch: 4,
+  access_blocked: 3,
+  timed_out: 2,
+  error: 1,
+  invalid_url: 0,
+};
+
+function deduplicateRetailerStatuses(statuses = []) {
+  const bestByKey = new Map();
+  for (const s of statuses) {
+    if (!s || !s.retailer) continue;
+    const key = `${s.category || 'retailer'}::${String(s.retailer).trim().toLowerCase()}`;
+    const prev = bestByKey.get(key);
+    if (!prev) {
+      bestByKey.set(key, s);
+      continue;
+    }
+    const prevRank = RETAILER_STATUS_PRIORITY[prev.status] ?? 0;
+    const nextRank = RETAILER_STATUS_PRIORITY[s.status] ?? 0;
+    if (nextRank > prevRank || (nextRank === prevRank && !prev.url && s.url)) {
+      bestByKey.set(key, s);
+    }
+  }
+  return [...bestByKey.values()];
+}
+
 const MANUFACTURER_OR_REF_HINTS = [
   'iqoo.com',
   'sony.',
@@ -1529,6 +1817,8 @@ function classifyStatusSource(rawName = '', rawUrl = '', extractedTitle = '') {
   if (nameLower === 'reliance digital search') return { category: 'retailer', displayName: 'Reliance Digital' };
   if (nameLower === 'flipkart search') return { category: 'retailer', displayName: 'Flipkart' };
   if (nameLower === 'amazon india search') return { category: 'retailer', displayName: 'Amazon India' };
+  if (nameLower === 'myntra search') return { category: 'retailer', displayName: 'Myntra' };
+  if (nameLower === 'tata cliq search') return { category: 'retailer', displayName: 'Tata CLiQ' };
 
   if (RETAILER_HOST_HINTS.some((d) => host.includes(d))) {
     return { category: 'retailer', displayName: resolveRetailerDisplayName(host) };
@@ -1552,6 +1842,11 @@ export async function compareProductPrices(queryOrUrl, signal, options = {}) {
   } = options;
 
   const parsedInput = parseComparisonInput(queryOrUrl);
+  if (parsedInput.mode === 'invalid') {
+    const err = new Error('Only http:// and https:// product URLs are supported.');
+    err.status = 400;
+    throw err;
+  }
   const checkedAt = new Date().toISOString();
   const offers = [];
   const discoveredCandidates = [];
@@ -1722,8 +2017,13 @@ export async function compareProductPrices(queryOrUrl, signal, options = {}) {
 
   const uniqueOffers = deduplicateOffers(offers);
   const pricedOffers = uniqueOffers.filter((o) => o.currentPrice !== null);
+  const offerCurrencies = Array.from(
+    new Set(pricedOffers.map((o) => String(o.currency || '').trim().toUpperCase()).filter(Boolean))
+  );
+  const hasMissingOfferCurrency = pricedOffers.some((o) => !String(o.currency || '').trim());
+  const offersCurrencyUniform = pricedOffers.length > 0 && !hasMissingOfferCurrency && offerCurrencies.length === 1;
   let lowestOfferUrl = null;
-  if (pricedOffers.length > 0) {
+  if (pricedOffers.length > 0 && (offersCurrencyUniform || pricedOffers.length === 1)) {
     const sorted = [...pricedOffers].sort((a, b) => a.currentPrice - b.currentPrice);
     lowestOfferUrl = sorted[0].url;
   }
@@ -1738,6 +2038,7 @@ export async function compareProductPrices(queryOrUrl, signal, options = {}) {
   const productKey = buildProductHistoryKey({
     brand: primary?.brand,
     model: primary?.model,
+    gtin: primary?.gtin,
     title: primary?.title,
     variant: primary?.variant,
     query: parsedInput.query,
@@ -1749,6 +2050,7 @@ export async function compareProductPrices(queryOrUrl, signal, options = {}) {
     offers: uniqueOffers,
     checkedAt,
     dbClient,
+    dedupeUnchanged: Boolean(options.dedupeUnchanged),
   });
 
   const primarySpecs = extractProductSpecs(
@@ -1766,10 +2068,10 @@ export async function compareProductPrices(queryOrUrl, signal, options = {}) {
     uniqueOffers.length === 0 &&
     retailerStatuses.some((r) => r.status === 'product_mismatch');
 
-  const sourceGroups = {
-    retailers: retailerStatuses.filter((s) => s.category === 'retailer'),
-    searchSources: retailerStatuses.filter((s) => s.category === 'search'),
-    referenceSources: retailerStatuses.filter((s) => s.category === 'manufacturer'),
+const sourceGroups = {
+    retailers: deduplicateRetailerStatuses(retailerStatuses.filter((s) => s.category === 'retailer')),
+    searchSources: deduplicateRetailerStatuses(retailerStatuses.filter((s) => s.category === 'search')),
+    referenceSources: deduplicateRetailerStatuses(retailerStatuses.filter((s) => s.category === 'manufacturer')),
   };
 
   return {
@@ -1783,6 +2085,9 @@ export async function compareProductPrices(queryOrUrl, signal, options = {}) {
           title: primary.title,
           brand: primary.brand || null,
           model: primary.model || null,
+          sku: primary.sku || null,
+          gtin: primary.gtin || null,
+          category: primary.category || primarySpecs.category || 'General',
           variant: primary.variant || null,
           specs: primary.specs || primarySpecs,
           image: primary.image || null,
@@ -1792,11 +2097,13 @@ export async function compareProductPrices(queryOrUrl, signal, options = {}) {
         }
       : null,
     lowestVerifiedPriceUrl: lowestOfferUrl,
+    offersCurrencyUniform,
+    offersCurrency: offersCurrencyUniform ? offerCurrencies[0] : null,
     offers: uniqueOffers.map((o) => ({
       ...o,
-      isLowestVerified: o.url === lowestOfferUrl,
+      isLowestVerified: lowestOfferUrl !== null && o.url === lowestOfferUrl,
     })),
-    retailerStatuses,
+    retailerStatuses: deduplicateRetailerStatuses(retailerStatuses),
     sourceGroups,
     priceHistory,
     similarProducts,
@@ -1968,7 +2275,7 @@ export async function untrackProduct(id, userId, dbClient = db) {
 }
 
 export async function syncTrackedProductCheck(
-  { userId, trackedId = null, productKey = null, lastCheckedAt, lowestPrice = null },
+  { userId, trackedId = null, productKey = null, lastCheckedAt, lowestPrice = null, currency = null },
   dbClient = db
 ) {
   if (!lastCheckedAt || (!trackedId && !productKey)) return { updated: 0 };
@@ -1977,24 +2284,145 @@ export async function syncTrackedProductCheck(
     lowestPrice !== null && Number.isFinite(Number(lowestPrice)) && Number(lowestPrice) > 0
       ? Number(lowestPrice)
       : null;
+  const normCurrency = currency ? String(currency).trim().toUpperCase() : null;
 
   if (trackedId) {
+    if (normCurrency && numericLowest !== null) {
+      await dbClient.execute(
+        `UPDATE tracked_products
+         SET last_checked_at = ?,
+             last_lowest_price = CASE
+               WHEN currency IS NULL OR currency = '' OR UPPER(currency) = ? THEN COALESCE(?, last_lowest_price)
+               ELSE last_lowest_price
+             END
+         WHERE user_id = ? AND (id = ? OR product_key = ?)`,
+        [lastCheckedAt, normCurrency, numericLowest, uid, trackedId, productKey || '']
+      );
+    } else {
+      await dbClient.execute(
+        `UPDATE tracked_products
+         SET last_checked_at = ?,
+             last_lowest_price = COALESCE(?, last_lowest_price)
+         WHERE user_id = ? AND (id = ? OR product_key = ?)`,
+        [lastCheckedAt, numericLowest, uid, trackedId, productKey || '']
+      );
+    }
+    return { updated: 1 };
+  }
+
+  if (normCurrency && numericLowest !== null) {
+    await dbClient.execute(
+      `UPDATE tracked_products
+       SET last_checked_at = ?,
+           last_lowest_price = CASE
+             WHEN currency IS NULL OR currency = '' OR UPPER(currency) = ? THEN COALESCE(?, last_lowest_price)
+             ELSE last_lowest_price
+           END
+       WHERE user_id = ? AND product_key = ?`,
+      [lastCheckedAt, normCurrency, numericLowest, uid, productKey]
+    );
+  } else {
     await dbClient.execute(
       `UPDATE tracked_products
        SET last_checked_at = ?,
            last_lowest_price = COALESCE(?, last_lowest_price)
-       WHERE user_id = ? AND (id = ? OR product_key = ?)`,
-      [lastCheckedAt, numericLowest, uid, trackedId, productKey || '']
+       WHERE user_id = ? AND product_key = ?`,
+      [lastCheckedAt, numericLowest, uid, productKey]
     );
-    return { updated: 1 };
   }
-
-  await dbClient.execute(
-    `UPDATE tracked_products
-     SET last_checked_at = ?,
-         last_lowest_price = COALESCE(?, last_lowest_price)
-     WHERE user_id = ? AND product_key = ?`,
-    [lastCheckedAt, numericLowest, uid, productKey]
-  );
   return { updated: 1 };
+}
+
+let priceTrackerTimer = null;
+let priceTrackerCycleInProgress = false;
+
+/**
+ * Safely run one scheduled price check across tracked products without duplicating unchanged snapshots
+ * or overwriting existing historical prices when a retailer is blocked/unavailable.
+ */
+export async function runTrackedProductPriceCheck({
+  dbClient = db,
+  compareFn = compareProductPrices,
+  maxPerCycle = 10,
+  signal,
+} = {}) {
+  if (priceTrackerCycleInProgress) {
+    return { skipped: true, checked: 0, alertsTriggered: 0, errors: 0 };
+  }
+  priceTrackerCycleInProgress = true;
+  let checked = 0;
+  let alertsTriggered = 0;
+  let errors = 0;
+
+  try {
+    const tracked = await dbClient.query(
+      `SELECT id, user_id, product_key, product_title, query, target_price, currency, last_lowest_price, last_checked_at
+       FROM tracked_products
+       ORDER BY COALESCE(last_checked_at, created_at) ASC
+       LIMIT ?`,
+      [Math.max(1, Math.min(25, Number(maxPerCycle) || 10))]
+    );
+
+    for (const row of tracked || []) {
+      if (signal?.aborted) break;
+      const targetQuery = row.query || row.product_title;
+      if (!targetQuery) continue;
+      try {
+        const result = await compareFn(targetQuery, signal, {
+          dbClient,
+          disableJsFallback: true,
+          dedupeUnchanged: true,
+        });
+        const rowCurrency = String(row.currency || '').trim().toUpperCase();
+        const priced = (result?.offers || []).filter((o) => {
+          if (!o || o.currentPrice === null || !(Number(o.currentPrice) > 0)) return false;
+          if (!rowCurrency) return true;
+          const offCurrency = String(o.currency || '').trim().toUpperCase();
+          return offCurrency === rowCurrency;
+        });
+        const lowest =
+          priced.length > 0 ? Math.min(...priced.map((o) => Number(o.currentPrice))) : null;
+        await syncTrackedProductCheck(
+          {
+            userId: row.user_id,
+            trackedId: row.id,
+            productKey: row.product_key,
+            lastCheckedAt: result?.lastCheckedAt || new Date().toISOString(),
+            lowestPrice: lowest,
+          },
+          dbClient
+        );
+        const target = row.target_price !== null ? Number(row.target_price) : null;
+        if (target !== null && lowest !== null && lowest <= target) {
+          alertsTriggered += 1;
+        }
+        checked += 1;
+      } catch {
+        errors += 1;
+      }
+    }
+    return { skipped: false, checked, alertsTriggered, errors };
+  } finally {
+    priceTrackerCycleInProgress = false;
+  }
+}
+
+export function startPriceTrackerScheduler(intervalMs = 6 * 60 * 60 * 1000) {
+  if (priceTrackerTimer) return;
+  const safeInterval = Math.max(60 * 1000, Number(intervalMs) || 6 * 60 * 60 * 1000);
+  priceTrackerTimer = setInterval(() => {
+    runTrackedProductPriceCheck().catch((err) => {
+      console.warn('[PriceTracker] Scheduled check warning:', err?.message || err);
+    });
+  }, safeInterval);
+  if (typeof priceTrackerTimer.unref === 'function') {
+    priceTrackerTimer.unref();
+  }
+}
+
+export function stopPriceTrackerScheduler() {
+  if (priceTrackerTimer) {
+    clearInterval(priceTrackerTimer);
+    priceTrackerTimer = null;
+  }
 }

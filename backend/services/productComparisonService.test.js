@@ -11,6 +11,7 @@ import {
   listTrackedProducts,
   parseComparisonInput,
   recordAndBuildPriceHistory,
+  runTrackedProductPriceCheck,
   sanitizeHttpUrl,
   searchAcrossPublicEngines,
   trackProduct,
@@ -18,6 +19,7 @@ import {
 } from './productComparisonService.js';
 import {
   RETAILER_ADAPTERS,
+  canonicalizeRetailerUrl,
   extractProductSpecs,
   resolveRetailerDisplayName,
 } from './retailerAdapters.js';
@@ -828,4 +830,627 @@ test('searchAcrossPublicEngines applies per-engine timeouts and cooldown for rep
   assert.equal(calls.get('www.flipkart.com'), 3);
   assert.ok(r3.engineErrors.some((e) => e.source === 'Croma Search' && /cooldown/i.test(e.reason)));
   clearSearchSourceCooldowns();
+});
+
+test('universal categories extract specs, match exact variants, and reject conflicting variants', () => {
+  const bagSpecs = extractProductSpecs('Matsun 45L Waterproof Trekking Backpack Black', 'https://www.amazon.in/dp/B0ABCDEF12');
+  assert.equal(bagSpecs.category, 'Bags & Luggage');
+  assert.equal(bagSpecs.capacity, '45L');
+  assert.equal(bagSpecs.colour, 'Black');
+
+  const phoneSpecs = extractProductSpecs('iPhone 16 128GB Starlight 5G', 'https://www.flipkart.com/iphone-16/p/itm1');
+  assert.equal(phoneSpecs.category, 'Smartphones');
+  assert.equal(phoneSpecs.storage, '128GB');
+
+  const laptopSpecs = extractProductSpecs('Lenovo ThinkPad 16GB RAM 512GB SSD Laptop Grey', 'https://www.croma.com/lenovo/p/1');
+  assert.equal(laptopSpecs.category, 'Laptops');
+  assert.equal(laptopSpecs.ram, '16GB RAM');
+  assert.equal(laptopSpecs.storage, '512GB');
+
+  const shoeSpecs = extractProductSpecs('Nike Air Zoom Running Shoes UK 9 Blue', 'https://www.myntra.com/nike/1/buy');
+  assert.equal(shoeSpecs.category, 'Shoes & Footwear');
+  assert.equal(shoeSpecs.size, 'UK 9');
+
+  const clothingSpecs = extractProductSpecs("Levi's Men Slim Fit Jacket Size XL Navy Blue", 'https://www.tatacliq.com/levis/p-1');
+  assert.equal(clothingSpecs.category, 'Clothing & Apparel');
+  assert.equal(clothingSpecs.size, 'XL');
+
+  const applianceSpecs = extractProductSpecs('LG 1.5 Ton Split AC White', 'https://www.reliancedigital.in/lg/p/1');
+  assert.equal(applianceSpecs.category, 'Home Appliances');
+  assert.equal(applianceSpecs.capacity, '1.5 ton');
+
+  // Trekking bag mentioning "with Rain Cover" must NOT be rejected as an accessory
+  assert.equal(
+    isRelevantProductOffer(
+      {
+        url: 'https://www.amazon.in/dp/B0MATSUN45',
+        title: 'Matsun 45 Litre Trekking Backpack with Rain Cover Black',
+        currentPrice: 1499,
+      },
+      'Matsun 45L Trekking Backpack Black'
+    ),
+    true
+  );
+
+  // Conflicting bag capacity rejected
+  assert.equal(
+    isRelevantProductOffer(
+      {
+        url: 'https://www.amazon.in/dp/B0MATSUN60',
+        title: 'Matsun 60L Trekking Backpack Black',
+        currentPrice: 1899,
+      },
+      'Matsun 45L Trekking Backpack Black'
+    ),
+    false
+  );
+
+  // Conflicting shoe size rejected
+  assert.equal(
+    isRelevantProductOffer(
+      {
+        url: 'https://www.myntra.com/nike-uk10/1/buy',
+        title: 'Nike Air Zoom Running Shoes UK 10 Blue',
+        currentPrice: 5999,
+      },
+      'Nike Air Zoom Running Shoes UK 9 Blue'
+    ),
+    false
+  );
+
+  // Conflicting appliance capacity rejected
+  assert.equal(
+    isRelevantProductOffer(
+      {
+        url: 'https://www.croma.com/lg-2ton/p/2',
+        title: 'LG 2.0 Ton Split AC White',
+        currentPrice: 48990,
+      },
+      'LG 1.5 Ton Split AC White'
+    ),
+    false
+  );
+});
+
+test('deduplicateOffers collapses duplicate Amazon ASIN listings and keeps lowest verified price', () => {
+  const deduped = deduplicateOffers([
+    {
+      retailer: 'amazon.in',
+      url: 'https://www.amazon.in/Matsun-Trekking-Bag-45L/dp/B0MATSUN45?tag=abc',
+      title: 'Matsun 45L Trekking Backpack',
+      currentPrice: 1699,
+    },
+    {
+      retailer: 'amazon.in',
+      url: 'https://www.amazon.in/dp/B0MATSUN45',
+      title: 'Matsun 45L Trekking Backpack Black',
+      currentPrice: 1499,
+    },
+  ]);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].currentPrice, 1499);
+  assert.equal(deduped[0].url, 'https://www.amazon.in/dp/B0MATSUN45');
+});
+
+test('recordAndBuildPriceHistory exposes all-history stats, change amount, trend, and skips unchanged scheduled snapshots', async () => {
+  const stored = [];
+  const mockDb = {
+    async queryOne(sql) {
+      if (/ORDER BY checked_at DESC/i.test(sql)) {
+        return stored[stored.length - 1] || null;
+      }
+      return null;
+    },
+    async execute(_sql, params) {
+      stored.push({
+        retailer: params[3],
+        url: params[4],
+        price: params[5],
+        original_price: params[6],
+        currency: params[7],
+        availability: params[8],
+        checked_at: params[9],
+      });
+      return { changes: 1 };
+    },
+    async query() {
+      return stored;
+    },
+  };
+
+  // Day 1: ₹2,000
+  await recordAndBuildPriceHistory({
+    productKey: 'matsun 45l black',
+    productTitle: 'Matsun 45L',
+    offers: [{ retailer: 'flipkart.com', url: 'https://www.flipkart.com/p/1', currentPrice: 2000, currency: 'INR', availability: 'InStock' }],
+    checkedAt: '2026-12-01T10:00:00.000Z',
+    dbClient: mockDb,
+    dedupeUnchanged: true,
+  });
+  assert.equal(stored.length, 1);
+
+  // Day 2: unchanged ₹2,000 & InStock -> skipped on scheduled check
+  await recordAndBuildPriceHistory({
+    productKey: 'matsun 45l black',
+    productTitle: 'Matsun 45L',
+    offers: [{ retailer: 'flipkart.com', url: 'https://www.flipkart.com/p/1', currentPrice: 2000, currency: 'INR', availability: 'InStock' }],
+    checkedAt: '2026-12-02T10:00:00.000Z',
+    dbClient: mockDb,
+    dedupeUnchanged: true,
+  });
+  assert.equal(stored.length, 1);
+
+  // Day 5: price dropped to ₹1,500 -> recorded!
+  const hist = await recordAndBuildPriceHistory({
+    productKey: 'matsun 45l black',
+    productTitle: 'Matsun 45L',
+    offers: [{ retailer: 'flipkart.com', url: 'https://www.flipkart.com/p/1', currentPrice: 1500, currency: 'INR', availability: 'InStock' }],
+    checkedAt: '2026-12-05T10:00:00.000Z',
+    dbClient: mockDb,
+    dedupeUnchanged: true,
+  });
+  assert.equal(stored.length, 2);
+  assert.equal(hist.historyAvailable, true);
+  assert.equal(hist.hasHistory, true);
+  assert.equal(hist.firstPrice, 2000);
+  assert.equal(hist.currentPrice, 1500);
+  assert.equal(hist.overallChangeAmount, -500);
+  assert.equal(hist.overallChangePercent, -25);
+  assert.equal(hist.priceTrend, 'down');
+  assert.ok(hist.windows.all);
+  assert.equal(hist.windows.all.observations, 2);
+});
+
+test('runTrackedProductPriceCheck preserves history on failures and detects alert thresholds', async () => {
+  const { runTrackedProductPriceCheck } = await import('./productComparisonService.js');
+  const updates = [];
+  const mockDb = {
+    async query() {
+      return [
+        {
+          id: 't1',
+          user_id: 'u1',
+          product_key: 'p1',
+          product_title: 'Laptop Pro',
+          query: 'https://example.com/laptop',
+          target_price: 50000,
+          currency: 'INR',
+          last_lowest_price: 55000,
+          last_checked_at: null,
+        },
+        {
+          id: 't2',
+          user_id: 'u1',
+          product_key: 'p2',
+          product_title: 'Blocked Product',
+          query: 'https://example.com/blocked',
+          target_price: 1000,
+          currency: 'INR',
+          last_lowest_price: 1200,
+          last_checked_at: null,
+        },
+      ];
+    },
+    async execute(sql, params) {
+      updates.push({ sql, params });
+      return { changes: 1 };
+    },
+  };
+
+  const result = await runTrackedProductPriceCheck({
+    dbClient: mockDb,
+    compareFn: async (q) => {
+      if (q.includes('blocked')) {
+        return { offers: [], lastCheckedAt: '2026-12-24T00:00:00.000Z' };
+      }
+      return {
+        offers: [{ currentPrice: 48999, currency: 'INR' }],
+        lastCheckedAt: '2026-12-24T00:00:00.000Z',
+      };
+    },
+  });
+
+  assert.equal(result.checked, 2);
+  assert.equal(result.alertsTriggered, 1);
+  assert.equal(result.errors, 0);
+  assert.equal(updates.length, 2);
+  // First product updated with new lowest 48999; blocked product passes null so COALESCE preserves 1200!
+  assert.equal(updates[0].params[1], 48999);
+  assert.equal(updates[1].params[1], null);
+});
+
+test('recordAndBuildPriceHistory suppresses cross-retailer and cross-currency overall deltas while keeping byRetailer accurate', async () => {
+  const makeMockDb = (rows) => ({
+    async queryOne() {
+      return null;
+    },
+    async execute() {
+      return { changes: 0 };
+    },
+    async query() {
+      return rows;
+    },
+  });
+
+  // 1. Same retailer, same currency -> valid delta
+  const sameHist = await recordAndBuildPriceHistory({
+    productKey: 'same-ret-inr',
+    productTitle: 'Test Bag',
+    offers: [],
+    checkedAt: '2026-12-10T10:00:00.000Z',
+    dbClient: makeMockDb([
+      { retailer: 'amazon.in', price: 2000, currency: 'INR', checked_at: '2026-12-01T10:00:00.000Z' },
+      { retailer: 'amazon.in', price: 1800, currency: 'INR', checked_at: '2026-12-10T10:00:00.000Z' },
+    ]),
+  });
+  assert.equal(sameHist.overallChangeAmount, -200);
+  assert.equal(sameHist.overallChangePercent, -10);
+  assert.equal(sameHist.priceChangeAmount, -200);
+  assert.equal(sameHist.priceChangePercent, -10);
+  assert.equal(sameHist.priceTrend, 'down');
+  assert.equal(sameHist.windows.all.comparable, true);
+  assert.equal(sameHist.windows.all.changeAmount, -200);
+  assert.equal(sameHist.windows.all.dropPercent, -10);
+
+  // 2. Different retailers (Flipkart Day 1 vs Amazon Day 2) -> NO misleading overall delta
+  const diffRetHist = await recordAndBuildPriceHistory({
+    productKey: 'diff-ret-inr',
+    productTitle: 'Test Bag',
+    offers: [],
+    checkedAt: '2026-12-10T10:00:00.000Z',
+    dbClient: makeMockDb([
+      { retailer: 'flipkart.com', price: 1600, currency: 'INR', checked_at: '2026-12-01T10:00:00.000Z' },
+      { retailer: 'amazon.in', price: 1400, currency: 'INR', checked_at: '2026-12-10T10:00:00.000Z' },
+    ]),
+  });
+  assert.equal(diffRetHist.overallChangeAmount, null);
+  assert.equal(diffRetHist.overallChangePercent, null);
+  assert.equal(diffRetHist.priceChangeAmount, null);
+  assert.equal(diffRetHist.priceChangePercent, null);
+  assert.equal(diffRetHist.priceTrend, 'unavailable');
+  assert.equal(diffRetHist.windows.all.comparable, false);
+  assert.equal(diffRetHist.windows.all.changeAmount, null);
+  assert.equal(diffRetHist.windows.all.dropPercent, null);
+  assert.equal(diffRetHist.priceChanges.length, 0);
+  assert.equal(diffRetHist.byRetailer.length, 2);
+
+  // 3. Same retailer, different currencies (USD vs INR) -> NO misleading delta
+  const diffCurHist = await recordAndBuildPriceHistory({
+    productKey: 'diff-cur',
+    productTitle: 'Test Bag',
+    offers: [],
+    checkedAt: '2026-12-10T10:00:00.000Z',
+    dbClient: makeMockDb([
+      { retailer: 'amazon.com', price: 50, currency: 'USD', checked_at: '2026-12-01T10:00:00.000Z' },
+      { retailer: 'amazon.com', price: 4200, currency: 'INR', checked_at: '2026-12-10T10:00:00.000Z' },
+    ]),
+  });
+  assert.equal(diffCurHist.overallChangeAmount, null);
+  assert.equal(diffCurHist.overallChangePercent, null);
+  assert.equal(diffCurHist.priceChangeAmount, null);
+  assert.equal(diffCurHist.priceChangePercent, null);
+  assert.equal(diffCurHist.priceTrend, 'unavailable');
+  assert.equal(diffCurHist.windows.all.comparable, false);
+  assert.equal(diffCurHist.windows.all.changeAmount, null);
+  assert.equal(diffCurHist.windows.all.dropPercent, null);
+  assert.equal(diffCurHist.priceChanges.length, 0);
+
+  // 4. Same-currency Indian retailer history with an intermediate other retailer still keeps valid overall & byRetailer deltas
+  const mixedInrHist = await recordAndBuildPriceHistory({
+    productKey: 'mixed-inr',
+    productTitle: 'Impulse Curve 80L',
+    offers: [],
+    checkedAt: '2026-12-12T10:00:00.000Z',
+    dbClient: makeMockDb([
+      { retailer: 'flipkart.com', price: 1200, currency: 'INR', checked_at: '2026-12-01T10:00:00.000Z' },
+      { retailer: 'amazon.in', price: 1050, currency: 'INR', checked_at: '2026-12-05T10:00:00.000Z' },
+      { retailer: 'flipkart.com', price: 960, currency: 'INR', checked_at: '2026-12-12T10:00:00.000Z' },
+    ]),
+  });
+  assert.equal(mixedInrHist.overallChangeAmount, -240);
+  assert.equal(mixedInrHist.overallChangePercent, -20);
+  assert.equal(mixedInrHist.priceTrend, 'down');
+  assert.equal(mixedInrHist.priceChangeAmount, null); // prev was amazon.in, latest is flipkart.com
+  const fk = mixedInrHist.byRetailer.find((r) => r.retailer === 'flipkart.com');
+  assert.equal(fk.currentPrice, 960);
+  assert.equal(fk.previousPrice, 1200);
+  assert.equal(fk.priceChangePercent, -20);
+  assert.equal(fk.priceChangeAmount, -240);
+  assert.equal(fk.priceTrend, 'down');
+  assert.equal(fk.comparable, true);
+  // Mixed retailer history must NOT be flagged as a single comparable continuous chart series
+  assert.equal(mixedInrHist.seriesComparable, false);
+  assert.equal(mixedInrHist.windows.all.seriesComparable, false);
+});
+
+test('byRetailer currency guard and seriesComparable handle same-retailer currency switch and missing currency', async () => {
+  const makeMockDb = (rows) => ({
+    async queryOne() {
+      return null;
+    },
+    async execute() {
+      return { changes: 0 };
+    },
+    async query() {
+      return rows;
+    },
+  });
+
+  // 1. Same retailer + same currency -> valid byRetailer delta and chart series
+  const validInr = await recordAndBuildPriceHistory({
+    productKey: 'valid-inr',
+    productTitle: 'Sony WH-1000XM5',
+    offers: [],
+    checkedAt: '2026-12-12T10:00:00.000Z',
+    dbClient: makeMockDb([
+      { retailer: 'amazon.in', price: 25000, currency: 'INR', checked_at: '2026-12-01T10:00:00.000Z' },
+      { retailer: 'amazon.in', price: 22500, currency: 'INR', checked_at: '2026-12-12T10:00:00.000Z' },
+    ]),
+  });
+  assert.equal(validInr.seriesComparable, true);
+  assert.equal(validInr.windows.all.seriesComparable, true);
+  assert.equal(validInr.byRetailer.length, 1);
+  assert.equal(validInr.byRetailer[0].comparable, true);
+  assert.equal(validInr.byRetailer[0].priceChangeAmount, -2500);
+  assert.equal(validInr.byRetailer[0].priceChangePercent, -10);
+  assert.equal(validInr.byRetailer[0].priceTrend, 'down');
+  assert.equal(validInr.byRetailer[0].lowestPrice, 22500);
+  assert.equal(validInr.byRetailer[0].highestPrice, 25000);
+
+  // 2. Same retailer + different currencies -> unavailable byRetailer delta and incomparable series
+  const diffCur = await recordAndBuildPriceHistory({
+    productKey: 'same-ret-diff-cur',
+    productTitle: 'Global Laptop',
+    offers: [],
+    checkedAt: '2026-12-12T10:00:00.000Z',
+    dbClient: makeMockDb([
+      { retailer: 'amazon.com', price: 500, currency: 'USD', checked_at: '2026-12-01T10:00:00.000Z' },
+      { retailer: 'amazon.com', price: 42000, currency: 'INR', checked_at: '2026-12-12T10:00:00.000Z' },
+    ]),
+  });
+  assert.equal(diffCur.seriesComparable, false);
+  assert.equal(diffCur.windows.all.seriesComparable, false);
+  assert.equal(diffCur.byRetailer[0].comparable, false);
+  assert.equal(diffCur.byRetailer[0].previousPrice, null);
+  assert.equal(diffCur.byRetailer[0].priceChangeAmount, null);
+  assert.equal(diffCur.byRetailer[0].priceChangePercent, null);
+  assert.equal(diffCur.byRetailer[0].priceTrend, 'unavailable');
+  assert.equal(diffCur.byRetailer[0].lowestPrice, null);
+  assert.equal(diffCur.byRetailer[0].highestPrice, null);
+
+  // 3. Missing currency -> unavailable delta and incomparable chart series
+  const missingCur = await recordAndBuildPriceHistory({
+    productKey: 'missing-cur',
+    productTitle: 'Unlabelled Item',
+    offers: [],
+    checkedAt: '2026-12-12T10:00:00.000Z',
+    dbClient: makeMockDb([
+      { retailer: 'flipkart.com', price: 1500, currency: '', checked_at: '2026-12-01T10:00:00.000Z' },
+      { retailer: 'flipkart.com', price: 1300, currency: null, checked_at: '2026-12-12T10:00:00.000Z' },
+    ]),
+  });
+  assert.equal(missingCur.seriesComparable, false);
+  assert.equal(missingCur.overallChangeAmount, null);
+  assert.equal(missingCur.overallChangePercent, null);
+  assert.equal(missingCur.priceTrend, 'unavailable');
+  assert.equal(missingCur.byRetailer[0].comparable, false);
+  assert.equal(missingCur.byRetailer[0].priceChangeAmount, null);
+  assert.equal(missingCur.byRetailer[0].priceChangePercent, null);
+  assert.equal(missingCur.byRetailer[0].priceTrend, 'unavailable');
+  assert.equal(missingCur.byRetailer[0].currency, null);
+});
+
+test('M2 & L11: cross-currency dedupe/aggregates, tracked check currency filter, and strict retailer URL canonicalization', async () => {
+  // M2: Mixed-currency history nulls out top-level & window lowest/highest/average
+  const mixedStore = [
+    {
+      product_key: 'fx-test',
+      retailer: 'amazon.com',
+      price: 500,
+      currency: 'USD',
+      availability: 'in_stock',
+      checked_at: '2026-12-01T10:00:00.000Z',
+    },
+  ];
+  const fxDb = {
+    async queryOne(sql, params) {
+      if (sql.includes('UPPER(COALESCE(currency')) {
+        return (
+          mixedStore
+            .filter(
+              (r) =>
+                r.product_key === params[0] &&
+                r.retailer === params[1] &&
+                String(r.currency || '').toUpperCase() === params[2]
+            )
+            .sort((a, b) => b.checked_at.localeCompare(a.checked_at))[0] || null
+        );
+      }
+      return null;
+    },
+    async execute(sql, params) {
+      if (sql.startsWith('INSERT INTO product_price_history')) {
+        mixedStore.push({
+          product_key: params[1],
+          retailer: params[3],
+          price: params[5],
+          currency: params[7],
+          availability: params[8],
+          checked_at: params[9],
+        });
+      }
+    },
+    async query() {
+      return [...mixedStore].sort((a, b) => a.checked_at.localeCompare(b.checked_at));
+    },
+  };
+
+  // Same numeric price (500) in INR MUST NOT be skipped as duplicate of USD 500
+  const fxHistory = await recordAndBuildPriceHistory({
+    productKey: 'fx-test',
+    productTitle: 'FX Widget',
+    offers: [
+      { retailer: 'amazon.com', url: 'https://www.amazon.in/dp/B000000001', currentPrice: 500, currency: 'INR', availability: 'in_stock' },
+    ],
+    checkedAt: '2026-12-10T10:00:00.000Z',
+    dbClient: fxDb,
+    dedupeUnchanged: true,
+  });
+  assert.equal(mixedStore.length, 2);
+  assert.equal(fxHistory.seriesComparable, false);
+  assert.equal(fxHistory.lowestPrice, null);
+  assert.equal(fxHistory.highestPrice, null);
+  assert.equal(fxHistory.averagePrice, null);
+  assert.equal(fxHistory.windows.all.lowestPrice, null);
+  assert.equal(fxHistory.windows.all.highestPrice, null);
+  assert.equal(fxHistory.windows.all.averagePrice, null);
+
+  // M2: runTrackedProductPriceCheck ignores offers in a different currency than tracked row
+  let syncedLowest = 'UNSET';
+  const trackerDb = {
+    async query() {
+      return [
+        {
+          id: 'tr-1',
+          user_id: 'u1',
+          product_key: 'pk-inr',
+          product_title: 'Laptop',
+          query: 'Laptop',
+          target_price: 50000,
+          currency: 'INR',
+          last_lowest_price: 55000,
+          last_checked_at: null,
+        },
+      ];
+    },
+    async queryOne() {
+      return null;
+    },
+    async execute(sql, params) {
+      if (sql.startsWith('UPDATE tracked_products')) {
+        syncedLowest = params[1];
+      }
+    },
+  };
+  const checkRes = await runTrackedProductPriceCheck({
+    dbClient: trackerDb,
+    compareFn: async () => ({
+      lastCheckedAt: '2026-12-24T10:00:00.000Z',
+      offers: [
+        { retailer: 'amazon.com', currentPrice: 500, currency: 'USD' },
+        { retailer: 'flipkart.com', currentPrice: 52000, currency: 'INR' },
+      ],
+    }),
+  });
+  assert.equal(checkRes.alertsTriggered, 0);
+  assert.equal(syncedLowest, 52000);
+
+  // L11: canonicalizeRetailerUrl rejects spoofed hosts and non-HTTP(S) schemes
+  assert.equal(canonicalizeRetailerUrl('javascript:alert(1)'), '');
+  assert.equal(canonicalizeRetailerUrl('data:text/html,<h1>x</h1>'), '');
+  assert.equal(
+    canonicalizeRetailerUrl('https://evil-amazon.com/dp/B012345678'),
+    'https://evil-amazon.com/dp/B012345678'
+  );
+  assert.equal(
+    canonicalizeRetailerUrl('https://www.amazon.in/dp/b012345678?tag=track-21'),
+    'https://www.amazon.in/dp/B012345678'
+  );
+
+  // QA Finding #3: parseComparisonInput & compareProductPrices reject non-HTTP(S) schemes before retailer lookup
+  assert.equal(parseComparisonInput('javascript:alert(1)').mode, 'invalid');
+  assert.equal(parseComparisonInput('ftp://example.com/item').mode, 'invalid');
+  let fetchCalled = false;
+  await assert.rejects(
+    () =>
+      compareProductPrices('javascript:alert(1)', undefined, {
+        fetchHtmlFn: async () => {
+          fetchCalled = true;
+          throw new Error('Should never fetch');
+        },
+        skipCrossRetailerSearch: true,
+      }),
+    (err) => err?.status === 400 && /http:\/\/ and https:\/\//i.test(err.message)
+  );
+  assert.equal(fetchCalled, false);
+
+  // Low #2: Mixed valid HTTPS URL + scheme-less javascript: token MUST be rejected immediately
+  assert.equal(parseComparisonInput('https://example.com/p1 javascript:alert(1)').mode, 'invalid');
+  assert.equal(parseComparisonInput('https://example.com/p1 data:text/html,hi').mode, 'invalid');
+  await assert.rejects(
+    () =>
+      compareProductPrices('https://example.com/p1 javascript:alert(1)', undefined, {
+        fetchHtmlFn: async () => {
+          fetchCalled = true;
+          throw new Error('Should never fetch');
+        },
+        skipCrossRetailerSearch: true,
+      }),
+    (err) => err?.status === 400 && /http:\/\/ and https:\/\//i.test(err.message)
+  );
+  assert.equal(fetchCalled, false);
+
+  // Low #1: compareProducts controller preserves HTTP 400 instead of flattening to 422
+  const { compareProducts } = await import('../controllers/toolsController.js');
+  let ctrlStatus = 200;
+  let ctrlBody = null;
+  await compareProducts(
+    { user: { id: 'u1' }, body: { query: 'https://example.com/p1 javascript:alert(1)', includeAi: false } },
+    {
+      writableEnded: false,
+      on() {},
+      removeListener() {},
+      status(c) {
+        ctrlStatus = c;
+        return this;
+      },
+      json(p) {
+        ctrlBody = p;
+        return this;
+      },
+    }
+  );
+  assert.equal(ctrlStatus, 400);
+  assert.match(ctrlBody?.error || '', /http:\/\/ and https:\/\//i);
+
+  // Medium #1: Mixed-currency multi-URL offers must NOT rank USD 100 below INR 8000
+  const mixedOffersRes = await compareProductPrices(
+    'https://www.amazon.com/dp/B000000001 https://www.flipkart.com/demo/p/itm1',
+    undefined,
+    {
+      fetchHtmlFn: async (u) => {
+        if (u.includes('amazon.com')) {
+          return {
+            ok: true,
+            statusCode: 200,
+            html: '<html><head><title>Widget Pro</title></head><body><span id="productTitle">Widget Pro</span><span class="a-price"><span class="a-offscreen">$100.00</span></span></body></html>',
+          };
+        }
+        return {
+          ok: true,
+          statusCode: 200,
+          html: '<html><head><title>Widget Pro</title></head><body><h1>Widget Pro</h1><div class="Nx9bqj CxhGGd">₹8,000</div></body></html>',
+        };
+      },
+      dbClient: { async query() { return []; }, async queryOne() { return null; }, async execute() {} },
+      skipCrossRetailerSearch: true,
+    }
+  );
+  assert.equal(mixedOffersRes.offersCurrencyUniform, false);
+  assert.equal(mixedOffersRes.lowestVerifiedPriceUrl, null);
+  assert.equal(mixedOffersRes.offers.every((o) => o.isLowestVerified === false), true);
+
+  // Low #6: subdomain canonicalization must not double-prefix www. onto subdomains
+  assert.equal(
+    canonicalizeRetailerUrl('https://m.croma.com/item/p/123'),
+    'https://m.croma.com/item/p/123'
+  );
+  assert.equal(
+    canonicalizeRetailerUrl('https://croma.com/item/p/123'),
+    'https://www.croma.com/item/p/123'
+  );
+  assert.equal(
+    canonicalizeRetailerUrl('https://smile.amazon.in/dp/B012345678'),
+    'https://smile.amazon.in/dp/B012345678'
+  );
 });

@@ -453,6 +453,7 @@ test('syncConnectionRows auto-evaluates baseline roles, marks unsupported roles 
     );
     const retried = await retryCandidateAnalysis('admin1', qpCand.id, {
       dbClient: db,
+      storageRoot: tmpDir,
       parseDocImpl: mockParse,
       analyzeImpl: mockAnalyze,
     });

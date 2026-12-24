@@ -126,8 +126,23 @@ export function resolvePgSslConfig(connectionString = DATABASE_URL, env = proces
     return { rejectUnauthorized: true };
   }
   return {
-    rejectUnauthorized: false,
+    rejectUnauthorized: true,
   };
+}
+
+function ensureSqliteInstance() {
+  if (usePostgres) return null;
+  if (sqliteInstance) return sqliteInstance;
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  sqliteInstance = new Database(SQLITE_DB_PATH, { timeout: 10000 });
+  sqliteInstance.pragma('busy_timeout = 10000');
+  try {
+    sqliteInstance.pragma('journal_mode = WAL');
+  } catch (err) {
+    if (err?.code !== 'SQLITE_BUSY') throw err;
+  }
+  sqliteInstance.pragma('foreign_keys = ON');
+  return sqliteInstance;
 }
 
 if (usePostgres) {
@@ -141,16 +156,6 @@ if (usePostgres) {
   pgPool.on('error', (err) => {
     console.error('[PG Pool Error] Idle client error:', err?.message || err);
   });
-} else {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  sqliteInstance = new Database(SQLITE_DB_PATH, { timeout: 10000 });
-  sqliteInstance.pragma('busy_timeout = 10000');
-  try {
-    sqliteInstance.pragma('journal_mode = WAL');
-  } catch (err) {
-    if (err?.code !== 'SQLITE_BUSY') throw err;
-  }
-  sqliteInstance.pragma('foreign_keys = ON');
 }
 
 function makeExecutor(client) {
@@ -173,23 +178,25 @@ function makeExecutor(client) {
 
   return {
     async query(sql, params = []) {
-      return client.prepare(sql).all(...params);
+      return (client || ensureSqliteInstance()).prepare(sql).all(...params);
     },
     async queryOne(sql, params = []) {
-      return client.prepare(sql).get(...params) || null;
+      return (client || ensureSqliteInstance()).prepare(sql).get(...params) || null;
     },
     async execute(sql, params = []) {
-      const info = client.prepare(sql).run(...params);
+      const info = (client || ensureSqliteInstance()).prepare(sql).run(...params);
       return { changes: info.changes ?? 0 };
     },
   };
 }
 
-const rootExecutor = makeExecutor(usePostgres ? pgPool : sqliteInstance);
+const rootExecutor = makeExecutor(usePostgres ? pgPool : null);
 
 export const db = {
   isPostgres: usePostgres,
-  sqlite: sqliteInstance,
+  get sqlite() {
+    return ensureSqliteInstance();
+  },
   pgPool,
   query: rootExecutor.query,
   queryOne: rootExecutor.queryOne,
@@ -213,15 +220,16 @@ export const db = {
     }
 
     return withSqliteTransactionMutex(async () => {
-      sqliteInstance.exec('BEGIN IMMEDIATE');
+      const sqlite = ensureSqliteInstance();
+      sqlite.exec('BEGIN IMMEDIATE');
       try {
-        const tx = makeExecutor(sqliteInstance);
+        const tx = makeExecutor(sqlite);
         const result = await fn(tx);
-        sqliteInstance.exec('COMMIT');
+        sqlite.exec('COMMIT');
         return result;
       } catch (err) {
         try {
-          sqliteInstance.exec('ROLLBACK');
+          sqlite.exec('ROLLBACK');
         } catch {
           // ignore rollback error
         }

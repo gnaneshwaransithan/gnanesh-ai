@@ -785,3 +785,147 @@ test('ST-02: resolveCandidatePdfResult handles Drive recovery success, failure, 
     filename: 'alice.pdf',
   });
 });
+
+test('retryCandidateAnalysis recovers missing Drive PDF, validates signature & size, and never sends empty text to Gemini', async () => {
+  const { client, storageRoot, cleanup } = createTestShortlisterDb();
+  try {
+    await runMigration005ResumeShortlister(client);
+    await client.execute('ALTER TABLE shortlist_candidates ADD COLUMN source TEXT');
+    await client.execute('ALTER TABLE shortlist_candidates ADD COLUMN drive_file_id TEXT');
+    await client.execute('ALTER TABLE shortlist_candidates ADD COLUMN applied_position TEXT');
+    await client.execute('ALTER TABLE shortlist_candidates ADD COLUMN portfolio_url TEXT');
+    const job = await createShortlistJob(
+      'owner-1',
+      {
+        title: 'Technical Support',
+        description: 'Support customers via cPanel and DNS troubleshooting',
+        requiredSkills: ['cPanel', 'DNS'],
+      },
+      client
+    );
+
+    const insertCandidate = async (id, driveFileId) => {
+      const now = new Date().toISOString();
+      await client.execute(
+        `INSERT INTO shortlist_candidates
+          (id, user_id, job_id, full_name, email, status, source, drive_file_id, resume_filename, analysis_error, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'failed', 'google_sheets_sync', ?, 'resume.pdf', 'Drive PDF not accessible (404)', ?, ?)`,
+        [id, 'owner-1', job.id, `Cand ${id}`, `${id}@example.com`, driveFileId, now, now]
+      );
+    };
+
+    const validPdf = makeFakePdfBuffer('Recovered Resume');
+
+    // 1. Valid Drive recovery -> extracts text and scores candidate
+    await insertCandidate('cand-recover-ok', '1ValidDriveFileId_abc');
+    let seenResumeText = '';
+    const okResult = await retryCandidateAnalysis('owner-1', 'cand-recover-ok', {
+      dbClient: client,
+      storageRoot,
+      includeAllUsers: true,
+      recoverDrivePdfImpl: async ({ candidateRow }) => {
+        assert.equal(candidateRow.drive_file_id, '1ValidDriveFileId_abc');
+        return { buffer: validPdf };
+      },
+      parseDocImpl: async () => ({
+        extractedText: 'Technical support engineer skilled in cPanel and DNS troubleshooting.',
+        metadata: { isScannedPdf: false, pageCount: 1, charCount: 69 },
+      }),
+      analyzeImpl: async ({ resumeText }) => {
+        seenResumeText = resumeText;
+        return {
+          fullName: 'Cand cand-recover-ok',
+          email: 'cand-recover-ok@example.com',
+          phone: null,
+          experienceLabel: '2 years',
+          matchScore: 91,
+          scoreBreakdown: { skillMatch: 38, experience: 20, projects: 18, education: 15 },
+          matchedSkills: ['cPanel', 'DNS'],
+          partialSkills: [],
+          missingSkills: [],
+          keyStrengths: ['Strong hosting support background'],
+          missingEvidence: [],
+          educationSummary: 'B.Sc.',
+          aiSummary: 'Excellent fit',
+          analysisModel: 'gemini-2.5-flash',
+          recommendedStatus: 'shortlisted',
+        };
+      },
+    });
+    assert.ok(seenResumeText.includes('cPanel'));
+    assert.equal(okResult.candidate.status, 'shortlisted');
+    assert.equal(okResult.candidate.matchScore, 91);
+
+    // 2. Invalid non-PDF bytes rejected (400), Gemini never called
+    await insertCandidate('cand-invalid-pdf', '1InvalidPdfDriveId_123');
+    let geminiCalled = false;
+    await assert.rejects(
+      () =>
+        retryCandidateAnalysis('owner-1', 'cand-invalid-pdf', {
+          dbClient: client,
+          storageRoot,
+          includeAllUsers: true,
+          recoverDrivePdfImpl: async () => ({ buffer: Buffer.from('<html>not a pdf</html>') }),
+          parseDocImpl: async () => {
+            geminiCalled = true;
+            return { extractedText: 'should not run', metadata: { isScannedPdf: false } };
+          },
+          analyzeImpl: async () => {
+            geminiCalled = true;
+            throw new Error('Gemini must not be called for invalid PDF');
+          },
+        }),
+      (err) => err?.status === 400 && /not a valid pdf/i.test(err.message)
+    );
+    assert.equal(geminiCalled, false);
+
+    // 3. Oversized (> 5 MB) PDF rejected (400), Gemini never called
+    await insertCandidate('cand-oversized-pdf', '1OversizedDriveId_123');
+    const oversized = Buffer.concat([
+      Buffer.from('%PDF-1.4\n'),
+      Buffer.alloc(5 * 1024 * 1024 + 16, 0x41),
+    ]);
+    await assert.rejects(
+      () =>
+        retryCandidateAnalysis('owner-1', 'cand-oversized-pdf', {
+          dbClient: client,
+          storageRoot,
+          includeAllUsers: true,
+          recoverDrivePdfImpl: async () => ({ buffer: oversized }),
+          analyzeImpl: async () => {
+            geminiCalled = true;
+            throw new Error('Gemini must not be called for oversized PDF');
+          },
+        }),
+      (err) => err?.status === 400 && /5 mb/i.test(err.message)
+    );
+    assert.equal(geminiCalled, false);
+
+    // 4. Drive recovery failure / unavailable -> 400 and Gemini NEVER receives empty text
+    await insertCandidate('cand-recovery-fail', '1MissingDriveId_12345');
+    await assert.rejects(
+      () =>
+        retryCandidateAnalysis('owner-1', 'cand-recovery-fail', {
+          dbClient: client,
+          storageRoot,
+          includeAllUsers: true,
+          recoverDrivePdfImpl: async () => {
+            throw new Error('Drive PDF not accessible (HTTP 404). Share the Google Form upload folder.');
+          },
+          analyzeImpl: async () => {
+            geminiCalled = true;
+            throw new Error('Gemini must never receive empty resumeText');
+          },
+        }),
+      (err) => err?.status === 400 && /404/i.test(err.message)
+    );
+    assert.equal(geminiCalled, false);
+    const failedDetail = await getShortlistCandidateDetail('owner-1', 'cand-recovery-fail', client, {
+      includeAllUsers: true,
+    });
+    assert.equal(failedDetail.candidate.status, 'failed');
+    assert.match(failedDetail.candidate.analysisError, /404/i);
+  } finally {
+    cleanup();
+  }
+});

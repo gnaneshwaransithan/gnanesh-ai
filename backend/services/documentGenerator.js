@@ -118,9 +118,13 @@ async function runPlanCompletion({ settings, model, messages, temperature = 0.25
     });
   } catch (err) {
     if (isQuotaError(err) && getActiveProvider() === 'gemini') {
+      const preferredLocal =
+        typeof settings.defaultModel === 'string' && !/^gemini/i.test(settings.defaultModel.trim())
+          ? settings.defaultModel
+          : undefined;
       const fallbackModel = await resolveOllamaFallbackModel(
         settings.ollamaUrl,
-        settings.defaultModel
+        preferredLocal
       );
       if (fallbackModel) {
         return completeOllamaChat({
@@ -128,6 +132,7 @@ async function runPlanCompletion({ settings, model, messages, temperature = 0.25
           model: fallbackModel,
           temperature,
           maxTokens: 2048,
+          signal: AbortSignal.timeout(45000),
           messages,
         });
       }
@@ -367,7 +372,9 @@ async function renderPdf(docData, template) {
         ...docData,
         categoryId: docData.categoryId || (template === 'academic' ? 'research_document' : template === 'corporate' ? 'business_report' : 'educational_guide'),
       };
-      const html = await buildDocumentHtml(normalizedData);
+      const html = await buildDocumentHtml(normalizedData, {
+        densityProfile: normalizedData.metadata?.densityProfile || 'standard',
+      });
       const rawPdf = await renderHtmlToPdfWithChrome(html);
       return await stampPdfHeadersAndFooters(rawPdf, normalizedData);
     } catch {
@@ -641,6 +648,49 @@ async function renderDocx(docData, template) {
       );
     }
 
+    if (sec.image?.dataUrl && /^data:image\/(?:png|jpeg|jpg);base64,/i.test(String(sec.image.dataUrl))) {
+      try {
+        const b64 = String(sec.image.dataUrl).split(',')[1] || '';
+        const imgBuf = Buffer.from(b64, 'base64');
+        const imgType = /image\/png/i.test(sec.image.dataUrl) ? 'png' : 'jpg';
+        if (imgBuf.length > 0 && imgBuf.length < 5 * 1024 * 1024) {
+          figNum += 1;
+          children.push(
+            new Paragraph({
+              alignment: AlignmentType.CENTER,
+              children: [
+                new ImageRun({
+                  data: imgBuf,
+                  transformation: { width: 460, height: 259 },
+                  type: imgType,
+                }),
+              ],
+              spacing: { before: 140, after: 80 },
+            })
+          );
+          const cleanImgCaption = String(sec.image.caption || sec.image.title || sec.heading)
+            .replace(/^(?:figure(?:\s*\d+)?\s*[:.\-–—]\s*)+/i, '')
+            .trim();
+          children.push(
+            new Paragraph({
+              alignment: AlignmentType.CENTER,
+              children: [
+                new TextRun({
+                  text: `Figure ${figNum}: ${cleanImgCaption}`,
+                  bold: true,
+                  size: 20,
+                  color: accentHex,
+                }),
+              ],
+              spacing: { after: 60 },
+            })
+          );
+        }
+      } catch {
+        // Gracefully skip invalid image buffers in DOCX export
+      }
+    }
+
     if (sec.diagram?.svg) {
       const png = await rasterizeSvgToPngWithChrome(sec.diagram.svg);
       if (png?.buffer) {
@@ -667,7 +717,7 @@ async function renderDocx(docData, template) {
             alignment: AlignmentType.CENTER,
             children: [
               new TextRun({
-                text: `Figure ${figNum}: ${sec.diagram.caption || sec.diagram.title || sec.heading}`,
+                text: `Figure ${figNum}: ${String(sec.diagram.caption || sec.diagram.title || sec.heading).replace(/^(?:figure(?:\s*\d+)?\s*[:.\-–—]\s*)+/i, '').trim()}`,
                 bold: true,
                 size: 20,
                 color: accentHex,

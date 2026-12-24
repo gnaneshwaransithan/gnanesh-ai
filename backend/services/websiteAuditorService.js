@@ -77,9 +77,9 @@ function isDisallowedByRobots(urlStr, disallowedRules) {
   }
 }
 
-async function fetchRobotsRules(origin, signal) {
+async function fetchRobotsRules(origin, signal, fetchHtmlImpl = fetchRawHtmlSecure) {
   try {
-    const res = await fetchRawHtmlSecure(`${origin}/robots.txt`, signal, { maxBytes: 256 * 1024 });
+    const res = await fetchHtmlImpl(`${origin}/robots.txt`, signal, { maxBytes: 256 * 1024 });
     return { found: true, status: 'Respected', rules: parseRobotsTxt(res.html) };
   } catch (err) {
     const msg = String(err?.message || '');
@@ -88,7 +88,7 @@ async function fetchRobotsRules(origin, signal) {
   }
 }
 
-async function fetchSitemapUrls(origin, signal) {
+async function fetchSitemapUrls(origin, signal, fetchHtmlImpl = fetchRawHtmlSecure) {
   const discovered = [];
   let sitemapFound = false;
   let sitemapStatus = 'None';
@@ -103,7 +103,7 @@ async function fetchSitemapUrls(origin, signal) {
   };
 
   try {
-    const res = await fetchRawHtmlSecure(`${origin}/sitemap.xml`, signal, {
+    const res = await fetchHtmlImpl(`${origin}/sitemap.xml`, signal, {
       allowXml: true,
       maxBytes: 1024 * 1024,
     });
@@ -114,7 +114,7 @@ async function fetchSitemapUrls(origin, signal) {
       const childSitemaps = extractLocs(xml).slice(0, 2);
       for (const smUrl of childSitemaps) {
         try {
-          const child = await fetchRawHtmlSecure(smUrl, signal, { allowXml: true, maxBytes: 1024 * 1024 });
+          const child = await fetchHtmlImpl(smUrl, signal, { allowXml: true, maxBytes: 1024 * 1024 });
           discovered.push(...extractLocs(child.html || ''));
         } catch {
           // ignore unreachable child sitemap
@@ -147,7 +147,7 @@ function addIssue(issues, { pageUrl, category, severity, title, detail, recommen
   });
 }
 
-export async function analyzeFetchedPage(fetched, signal) {
+export async function analyzeFetchedPage(fetched, signal, linkCheckImpl = checkLinkStatusSecure) {
   const pageUrl = fetched.finalUrl;
   const $ = cheerio.load(fetched.html || '');
   const issues = [];
@@ -522,7 +522,7 @@ export async function analyzeFetchedPage(fetched, signal) {
   const linkChecks = await Promise.all(
     sampleCandidates.map(async (linkUrl) => {
       try {
-        return await checkLinkStatusSecure(linkUrl, signal);
+        return await linkCheckImpl(linkUrl, signal);
       } catch (err) {
         return { url: linkUrl, ok: false, statusCode: 0, error: err.message };
       }
@@ -591,15 +591,29 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
   const requestedMode = options.mode === 'page' || options.mode === 'site' ? options.mode : detectAuditMode(rawUrl);
   const maxPages = requestedMode === 'page' ? 1 : Math.max(1, Math.min(25, Number(options.maxPages) || 20));
   const maxDepth = requestedMode === 'page' ? 0 : Math.max(0, Math.min(3, Number(options.maxDepth) ?? 2));
+  const effectiveMode = maxPages === 1 ? 'page' : requestedMode;
+  const deadlineMs =
+    Number(options.deadlineMs) > 0 ? Math.min(120000, Number(options.deadlineMs)) : 90000;
+  const deadlineAt = Date.now() + deadlineMs;
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+  const fetchHtmlImpl =
+    typeof options.fetchRawHtmlImpl === 'function' ? options.fetchRawHtmlImpl : fetchRawHtmlSecure;
+  const linkCheckImpl =
+    typeof options.checkLinkStatusImpl === 'function'
+      ? options.checkLinkStatusImpl
+      : checkLinkStatusSecure;
+
+  onProgress({ phase: 'initial', crawledCount: 0, maxPages, discoveredCount: 1, message: 'Fetching starting page…' });
 
   // Initial fetch establishes canonical origin (handles www / non-www redirects)
-  const initialFetch = await fetchRawHtmlSecure(rawUrl, signal);
+  const initialFetch = await fetchHtmlImpl(rawUrl, signal);
   const canonicalOrigin = new URL(initialFetch.finalUrl).origin;
   const startNorm = normalizeCrawlUrl(initialFetch.finalUrl, canonicalOrigin) || initialFetch.finalUrl;
 
-  const initialPage = await analyzeFetchedPage(initialFetch, signal);
+  const initialPage = await analyzeFetchedPage(initialFetch, signal, linkCheckImpl);
 
-  if (requestedMode === 'page') {
+  if (effectiveMode === 'page') {
+    onProgress({ phase: 'finalizing', crawledCount: 1, maxPages: 1, discoveredCount: 1, message: 'Finalizing single-page audit…' });
     return {
       mode: 'page',
       url: initialPage.url,
@@ -637,9 +651,16 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
   }
 
   // Mode A: Website-Wide Crawl
+  onProgress({
+    phase: 'robots_sitemap',
+    crawledCount: 1,
+    maxPages,
+    discoveredCount: initialPage.discoveredInternalLinks.length + 1,
+    message: 'Checking robots.txt and sitemap.xml…',
+  });
   const [robots, sitemap] = await Promise.all([
-    fetchRobotsRules(canonicalOrigin, signal),
-    fetchSitemapUrls(canonicalOrigin, signal),
+    fetchRobotsRules(canonicalOrigin, signal, fetchHtmlImpl),
+    fetchSitemapUrls(canonicalOrigin, signal, fetchHtmlImpl),
   ]);
 
   const visited = new Set([startNorm]);
@@ -647,6 +668,7 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
   const failedPages = [];
   let skippedCount = 0;
   let blockedCount = 0;
+  let timedOutBudget = false;
 
   const queue = [];
   const enqueue = (candidateUrl, depth) => {
@@ -668,19 +690,39 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
 
   const CONCURRENCY = 3;
   while (queue.length > 0 && pages.length < maxPages) {
+    if (signal?.aborted) {
+      timedOutBudget = true;
+      break;
+    }
+    if (Date.now() >= deadlineAt) {
+      timedOutBudget = true;
+      break;
+    }
     const slots = Math.min(CONCURRENCY, maxPages - pages.length, queue.length);
     const batch = queue.splice(0, slots);
 
+    onProgress({
+      phase: 'crawling',
+      crawledCount: pages.length,
+      maxPages,
+      discoveredCount: visited.size,
+      message: `Crawling pages (${pages.length}/${maxPages})…`,
+    });
+
     await Promise.all(
       batch.map(async (item) => {
+        if (signal?.aborted || Date.now() >= deadlineAt) {
+          timedOutBudget = true;
+          return;
+        }
         try {
-          const fetched = await fetchRawHtmlSecure(item.url, signal);
+          const fetched = await fetchHtmlImpl(item.url, signal);
           const finalNorm = normalizeCrawlUrl(fetched.finalUrl, canonicalOrigin);
           if (finalNorm && finalNorm !== item.url && pages.some((p) => normalizeCrawlUrl(p.url, canonicalOrigin) === finalNorm)) {
             skippedCount += 1;
             return;
           }
-          const analyzed = await analyzeFetchedPage(fetched, signal);
+          const analyzed = await analyzeFetchedPage(fetched, signal, linkCheckImpl);
           pages.push(analyzed);
           if (item.depth < maxDepth) {
             for (const link of analyzed.discoveredInternalLinks) {
@@ -688,6 +730,10 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
             }
           }
         } catch (err) {
+          if (signal?.aborted) {
+            timedOutBudget = true;
+            return;
+          }
           const msg = String(err?.message || 'Fetch failed');
           const isBlocked = /403|429|access denied|blocks automated/i.test(msg);
           if (isBlocked) blockedCount += 1;
@@ -700,10 +746,18 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
       })
     );
 
-    if (queue.length > 0 && pages.length < maxPages) {
+    if (queue.length > 0 && pages.length < maxPages && !signal?.aborted && Date.now() < deadlineAt) {
       await new Promise((r) => setTimeout(r, 100));
     }
   }
+
+  onProgress({
+    phase: 'finalizing',
+    crawledCount: pages.length,
+    maxPages,
+    discoveredCount: visited.size,
+    message: 'Calculating scores and checks…',
+  });
 
   const avg = (key) =>
     clampScore(pages.reduce((sum, p) => sum + p.scores[key], 0) / Math.max(1, pages.length));
@@ -717,7 +771,7 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
   };
 
   const allIssues = pages.flatMap((p) => p.issues);
-  const partialCrawl = queue.length > 0 || failedPages.length > 0 || pages.length === 1;
+  const partialCrawl = timedOutBudget || queue.length > 0 || failedPages.length > 0 || pages.length === 1;
 
   return {
     mode: 'site',
@@ -739,6 +793,7 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
       robotsTxtRespected: robots.found,
       robotsStatus: robots.status,
       partialCrawl,
+      timedOut: timedOutBudget,
     },
     pages: pages.map(({ discoveredInternalLinks, ...rest }) => rest),
     failedPages,
@@ -753,6 +808,9 @@ export async function runWebsiteAudit(rawUrl, options = {}, signal) {
     unavailableChecks: [
       'Core Web Vitals (LCP, INP, CLS) — requires live browser Lighthouse execution',
       'Post-JavaScript rendered DOM audit for client-only SPAs',
+      ...(timedOutBudget
+        ? [`Crawl stopped at the time budget after ${pages.length} page(s) to return a timely report`]
+        : []),
       ...(pages.length === 1
         ? ['Only 1 page (homepage) was audited; additional internal pages were blocked or unavailable from this server']
         : []),

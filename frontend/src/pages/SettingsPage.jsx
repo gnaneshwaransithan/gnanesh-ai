@@ -257,9 +257,17 @@ export default function SettingsPage({
   const engineConnected =
     testResult !== null
       ? Boolean(testResult.connected)
-      : health
-        ? Boolean(health?.aiConnected ?? health?.ollama?.connected)
-        : false;
+      : Boolean(health?.ollama?.connected === true);
+  const cloudAiConnected = Boolean(health?.aiConnected && !engineConnected);
+  const accountDbLabel = !user
+    ? 'Guest Session'
+    : health?.database === 'postgresql'
+      ? health?.dbTarget === 'local'
+        ? 'Local PostgreSQL Account'
+        : 'PostgreSQL Account'
+      : health?.database === 'sqlite'
+        ? 'Local SQLite Account'
+        : 'Authenticated Account';
 
   const userInitial = (user?.name?.[0] || 'G').toUpperCase();
 
@@ -325,7 +333,7 @@ export default function SettingsPage({
               </div>
 
               <span className="settings-account-pill">
-                {user ? 'Local SQLite Account' : 'Guest Session'}
+                {accountDbLabel}
               </span>
             </section>
 
@@ -338,11 +346,17 @@ export default function SettingsPage({
                   <span>
                     {engineConnected
                       ? 'Connected to Local Ollama'
-                      : 'Ollama Offline / Cloud Fallback'}
+                      : cloudAiConnected
+                        ? `Ollama Offline (Cloud AI Active: ${health?.activeModel || 'Gemini'})`
+                        : 'Ollama Offline'}
                   </span>
                 </div>
                 <div className="settings-engine-sub">
-                  Running 100% privately on your Mac
+                  {engineConnected
+                    ? 'Running 100% privately on your Mac'
+                    : cloudAiConnected
+                      ? 'Local Ollama is not running; cloud AI handles requests.'
+                      : 'Start Ollama locally for private fallback inference.'}
                 </div>
                 <div className="settings-engine-actions">
                   <button

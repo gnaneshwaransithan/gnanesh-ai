@@ -355,27 +355,35 @@ export async function listShortlistCandidates(
     }
   }
 
-  const rawMapped = (rows || []).map((r) => mapCandidateRow(r));
+  const seenIds = new Set();
+  const rawMapped = [];
+  for (const r of rows || []) {
+    const mapped = mapCandidateRow(r);
+    if (!mapped?.id || seenIds.has(mapped.id)) continue;
+    seenIds.add(mapped.id);
+    rawMapped.push(mapped);
+  }
   const allMapped = includeGoogleForm
     ? rawMapped
     : rawMapped.filter((c) => {
-        const s = String(c.source || 'manual_pdf');
+        const s = String(c.source || 'manual_pdf').trim().toLowerCase();
         return !s.startsWith('google_sheets') && s !== 'public_form';
       });
 
   const q = String(search || '').trim().toLowerCase();
   const min = Number(minScore) || 0;
+  const normalizedSource = String(source || 'all').trim().toLowerCase();
   const filtered = allMapped.filter((c) => {
     if (jobId && c.jobId !== jobId) return false;
     if (min > 0 && (Number(c.matchScore) || 0) < min) return false;
     if (status && status !== 'all' && c.status !== status) return false;
-    if (source && source !== 'all') {
-      const s = String(c.source || 'manual_pdf');
-      if (source === 'form_submissions') {
+    if (normalizedSource && normalizedSource !== 'all') {
+      const s = String(c.source || 'manual_pdf').trim().toLowerCase();
+      if (normalizedSource === 'form_submissions') {
         if (s !== 'public_form' && !s.startsWith('google_sheets')) return false;
-      } else if (source === 'google_sheets') {
+      } else if (normalizedSource === 'google_sheets') {
         if (!s.startsWith('google_sheets')) return false;
-      } else if (s !== source) {
+      } else if (s !== normalizedSource) {
         return false;
       }
     }
@@ -728,6 +736,9 @@ export async function retryCandidateAnalysis(
     storageRoot = RESUME_STORAGE_ROOT,
     parseDocImpl = parseUploadedDocument,
     analyzeImpl = analyzeResumeAgainstJob,
+    recoverDrivePdfImpl = null,
+    env = process.env,
+    fetchImpl = fetch,
     includeAllUsers = false,
   } = {}
 ) {
@@ -781,13 +792,68 @@ export async function retryCandidateAnalysis(
   }
 
   let text = String(row.extracted_text || '').trim();
-  if (!text && row.resume_storage_path) {
-    const buf = await readResumePdf({
-      storageRef: row.resume_storage_path,
-      storageRoot,
-      ownerUserId: row.user_id,
-      dbClient,
-    });
+  const validDriveFileId = normalizeValidDriveFileId(row.drive_file_id);
+  let lastRecoveryError = '';
+
+  if (!text) {
+    let buf = null;
+    if (row.resume_storage_path) {
+      try {
+        buf = await readResumePdf({
+          storageRef: row.resume_storage_path,
+          storageRoot,
+          ownerUserId: row.user_id,
+          dbClient,
+          env,
+          fetchImpl,
+        });
+      } catch {
+        buf = null;
+      }
+    }
+
+    if (!buf && validDriveFileId && typeof recoverDrivePdfImpl === 'function') {
+      try {
+        const recovered = await recoverDrivePdfImpl({
+          candidateRow: {
+            id: row.id,
+            user_id: row.user_id,
+            drive_file_id: validDriveFileId,
+          },
+          dbClient,
+          storageRoot,
+          env,
+          fetchImpl,
+        });
+        if (recovered?.buffer) {
+          if (recovered.buffer.length > MAX_RESUME_SIZE_BYTES) {
+            const sizeErr = new Error('Resume PDF exceeds the 5 MB size limit.');
+            sizeErr.status = 400;
+            throw sizeErr;
+          }
+          if (!isPdfMagicBytes(recovered.buffer)) {
+            const pdfErr = new Error('Recovered Drive file is not a valid PDF.');
+            pdfErr.status = 400;
+            throw pdfErr;
+          }
+          buf = recovered.buffer;
+        }
+      } catch (recErr) {
+        if (recErr?.status === 400) {
+          await dbClient.execute(
+            `UPDATE shortlist_candidates
+             SET status = 'failed', analysis_error = ?, updated_at = ?
+             WHERE id = ? AND user_id = ?`,
+            [recErr.message, new Date().toISOString(), candidateId, row.user_id]
+          );
+          throw recErr;
+        }
+        lastRecoveryError =
+          recErr?.message ||
+          'Drive PDF not accessible. Share the Google Form upload folder with the Service Account email as Viewer.';
+      }
+    }
+
     if (buf) {
       const parsed = await parseDocImpl({
         originalname: row.resume_filename || 'resume.pdf',
@@ -813,6 +879,22 @@ export async function retryCandidateAnalysis(
     const scanErr = new Error(SCANNED_PDF_ERROR_MESSAGE);
     scanErr.status = 400;
     throw scanErr;
+  }
+  if (!text) {
+    const missingMsg =
+      lastRecoveryError ||
+      (validDriveFileId
+        ? 'Drive PDF not accessible. Please share the Google Form upload folder with the Service Account email as Viewer and retry.'
+        : 'Resume PDF file is unavailable or did not contain readable text for analysis.');
+    await dbClient.execute(
+      `UPDATE shortlist_candidates
+       SET status = 'failed', analysis_error = ?, updated_at = ?
+       WHERE id = ? AND user_id = ?`,
+      [missingMsg, new Date().toISOString(), candidateId, row.user_id]
+    );
+    const missingErr = new Error(missingMsg);
+    missingErr.status = 400;
+    throw missingErr;
   }
 
   const analysis = await analyzeImpl({

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Accessibility,
   AlertCircle,
@@ -109,7 +109,10 @@ export default function WebsiteAuditorPage() {
   const [auditScope, setAuditScope] = useState('domain'); // 'domain' | 'single'
 
   const [loading, setLoading] = useState(false);
+  const [auditProgress, setAuditProgress] = useState('');
   const [error, setError] = useState('');
+  const mountedRef = useRef(true);
+  const pollRunRef = useRef(0);
   const [data, setData] = useState(null);
   const [history, setHistory] = useState(loadAuditHistory);
   const [historySearch, setHistorySearch] = useState('');
@@ -131,22 +134,67 @@ export default function WebsiteAuditorPage() {
     }
   }, [history]);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pollRunRef.current += 1;
+    };
+  }, []);
+
   const executeAudit = async (targetUrlOverride = '') => {
     const trimmed = (targetUrlOverride || url).trim();
     if (!trimmed || loading) return;
+    const runToken = ++pollRunRef.current;
     setLoading(true);
+    setAuditProgress('Starting audit…');
     setError('');
     setReportTab('all');
     setSelectedPageUrl('all');
     setResolvedIds(new Set());
 
-    const effectiveMaxPages = auditScope === 'single' ? 1 : maxPages;
+    const effectiveMode = auditScope === 'single' ? 'page' : 'site';
+    const effectiveMaxPages = effectiveMode === 'page' ? 1 : maxPages;
     try {
-      const res = await api.tools.auditWebsite({
+      const startRes = await api.tools.startWebsiteAudit({
         url: trimmed,
         includeAi,
+        mode: effectiveMode,
         maxPages: effectiveMaxPages,
       });
+
+      if (!mountedRef.current || pollRunRef.current !== runToken) return;
+      if (startRes?.progress?.message) {
+        setAuditProgress(startRes.progress.message);
+      }
+
+      const jobId = startRes?.jobId;
+      let res = startRes?.result || null;
+      if (!res && jobId) {
+        const pollStartedAt = Date.now();
+        const MAX_POLL_MS = 3 * 60 * 1000;
+        while (mountedRef.current && pollRunRef.current === runToken) {
+          if (Date.now() - pollStartedAt > MAX_POLL_MS) {
+            throw new Error('Website audit took longer than expected. Please try a smaller page limit.');
+          }
+          await new Promise((r) => setTimeout(r, 1500));
+          if (!mountedRef.current || pollRunRef.current !== runToken) return;
+          const statusRes = await api.tools.getWebsiteAuditStatus(jobId);
+          if (!mountedRef.current || pollRunRef.current !== runToken) return;
+          if (statusRes?.progress?.message) {
+            setAuditProgress(statusRes.progress.message);
+          }
+          if (statusRes?.status === 'completed') {
+            res = statusRes.result;
+            break;
+          }
+          if (statusRes?.status === 'failed') {
+            throw new Error(statusRes.error || 'Failed to audit website.');
+          }
+        }
+      }
+
+      if (!res || !mountedRef.current || pollRunRef.current !== runToken) return;
       setData(res);
       if (res?.audit) {
         const entry = {
@@ -162,9 +210,14 @@ export default function WebsiteAuditorPage() {
         setHistory((prev) => [entry, ...prev.filter((h) => h.url !== entry.url)].slice(0, 15));
       }
     } catch (err) {
-      setError(err.message || 'Failed to audit website.');
+      if (mountedRef.current && pollRunRef.current === runToken) {
+        setError(err.message || 'Failed to audit website.');
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && pollRunRef.current === runToken) {
+        setLoading(false);
+        setAuditProgress('');
+      }
     }
   };
 
@@ -722,7 +775,7 @@ export default function WebsiteAuditorPage() {
                 />
                 <button type="submit" className="btn-primary" disabled={loading || !url.trim()}>
                   {loading ? <Loader2 size={15} className="spin" /> : <Search size={15} />}
-                  <span>{loading ? 'Auditing...' : 'Run Audit'}</span>
+                  <span>{loading ? auditProgress || 'Auditing…' : 'Run Audit'}</span>
                 </button>
               </div>
               <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>

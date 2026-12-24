@@ -863,6 +863,7 @@ export default function App() {
               selectedModel={selectedModel}
               responseLanguage={responseLanguage}
               onProjectSaved={loadProjects}
+              health={health}
             />
           )}
 
@@ -871,6 +872,7 @@ export default function App() {
               projects={projects}
               onOpenProject={handleOpenProject}
               onDeleteProject={handleDeleteProject}
+              health={health}
             />
           )}
 
