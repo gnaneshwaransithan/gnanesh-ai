@@ -102,11 +102,15 @@ export default function TopbarAccountMenu({
   const displayName = user?.name || 'Guest User';
   const displayEmail = user?.email || 'guest@gnanesh.ai';
   const roleLabel =
-    user?.role === 'admin'
-      ? 'LOCAL ADMIN'
-      : user
-        ? 'AUTHENTICATED USER'
-        : 'GUEST SESSION';
+    user?.role === 'main_admin'
+      ? 'MAIN ADMIN'
+      : user?.role === 'admin'
+        ? 'ADMIN'
+        : user?.role === 'viewer'
+          ? 'VIEWER (READ-ONLY)'
+          : user
+            ? 'AUTHENTICATED USER'
+            : 'GUEST SESSION';
 
   const navigateAndClose = (page) => {
     setOpen(false);

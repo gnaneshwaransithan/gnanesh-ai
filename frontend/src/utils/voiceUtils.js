@@ -23,7 +23,10 @@ export function stripMarkdownForSpeech(raw = '') {
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/^#{1,6}\s+/gm, '')
-    .replace(/[*_~>-]+/g, ' ')
+    .replace(/^>\s*/gm, '')
+    .replace(/^[-*_]{3,}\s*$/gm, ' ')
+    .replace(/^\s*[-*]\s+/gm, '')
+    .replace(/[*_~]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }

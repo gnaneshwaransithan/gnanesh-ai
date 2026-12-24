@@ -257,7 +257,9 @@ export default function SettingsPage({
   const engineConnected =
     testResult !== null
       ? Boolean(testResult.connected)
-      : Boolean(health?.aiConnected ?? health?.ollama?.connected ?? true);
+      : health
+        ? Boolean(health?.aiConnected ?? health?.ollama?.connected)
+        : false;
 
   const userInitial = (user?.name?.[0] || 'G').toUpperCase();
 
@@ -581,7 +583,7 @@ export default function SettingsPage({
                     onClick={handleDownloadBackup}
                   >
                     <Download size={13} />
-                    <span>Download Backup (.sqlite)</span>
+                    <span>Download Backup (.json)</span>
                   </button>
                   <button
                     type="button"

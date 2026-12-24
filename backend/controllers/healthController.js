@@ -1,4 +1,4 @@
-import db, { getAllSettings } from '../database/db.js';
+import db, { getAllSettings, getDatabaseTargetCategory } from '../database/db.js';
 import { getActiveProvider } from '../services/aiService.js';
 import { checkGeminiHealth } from '../services/geminiService.js';
 import { checkOllamaHealth } from '../services/ollamaService.js';
@@ -7,46 +7,89 @@ import {
   isCloudflareImageConfigured,
 } from '../services/cloudflareImageService.js';
 import { GEMINI_MODEL } from '../config/constants.js';
+import { getPostgresStorageUsage, getStorageHealth } from '../services/objectStorageService.js';
 
-export async function getHealth(_req, res, next) {
+export async function getHealth(_req, res) {
+  let dbConnected = false;
+  let dbError = null;
   try {
-    const provider = getActiveProvider();
-    const settings = await getAllSettings();
-    const imageGeneration = {
-      configured: isCloudflareImageConfigured(),
-      model: CLOUDFLARE_IMAGE_MODEL,
-    };
+    await db.queryOne('SELECT 1 AS ok');
+    dbConnected = true;
+  } catch (err) {
+    dbError = err?.code || 'DB_UNAVAILABLE';
+  }
 
-    if (provider === 'gemini') {
-      const gemini = checkGeminiHealth();
-      return res.json({
-        status: 'ok',
-        backend: true,
-        database: db.isPostgres ? 'postgresql' : 'sqlite',
-        provider: 'gemini',
-        aiConnected: gemini.connected,
-        activeModel: process.env.GEMINI_MODEL || GEMINI_MODEL,
-        gemini,
-        imageGeneration,
-        ollama: {
-          connected: false,
-          models: [{ name: process.env.GEMINI_MODEL || GEMINI_MODEL }],
-        },
-      });
+  const provider = getActiveProvider();
+  let settings = {};
+  if (dbConnected) {
+    try {
+      settings = await getAllSettings();
+    } catch {
+      settings = {};
     }
+  }
+  const imageGeneration = {
+    configured: isCloudflareImageConfigured(),
+    model: CLOUDFLARE_IMAGE_MODEL,
+  };
+  let storage = getStorageHealth();
+  if (dbConnected && storage.provider === 'postgres') {
+    try {
+      const pgUsage = await getPostgresStorageUsage({ dbClient: db });
+      storage = { ...storage, ...pgUsage };
+    } catch {
+      // keep base storage health without failing /health
+    }
+  }
+  const uptimeSeconds = Math.round(process.uptime());
+  const timestamp = new Date().toISOString();
+  const dbTarget = getDatabaseTargetCategory();
+  const httpStatus = dbConnected ? 200 : 503;
 
-    const ollama = await checkOllamaHealth(settings.ollamaUrl, settings.defaultModel);
-    return res.json({
-      status: 'ok',
+  if (provider === 'gemini') {
+    const gemini = checkGeminiHealth();
+    return res.status(httpStatus).json({
+      status: dbConnected ? 'ok' : 'degraded',
       backend: true,
       database: db.isPostgres ? 'postgresql' : 'sqlite',
-      provider: 'ollama',
-      aiConnected: ollama.connected,
-      activeModel: settings.defaultModel,
+      dbTarget,
+      dbConnected,
+      ...(dbError ? { dbError } : {}),
+      provider: 'gemini',
+      aiConnected: gemini.connected,
+      activeModel: process.env.GEMINI_MODEL || GEMINI_MODEL,
+      gemini: { connected: gemini.connected, configured: gemini.configured, model: gemini.model },
       imageGeneration,
-      ollama,
+      storage,
+      ollama: {
+        connected: false,
+        models: [{ name: process.env.GEMINI_MODEL || GEMINI_MODEL }],
+      },
+      uptimeSeconds,
+      timestamp,
     });
-  } catch (err) {
-    next(err);
   }
+
+  const ollama = dbConnected
+    ? await checkOllamaHealth(settings.ollamaUrl, settings.defaultModel)
+    : { connected: false, models: [] };
+  return res.status(httpStatus).json({
+    status: dbConnected ? 'ok' : 'degraded',
+    backend: true,
+    database: db.isPostgres ? 'postgresql' : 'sqlite',
+    dbTarget,
+    dbConnected,
+    ...(dbError ? { dbError } : {}),
+    provider: 'ollama',
+    aiConnected: ollama.connected,
+    activeModel: settings.defaultModel || null,
+    imageGeneration,
+    storage,
+    ollama: {
+      connected: Boolean(ollama.connected),
+      models: Array.isArray(ollama.models) ? ollama.models : [],
+    },
+    uptimeSeconds,
+    timestamp,
+  });
 }

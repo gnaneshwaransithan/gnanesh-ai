@@ -240,11 +240,13 @@ export async function streamOllamaChat({
         fullContent += token;
         onToken?.(token);
         if (isRepetitionLoop(fullContent)) {
+          await reader.cancel().catch(() => {});
           break;
         }
       }
     }
     if (isRepetitionLoop(fullContent)) {
+      await reader.cancel().catch(() => {});
       break;
     }
   }

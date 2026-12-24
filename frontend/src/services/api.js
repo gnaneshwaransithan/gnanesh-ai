@@ -15,34 +15,78 @@ export function resolveApiUrl(path = '') {
   return API_ORIGIN ? `${API_ORIGIN}${path}` : path;
 }
 
+let csrfPromise = null;
+
 async function ensureCsrfToken() {
   if (csrfToken) return csrfToken;
-  try {
-    const res = await fetch(`${API_BASE}/auth/csrf`, { credentials: 'include' });
-    const data = await res.json().catch(() => null);
-    if (data?.csrfToken) csrfToken = data.csrfToken;
-  } catch {
-    // ignore
-  }
-  return csrfToken;
+  if (csrfPromise) return csrfPromise;
+  csrfPromise = (async () => {
+    try {
+      const res = await fetch(`${API_BASE}/auth/csrf`, { credentials: 'include' });
+      const data = await res.json().catch(() => null);
+      if (data?.csrfToken) csrfToken = data.csrfToken;
+    } catch {
+      // ignore
+    } finally {
+      csrfPromise = null;
+    }
+    return csrfToken;
+  })();
+  return csrfPromise;
 }
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
 
 async function request(path, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
   const headers = { ...(options.headers || {}) };
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : DEFAULT_REQUEST_TIMEOUT_MS;
 
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
     const token = await ensureCsrfToken();
     if (token) headers['X-CSRF-Token'] = token;
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  let timeoutId = null;
+  let internalController = null;
+  let signal = options.signal;
+  if (!signal && typeof AbortController !== 'undefined') {
+    internalController = new AbortController();
+    signal = internalController.signal;
+    timeoutId = setTimeout(() => internalController.abort(), timeoutMs);
+  }
+
+  let res;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+      signal,
+      credentials: 'include',
+    });
+  } catch (networkErr) {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (networkErr?.name === 'AbortError') {
+      const err = new Error(
+        options.signal?.aborted
+          ? 'Request was cancelled.'
+          : 'Request timed out. Please check your internet connection and try again.'
+      );
+      err.code = 'REQUEST_TIMEOUT';
+      throw err;
+    }
+    const err = new Error(
+      typeof navigator !== 'undefined' && navigator.onLine === false
+        ? 'No internet connection. Please reconnect and try again.'
+        : 'Unable to reach the server. Please check your connection and try again.'
+    );
+    err.code = 'NETWORK_ERROR';
+    throw err;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+  }
   const contentType = res.headers.get('content-type') || '';
-  const data = contentType.includes('application/json') ? await res.json() : null;
+  const data = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
 
   if (data?.csrfToken) {
     csrfToken = data.csrfToken;
@@ -220,7 +264,14 @@ export const api = {
       }
       const disposition = res.headers.get('content-disposition') || '';
       const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";\n]+)"?/i);
-      const filename = match?.[1] ? decodeURIComponent(match[1]) : fallbackFilename;
+      let filename = fallbackFilename;
+      if (match?.[1]) {
+        try {
+          filename = decodeURIComponent(match[1]);
+        } catch {
+          filename = match[1];
+        }
+      }
       const blob = await res.blob();
       const objectUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -339,6 +390,167 @@ export const api = {
         body: JSON.stringify({ endpoint }),
       }),
   },
+
+  /**
+   * Stage 3 Backend API Contract for Resume Shortlister:
+   * - GET    /api/shortlister/jobs
+   * - POST   /api/shortlister/jobs
+   * - GET    /api/shortlister/candidates?jobId=&search=&minScore=&status=&page=&limit=
+   * - GET    /api/shortlister/candidates/:id
+   * - POST   /api/shortlister/upload (multipart FormData: jobId, files[])
+   * - POST   /api/shortlister/candidates/:id/retry
+   * - PATCH  /api/shortlister/candidates/:id/decision ({ status, notes })
+   * - GET    /api/shortlister/candidates/:id/pdf
+   * - GET    /api/shortlister/export.xlsx?source=&scope=&jobId=&search=&minScore=&status=
+   */
+  shortlister: {
+    listJobs: () => request('/shortlister/jobs'),
+    createJob: (payload) =>
+      request('/shortlister/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    listCandidates: (params = {}) => {
+      const qs = new URLSearchParams();
+      Object.entries(params).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+      });
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return request(`/shortlister/candidates${suffix}`);
+    },
+    getCandidate: (id) => request(`/shortlister/candidates/${encodeURIComponent(id)}`),
+    uploadResumes: (jobId, files) => {
+      const formData = new FormData();
+      if (jobId) formData.append('jobId', jobId);
+      for (const file of files || []) {
+        formData.append('resumes', file);
+      }
+      return request('/shortlister/upload', {
+        method: 'POST',
+        body: formData,
+      });
+    },
+    retryCandidate: (id) =>
+      request(`/shortlister/candidates/${encodeURIComponent(id)}/retry`, {
+        method: 'POST',
+      }),
+    updateDecision: (id, payload) =>
+      request(`/shortlister/candidates/${encodeURIComponent(id)}/decision`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    deleteCandidate: (id) =>
+      request(`/shortlister/candidates/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    getPdfUrl: (id) => `${API_BASE}/shortlister/candidates/${encodeURIComponent(id)}/pdf`,
+    getExportExcelUrl: (params = {}) => {
+      const qs = new URLSearchParams();
+      Object.entries(params).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+      });
+      return `${API_BASE}/shortlister/export.xlsx${qs.toString() ? `?${qs.toString()}` : ''}`;
+    },
+    getGoogleSheetStatus: (jobId) => {
+      const qs = jobId ? `?jobId=${encodeURIComponent(jobId)}` : '';
+      return request(`/shortlister/google-sheet/status${qs}`);
+    },
+    connectGoogleSheet: (payload) =>
+      request('/shortlister/google-sheet/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      }),
+    connectGoogleForm: (payload) =>
+      request('/shortlister/google-form/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      }),
+    syncGoogleSheetNow: (connectionId) =>
+      request(`/shortlister/google-sheet/connections/${encodeURIComponent(connectionId)}/sync`, {
+        method: 'POST',
+      }),
+    disconnectGoogleSheet: (connectionId) =>
+      request(`/shortlister/google-sheet/connections/${encodeURIComponent(connectionId)}`, {
+        method: 'DELETE',
+      }),
+  },
+  admin: {
+    getOverview: () => request('/admin/overview'),
+    listUsers: (params = {}) => {
+      const qs = new URLSearchParams();
+      Object.entries(params).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+      });
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return request(`/admin/users${suffix}`);
+    },
+    createUser: (payload) =>
+      request('/admin/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      }),
+    approveUser: (id, payload = {}) =>
+      request(`/admin/users/${encodeURIComponent(id)}/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      }),
+    rejectUser: (id, payload = {}) =>
+      request(`/admin/users/${encodeURIComponent(id)}/reject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      }),
+    suspendUser: (id, payload = {}) =>
+      request(`/admin/users/${encodeURIComponent(id)}/suspend`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      }),
+    banUser: (id, payload = {}) =>
+      request(`/admin/users/${encodeURIComponent(id)}/ban`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      }),
+    restoreUser: (id, payload = {}) =>
+      request(`/admin/users/${encodeURIComponent(id)}/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      }),
+    deleteUser: (id, payload = {}) =>
+      request(`/admin/users/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      }),
+    updateUserRole: (id, role) =>
+      request(`/admin/users/${encodeURIComponent(id)}/role`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role }),
+      }),
+    updateUserStatus: (id, isActive) =>
+      request(`/admin/users/${encodeURIComponent(id)}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isActive }),
+      }),
+    listAuditLogs: (params = {}) => {
+      const qs = new URLSearchParams();
+      Object.entries(params).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+      });
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return request(`/admin/audit-logs${suffix}`);
+    },
+  },
 };
 
 /**
@@ -350,16 +562,28 @@ export async function streamPost(
   { onMeta, onToken, onStatus, onProgress, onImageStatus, onImage, onDone, onError, signal }
 ) {
   const token = await ensureCsrfToken();
-  const res = await fetch(`${API_BASE}${path}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { 'X-CSRF-Token': token } : {}),
-    },
-    credentials: 'include',
-    body: JSON.stringify({ ...payload, stream: true }),
-    signal,
-  });
+  let res;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'X-CSRF-Token': token } : {}),
+      },
+      credentials: 'include',
+      body: JSON.stringify({ ...payload, stream: true }),
+      signal,
+    });
+  } catch (networkErr) {
+    if (networkErr?.name === 'AbortError') throw networkErr;
+    const err = new Error(
+      typeof navigator !== 'undefined' && navigator.onLine === false
+        ? 'No internet connection. Please reconnect and try again.'
+        : 'Unable to reach the server. Please check your connection and try again.'
+    );
+    err.code = 'NETWORK_ERROR';
+    throw err;
+  }
 
   if (!res.ok) {
     const errData = await res.json().catch(() => ({}));
@@ -377,54 +601,75 @@ export async function streamPost(
     return;
   }
 
+  if (!res.body) {
+    throw new Error('Server returned an empty response stream.');
+  }
+
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let receivedTerminalEvent = false;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
+  const processEvent = (rawEvent) => {
+    const lines = rawEvent.split('\n');
+    let eventType = 'message';
+    let dataStr = '';
 
-    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-    const events = buffer.split('\n\n');
-    buffer = events.pop() ?? '';
-
-    for (const rawEvent of events) {
-      const lines = rawEvent.split('\n');
-      let eventType = 'message';
-      let dataStr = '';
-
-      for (const line of lines) {
-        if (line.startsWith('event: ')) eventType = line.slice(7).trim();
-        if (line.startsWith('data: ')) dataStr += line.slice(6);
+    for (const line of lines) {
+      if (line.startsWith('event:')) eventType = line.slice(6).trim();
+      if (line.startsWith('data:')) {
+        dataStr += line.startsWith('data: ') ? line.slice(6) : line.slice(5);
       }
+    }
 
-      if (!dataStr) continue;
-      let data;
-      try {
-        data = JSON.parse(dataStr);
-      } catch {
-        continue;
-      }
+    if (!dataStr) return;
+    let data;
+    try {
+      data = JSON.parse(dataStr);
+    } catch {
+      return;
+    }
 
-      if (eventType === 'meta') onMeta?.(data);
-      else if (eventType === 'token') onToken?.(data.token);
-      else if (eventType === 'status') onStatus?.(data);
-      else if (eventType === 'progress') onProgress?.(data);
-      else if (eventType === 'image_status') onImageStatus?.(data);
-      else if (eventType === 'image') onImage?.(data.image);
-      else if (eventType === 'done') {
-        receivedTerminalEvent = true;
-        onDone?.(data);
-      } else if (eventType === 'error') {
-        receivedTerminalEvent = true;
-        const sseErr = new Error(data.error || 'AI error');
-        if (data.guest) {
-          sseErr.guest = data.guest;
-        }
-        onError?.(sseErr);
+    if (eventType === 'meta') onMeta?.(data);
+    else if (eventType === 'token') onToken?.(data.token);
+    else if (eventType === 'status') onStatus?.(data);
+    else if (eventType === 'progress') onProgress?.(data);
+    else if (eventType === 'image_status') onImageStatus?.(data);
+    else if (eventType === 'image') onImage?.(data.image);
+    else if (eventType === 'done') {
+      receivedTerminalEvent = true;
+      onDone?.(data);
+    } else if (eventType === 'error') {
+      receivedTerminalEvent = true;
+      const sseErr = new Error(data.error || 'AI error');
+      if (data.guest) {
+        sseErr.guest = data.guest;
       }
+      onError?.(sseErr);
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      const events = buffer.split('\n\n');
+      buffer = events.pop() ?? '';
+
+      for (const rawEvent of events) {
+        processEvent(rawEvent);
+      }
+    }
+    if (buffer.trim()) {
+      processEvent(buffer);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
     }
   }
 

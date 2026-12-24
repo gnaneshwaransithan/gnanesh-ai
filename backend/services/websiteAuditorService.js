@@ -310,7 +310,7 @@ export async function analyzeFetchedPage(fetched, signal) {
     const type = String($(el).attr('type') || '').toLowerCase();
     if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset') return false;
     const id = $(el).attr('id');
-    const hasForLabel = id ? $(`label[for="${id}"]`).length > 0 : false;
+    const hasForLabel = id ? $('label').filter((_, l) => $(l).attr('for') === id).length > 0 : false;
     const wrappedLabel = $(el).closest('label').length > 0;
     const aria = cleanText($(el).attr('aria-label') || $(el).attr('aria-labelledby'));
     return !hasForLabel && !wrappedLabel && !aria;

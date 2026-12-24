@@ -6,10 +6,13 @@ import DashboardPage from './pages/DashboardPage.jsx';
 import AuthModal from './components/AuthModal.jsx';
 import { api } from './services/api.js';
 import {
+  SELECTED_CANDIDATE_STORAGE_KEY,
   normalizePageId,
   persistPage,
   readPersistedPage,
+  readUrlNavigation,
   resolveAccessiblePage,
+  syncUrlNavigation,
 } from './utils/navigationUtils.js';
 
 const ChatPage = lazy(() => import('./pages/ChatPage.jsx'));
@@ -24,6 +27,9 @@ const ProductComparisonPage = lazy(() => import('./pages/ProductComparisonPage.j
 const VoiceChatPage = lazy(() => import('./pages/VoiceChatPage.jsx'));
 const ImageToolsStudioPage = lazy(() => import('./pages/ImageToolsStudioPage.jsx'));
 const RemindersPage = lazy(() => import('./pages/RemindersPage.jsx'));
+const ResumeShortlisterPage = lazy(() => import('./pages/ResumeShortlisterPage.jsx'));
+const CandidateMatchDetailsPage = lazy(() => import('./pages/CandidateMatchDetailsPage.jsx'));
+const AdminPanelPage = lazy(() => import('./pages/AdminPanelPage.jsx'));
 
 const INITIAL_WORKSPACE_FILES = [
   {
@@ -51,10 +57,29 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalReason, setAuthModalReason] = useState('');
   const [authBannerError, setAuthBannerError] = useState('');
-  const [activePage, setActivePage] = useState(() =>
-    readPersistedPage(typeof window !== 'undefined' ? window.localStorage : null)
-  );
-  const [theme, setTheme] = useState('light');
+  const [activePage, setActivePage] = useState(() => {
+    const urlNav = readUrlNavigation();
+    return urlNav.page || readPersistedPage(typeof window !== 'undefined' ? window.localStorage : null);
+  });
+  const [selectedCandidateId, setSelectedCandidateId] = useState(() => {
+    const urlNav = readUrlNavigation();
+    if (urlNav.candidateId) return urlNav.candidateId;
+    try {
+      return typeof window !== 'undefined'
+        ? window.localStorage.getItem(SELECTED_CANDIDATE_STORAGE_KEY) || null
+        : null;
+    } catch {
+      return null;
+    }
+  });
+  const [theme, setTheme] = useState(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('gnanesh_theme') : null;
+      return saved === 'dark' || saved === 'light' ? saved : 'light';
+    } catch {
+      return 'light';
+    }
+  });
   const [quickSearch, setQuickSearch] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const searchInputRef = useRef(null);
@@ -131,6 +156,9 @@ export default function App() {
       } else {
         setUser(null);
         setGuestQuota(data?.guest || null);
+        if (data?.authMessage) {
+          setAuthBannerError(data.authMessage);
+        }
       }
     } catch {
       setUser(null);
@@ -187,6 +215,10 @@ export default function App() {
     if (authChecking) return;
     const accessible = resolveAccessiblePage(activePage, {
       isAuthenticated: Boolean(user),
+      isAdmin: user?.role === 'admin' || user?.role === 'main_admin',
+      isMainAdmin:
+        user?.role === 'main_admin' &&
+        String(user?.email || '').trim().toLowerCase() === 'thalagnanesh101@gmail.com',
       allowLocalUnauthed,
     });
     if (accessible !== activePage) {
@@ -296,8 +328,12 @@ export default function App() {
         if (pending.length === 0) return;
 
         const nowMs = Date.now();
-        const nextDueMs = Math.min(...pending.map((r) => new Date(r.due_at).getTime()).filter(Number.isFinite));
-        const delayMs = Math.max(250, Math.min(2147483647, nextDueMs - nowMs));
+        const futureTimes = pending
+          .map((r) => new Date(r.due_at).getTime())
+          .filter((t) => Number.isFinite(t) && t > nowMs);
+        if (futureTimes.length === 0) return;
+        const nextDueMs = Math.min(...futureTimes);
+        const delayMs = Math.max(1000, Math.min(2147483647, nextDueMs - nowMs));
         nextReminderTimerRef.current = setTimeout(() => {
           pollDue();
         }, delayMs);
@@ -336,7 +372,7 @@ export default function App() {
     };
 
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible' || document.visibilityState === 'hidden') {
+      if (document.visibilityState === 'visible') {
         pollDue();
       }
     };
@@ -357,17 +393,30 @@ export default function App() {
   }, [authChecking, user, allowLocalUnauthed, reminderScheduleTick]);
 
   const handleLogout = async () => {
+    let logoutFailed = false;
     try {
       await api.auth.logout();
     } catch {
-      // ignore
+      logoutFailed = true;
     } finally {
       setUser(null);
       setConversations([]);
       setProjects([]);
       setMessages([]);
       setActiveConversationId(null);
+      setSettings(null);
+      setDueReminders([]);
+      setSelectedCandidateId(null);
+      try {
+        window.localStorage.removeItem(SELECTED_CANDIDATE_STORAGE_KEY);
+      } catch {
+        // ignore storage errors
+      }
       setActivePage('chat');
+      syncUrlNavigation('chat', { replace: true });
+      if (logoutFailed) {
+        setAuthBannerError('Logout could not reach the server. Please refresh to confirm your session is ended.');
+      }
       await refreshSession();
     }
   };
@@ -376,23 +425,61 @@ export default function App() {
     setUser(authedUser);
     setGuestQuota(null);
     setAuthBannerError('');
-    await loadConversations();
   };
 
-  const handleNavigate = (page) => {
+  const handleNavigate = (page, opts = {}) => {
     const target = normalizePageId(page);
     if (!user && !allowLocalUnauthed && target !== 'chat' && target !== 'dashboard') {
       setAuthModalReason(
-        'Sign in or create a free account to unlock Coding Workspace, Document Studio, Image Studio, Voice AI, Saved Projects, and Settings.'
+        'Sign in or create a free account to unlock Coding Workspace, Document Studio, Image Studio, Resume Shortlister, Voice AI, Saved Projects, and Settings.'
       );
       setAuthModalOpen(true);
       return;
     }
+    const nextCandidateId =
+      target === 'shortlister-detail' ? opts.candidateId ?? selectedCandidateId : null;
+    if (opts.candidateId !== undefined) {
+      setSelectedCandidateId(opts.candidateId);
+      try {
+        if (opts.candidateId) {
+          window.localStorage.setItem(SELECTED_CANDIDATE_STORAGE_KEY, String(opts.candidateId));
+        } else {
+          window.localStorage.removeItem(SELECTED_CANDIDATE_STORAGE_KEY);
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
     setActivePage(target);
+    syncUrlNavigation(target, { candidateId: nextCandidateId });
   };
 
   useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onPopState = () => {
+      const urlNav = readUrlNavigation();
+      const target = resolveAccessiblePage(urlNav.page || 'dashboard', {
+        isAuthenticated: Boolean(user),
+        isAdmin: user?.role === 'admin' || user?.role === 'main_admin',
+        isMainAdmin:
+        user?.role === 'main_admin' &&
+        String(user?.email || '').trim().toLowerCase() === 'thalagnanesh101@gmail.com',
+        allowLocalUnauthed,
+      });
+      setActivePage(target);
+      setSelectedCandidateId(urlNav.candidateId || null);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [user, allowLocalUnauthed]);
+
+  useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem('gnanesh_theme', theme);
+    } catch {
+      // ignore storage errors
+    }
   }, [theme]);
 
   useEffect(() => {
@@ -414,17 +501,18 @@ export default function App() {
       ['dashboard', 'dashboard', 'home'],
       ['chat', 'chat', 'ai chat'],
       ['workspace', 'workspace', 'coding', 'code'],
-      ['documents', 'document', 'pdf', 'docx'],
+      ['compare', 'image-tools', 'image tools', 'compress', 'resize', 'watermark', 'background', 'crop'],
+      ['documents', 'document', 'pdf', 'docx', 'zip', 'merge', 'split'],
       ['images', 'image', 'photo', 'picture', 'draw', 'studio'],
+      ['shortlister', 'shortlister', 'resume', 'candidate'],
       ['auditor', 'auditor', 'audit', 'seo'],
       ['writing', 'writing', 'translate', 'grammar', 'email'],
       ['prices', 'price', 'product', 'compare'],
       ['voice', 'voice', 'speak', 'mic'],
-      ['compare', 'image-tools', 'compress', 'resize', 'watermark', 'background', 'crop'],
-      ['documents', 'document', 'pdf', 'docx', 'zip', 'merge', 'split'],
       ['reminders', 'reminder', 'alarm', 'schedule'],
       ['projects', 'project', 'saved'],
       ['settings', 'setting', 'ollama', 'config'],
+      ['admin', 'admin', 'account'],
     ];
     const match = routes.find((keys) => keys.some((k) => q.includes(k)));
     handleNavigate(match ? match[0] : 'chat');
@@ -442,6 +530,7 @@ export default function App() {
     setActiveConversationId(null);
     setMessages([]);
     setActivePage('chat');
+    syncUrlNavigation('chat');
   };
 
   const handleSelectConversation = async (id) => {
@@ -450,6 +539,7 @@ export default function App() {
       setActiveConversationId(id);
       setMessages(data.messages || []);
       setActivePage('chat');
+      syncUrlNavigation('chat');
     } catch {
       // ignore
     }
@@ -477,12 +567,24 @@ export default function App() {
   };
 
   const handleOpenProject = (proj) => {
-    if (Array.isArray(proj.files) && proj.files.length > 0) {
+    if (Array.isArray(proj?.files) && proj.files.length > 0) {
       setWorkspaceFiles(proj.files);
       const match = proj.files.find((f) => f.name === proj.activeFile) || proj.files[0];
       setActiveFileId(match.id);
-      setActivePage('workspace');
+    } else {
+      const starterId = `file-${Date.now()}`;
+      setWorkspaceFiles([
+        {
+          id: starterId,
+          name: 'main.js',
+          language: 'javascript',
+          content: '// Start coding here\n',
+        },
+      ]);
+      setActiveFileId(starterId);
     }
+    setActivePage('workspace');
+    syncUrlNavigation('workspace');
   };
 
   const handleDeleteProject = async (id) => {
@@ -501,26 +603,17 @@ export default function App() {
   }, [health?.provider, health?.activeModel]);
 
   const availableModels = health?.ollama?.models || [];
-  const modelChoices =
-    availableModels.length > 0
-      ? availableModels.map((m) => m.name)
-      : [selectedModel || 'qwen2.5-coder:3b'];
 
-  const pageTitles = {
-    dashboard: 'Dashboard',
-    chat: 'AI Chat Assistant',
-    workspace: 'Advanced Coding Workspace',
-    documents: 'Document Studio',
-    images: 'Image Studio',
-    auditor: 'Website Auditor',
-    writing: 'Language & Writing',
-    prices: 'Product Price Comparison',
-    voice: 'Voice-to-Voice Chat',
-    compare: 'Image Tools Studio',
-    reminders: 'Smart Reminders',
-    projects: 'Saved Projects',
-    settings: 'Settings',
-  };
+  const isDocScrollPage =
+    activePage === 'admin' ||
+    activePage === 'shortlister-detail';
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('doc-scroll-active', isDocScrollPage);
+    return () => {
+      document.documentElement.classList.remove('doc-scroll-active');
+    };
+  }, [isDocScrollPage]);
 
   if (authChecking) {
     return (
@@ -542,7 +635,7 @@ export default function App() {
   }
 
   return (
-    <div className="app-shell">
+    <div className={isDocScrollPage ? 'app-shell app-shell-doc-scroll' : 'app-shell'}>
       <Sidebar
         user={user}
         hideLocks={allowLocalUnauthed}
@@ -801,6 +894,34 @@ export default function App() {
           )}
 
           {activePage === 'compare' && <ImageToolsStudioPage />}
+
+          {activePage === 'shortlister' && (
+            <ResumeShortlisterPage
+              user={user}
+              onOpenAdminPanel={() => handleNavigate('admin')}
+              onOpenCandidate={(candId) =>
+                handleNavigate('shortlister-detail', { candidateId: candId })
+              }
+            />
+          )}
+
+          {activePage === 'admin' && (
+            <AdminPanelPage
+              user={user}
+              onOpenShortlister={() => handleNavigate('shortlister')}
+            />
+          )}
+
+          {activePage === 'shortlister-detail' && (
+            <CandidateMatchDetailsPage
+              user={user}
+              candidateId={selectedCandidateId}
+              onBack={() => handleNavigate('shortlister')}
+              onSelectCandidate={(candId) =>
+                handleNavigate('shortlister-detail', { candidateId: candId })
+              }
+            />
+          )}
 
           {activePage === 'reminders' && (
             <RemindersPage

@@ -7,7 +7,6 @@ import {
   FileDiff,
   FileText,
   Loader2,
-  Upload,
 } from 'lucide-react';
 import { api } from '../services/api.js';
 
@@ -18,20 +17,24 @@ function formatBytes(bytes = 0) {
 }
 
 function downloadBase64File(base64, filename, mimeType = 'application/octet-stream') {
-  const byteChars = atob(base64);
-  const byteNums = new Array(byteChars.length);
-  for (let i = 0; i < byteChars.length; i += 1) {
-    byteNums[i] = byteChars.charCodeAt(i);
+  try {
+    const byteChars = atob(base64);
+    const byteNums = new Array(byteChars.length);
+    for (let i = 0; i < byteChars.length; i += 1) {
+      byteNums[i] = byteChars.charCodeAt(i);
+    }
+    const blob = new Blob([new Uint8Array(byteNums)], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch {
+    // ignore invalid base64 payload
   }
-  const blob = new Blob([new Uint8Array(byteNums)], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function DiffLinesView({ hunks = [] }) {

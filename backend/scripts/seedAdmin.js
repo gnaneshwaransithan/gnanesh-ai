@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
-import db from '../database/db.js';
+import db, { initDatabase } from '../database/db.js';
 import { hashPassword } from '../middleware/auth.js';
 
 function getArg(name) {
@@ -26,7 +26,8 @@ if (!password || password.length < 12) {
 }
 
 try {
-  const existing = await db.queryOne('SELECT id, role FROM users WHERE email = ?', [email]);
+  await initDatabase();
+  const existing = await db.queryOne('SELECT id, role FROM users WHERE LOWER(email) = ?', [email]);
   let adminId;
 
   if (existing) {

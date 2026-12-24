@@ -229,7 +229,21 @@ export async function updateReminder(id, userId, updates = {}, dbClient = db) {
   if (!existing) return null;
 
   const title = updates.title !== undefined ? String(updates.title).trim() : existing.title;
-  const dueAt = updates.dueAt !== undefined ? new Date(updates.dueAt).toISOString() : existing.due_at;
+  if (!title) {
+    const err = new Error('Reminder title cannot be empty.');
+    err.status = 400;
+    throw err;
+  }
+  let dueAt = existing.due_at;
+  if (updates.dueAt !== undefined) {
+    const parsedDue = new Date(updates.dueAt);
+    if (Number.isNaN(parsedDue.getTime())) {
+      const err = new Error('Invalid reminder due date.');
+      err.status = 400;
+      throw err;
+    }
+    dueAt = parsedDue.toISOString();
+  }
   const recurrence =
     updates.recurrence && VALID_RECURRENCES.has(updates.recurrence)
       ? updates.recurrence
@@ -454,6 +468,32 @@ export async function savePushSubscription(
   const auth = String(keys?.auth || '').trim();
   if (!uid || !cleanEndpoint || !p256dh || !auth) {
     const err = new Error('Valid push subscription endpoint and keys are required.');
+    err.status = 400;
+    throw err;
+  }
+  let parsedEndpoint;
+  try {
+    parsedEndpoint = new URL(cleanEndpoint);
+  } catch {
+    const err = new Error('Invalid push subscription endpoint URL.');
+    err.status = 400;
+    throw err;
+  }
+  const epHost = parsedEndpoint.hostname.toLowerCase();
+  const isUnsafeHost =
+    parsedEndpoint.protocol !== 'https:' ||
+    epHost === 'localhost' ||
+    epHost === '127.0.0.1' ||
+    epHost === '::1' ||
+    epHost === '0.0.0.0' ||
+    epHost === '169.254.169.254' ||
+    epHost.endsWith('.local') ||
+    epHost.endsWith('.internal') ||
+    /^10\./.test(epHost) ||
+    /^192\.168\./.test(epHost) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(epHost);
+  if (isUnsafeHost) {
+    const err = new Error('Push subscription endpoint must be a valid public HTTPS push service URL.');
     err.status = 400;
     throw err;
   }

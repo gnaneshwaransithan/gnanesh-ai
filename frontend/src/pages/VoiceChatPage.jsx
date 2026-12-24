@@ -443,8 +443,8 @@ export default function VoiceChatPage({ selectedModel, responseLanguage }) {
               prev.map((m) => (m.id === assistantId ? { ...m, content: fullResponse } : m))
             );
           },
-          onError: (msg) => {
-            setError(msg || 'AI voice response failed.');
+          onError: (err) => {
+            setError(err?.message || 'AI voice response failed.');
           },
         }
       );
@@ -552,8 +552,15 @@ export default function VoiceChatPage({ selectedModel, responseLanguage }) {
               className="btn-secondary"
               style={{ padding: '6px 11px', fontSize: 12.5 }}
               onClick={() => {
+                abortRef.current?.abort();
+                try {
+                  recognitionRef.current?.stop();
+                } catch {
+                  // ignore
+                }
                 stopSpeech();
                 setSpeakingMsgId('');
+                setPhase('idle');
                 setTranscript([]);
                 setError('');
               }}
@@ -571,7 +578,7 @@ export default function VoiceChatPage({ selectedModel, responseLanguage }) {
             <section className="card voice-chat-agent-card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <strong style={{ fontSize: 15 }}>
-                  {sessionActive ? 'Voice Agent Active' : 'Voice Agent Active'}
+                  {sessionActive ? 'Voice Agent Active' : 'Voice Agent Ready'}
                 </strong>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   {detectedLang && selectedLang === 'auto' && (

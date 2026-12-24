@@ -4,6 +4,7 @@ import mammoth from 'mammoth';
 import JSZip from 'jszip';
 import { Document, Packer, Paragraph, TextRun } from 'docx';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { assertSafePdfPageCount, assertSafeZipArchive } from './zipSafety.js';
 
 const require = createRequire(import.meta.url);
 const { PDFParse } = require('pdf-parse');
@@ -103,9 +104,16 @@ export function computeLineDiff(textA = '', textB = '') {
 }
 
 async function extractPdfTextAndPages(buffer) {
+  try {
+    const metaDoc = await PDFDocument.load(buffer, { ignoreEncryption: true, updateMetadata: false });
+    assertSafePdfPageCount(metaDoc.getPageCount());
+  } catch (metaErr) {
+    if (metaErr?.status === 400) throw metaErr;
+  }
   const parser = new PDFParse({ data: buffer });
   try {
     const data = await parser.getText();
+    assertSafePdfPageCount(data?.total || 0);
     const rawText = String(data?.text || '').trim();
     const numPages = data?.total || 1;
     const isScanned = rawText.length < 30;
@@ -157,6 +165,7 @@ export async function compareDocuments(fileA, fileB) {
     const name = sanitizeFilename(file.originalname);
     const ext = path.extname(name).toLowerCase();
     if (ext === '.docx') {
+      await assertSafeZipArchive(file.buffer, { label: name });
       const res = await mammoth.extractRawText({ buffer: file.buffer });
       return { name, ext, text: String(res.value || '').trim() };
     }
@@ -206,6 +215,7 @@ export async function convertPdfToDocx(pdfBuffer) {
 }
 
 export async function convertDocxToPdf(docxBuffer) {
+  await assertSafeZipArchive(docxBuffer, { label: 'DOCX document' });
   const res = await mammoth.extractRawText({ buffer: docxBuffer });
   const text = String(res.value || '').trim() || '(Empty document)';
 
@@ -293,8 +303,11 @@ export async function mergePdfs(files = []) {
     throw err;
   }
   const merged = await PDFDocument.create();
+  let totalPages = 0;
   for (const f of files) {
     const src = await PDFDocument.load(f.buffer);
+    totalPages += src.getPageCount();
+    assertSafePdfPageCount(totalPages);
     const pages = await merged.copyPages(src, src.getPageIndices());
     for (const p of pages) merged.addPage(p);
   }
@@ -324,6 +337,7 @@ export function parsePageRange(rangeStr = '', totalPages = 1) {
 export async function splitPdf(pdfBuffer, rangeStr) {
   const src = await PDFDocument.load(pdfBuffer);
   const totalPages = src.getPageCount();
+  assertSafePdfPageCount(totalPages);
   const indices = parsePageRange(rangeStr, totalPages);
   if (indices.length === 0) {
     const err = new Error(`Invalid page range "${rangeStr}". PDF has ${totalPages} page(s).`);
@@ -342,6 +356,7 @@ export async function splitPdf(pdfBuffer, rangeStr) {
 
 export async function compressPdf(pdfBuffer) {
   const src = await PDFDocument.load(pdfBuffer, { updateMetadata: false });
+  assertSafePdfPageCount(src.getPageCount());
   const compressed = Buffer.from(
     await src.save({ useObjectStreams: true, addDefaultPage: false })
   );
@@ -386,6 +401,57 @@ export function isSafeZipEntryPath(entryName = '') {
   return true;
 }
 
+const MAX_ZIP_COMPRESSION_RATIO = 100;
+
+async function readZipEntryWithLimit(entry, remainingBytes) {
+  const declaredCompressed = Number(entry?._data?.compressedSize || 0);
+  const declaredUncompressed = Number(entry?._data?.uncompressedSize || 0);
+  if (declaredUncompressed > remainingBytes) {
+    const err = new Error('ZIP archive exceeds the 25 MB uncompressed extraction limit.');
+    err.status = 400;
+    throw err;
+  }
+  if (
+    declaredCompressed > 0 &&
+    declaredUncompressed > 1024 * 1024 &&
+    declaredUncompressed / declaredCompressed > MAX_ZIP_COMPRESSION_RATIO
+  ) {
+    const err = new Error('Suspicious ZIP compression ratio rejected (potential ZIP bomb).');
+    err.status = 400;
+    throw err;
+  }
+
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let readBytes = 0;
+    let settled = false;
+    const stream = entry.nodeStream('nodebuffer');
+    stream.on('data', (chunk) => {
+      if (settled) return;
+      readBytes += chunk.length;
+      if (readBytes > remainingBytes) {
+        settled = true;
+        stream.destroy();
+        const err = new Error('ZIP archive exceeds the 25 MB uncompressed extraction limit.');
+        err.status = 400;
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+    stream.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+  });
+}
+
 export async function extractZipArchiveSafely(zipBuffer) {
   const zip = await JSZip.loadAsync(zipBuffer);
   const extracted = [];
@@ -403,13 +469,8 @@ export async function extractZipArchiveSafely(zipBuffer) {
       err.status = 400;
       throw err;
     }
-    const buf = await entry.async('nodebuffer');
+    const buf = await readZipEntryWithLimit(entry, MAX_ZIP_EXTRACT_TOTAL_BYTES - totalBytes);
     totalBytes += buf.length;
-    if (totalBytes > MAX_ZIP_EXTRACT_TOTAL_BYTES) {
-      const err = new Error('ZIP archive exceeds the 25 MB uncompressed extraction limit.');
-      err.status = 400;
-      throw err;
-    }
     extracted.push({
       path: entryPath,
       name: path.posix.basename(entryPath),

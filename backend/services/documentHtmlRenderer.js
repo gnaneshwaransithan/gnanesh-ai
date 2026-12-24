@@ -105,7 +105,8 @@ export async function fetchWikimediaPortrait(topic = '', title = '') {
     if (!thumbUrl) return null;
 
     const parsedThumb = new URL(thumbUrl);
-    if (!parsedThumb.hostname.endsWith('wikimedia.org')) return null;
+    const thumbHost = parsedThumb.hostname.toLowerCase();
+    if (thumbHost !== 'wikimedia.org' && !thumbHost.endsWith('.wikimedia.org')) return null;
 
     const imgRes = await fetch(thumbUrl, {
       signal: controller.signal,
@@ -114,8 +115,11 @@ export async function fetchWikimediaPortrait(topic = '', title = '') {
     if (!imgRes.ok) return null;
     const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
     if (!contentType.startsWith('image/')) return null;
+    const contentLen = Number(imgRes.headers.get('content-length') || 0);
+    if (contentLen > 5 * 1024 * 1024) return null;
 
     const buf = Buffer.from(await imgRes.arrayBuffer());
+    if (buf.length > 5 * 1024 * 1024) return null;
     return {
       dataUri: `data:${contentType};base64,${buf.toString('base64')}`,
       attribution: `Portrait: ${summary.title} via Wikimedia Commons / Wikipedia`,
@@ -128,7 +132,62 @@ export async function fetchWikimediaPortrait(topic = '', title = '') {
   }
 }
 
-function buildLayoutCss(layoutSystem, palette, typography) {
+function sanitizeCssColor(val, fallback) {
+  const s = String(val || '').trim();
+  return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fallback;
+}
+
+function sanitizeFontFamily(val, fallback) {
+  const s = String(val || '').trim();
+  if (!s || s.length > 160) return fallback;
+  return /^[a-zA-Z0-9\s,'"-]+$/.test(s) ? s : fallback;
+}
+
+function sanitizeCssNumber(val, fallback, min, max) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function sanitizeSvgForRender(rawSvg) {
+  let svg = String(rawSvg || '');
+  // Reject non-SVG payloads
+  if (!/^\s*<svg[\s>]/i.test(svg)) return '';
+  // Strip dangerous container tags completely
+  svg = svg.replace(/<\s*(script|foreignObject|iframe|object|embed|link|meta|style|base)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '');
+  svg = svg.replace(/<\s*(script|foreignObject|iframe|object|embed|link|meta|style|base)\b[^>]*\/?\s*>/gi, '');
+  // Strip inline event handlers (on*)
+  svg = svg.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  // Strip dangerous URI schemes and external network / file references in href/src/xlink:href
+  svg = svg.replace(/\s+(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (m, g1, g2, g3) => {
+    const val = String(g1 ?? g2 ?? g3 ?? '').trim();
+    if (val.startsWith('#')) return m; // safe local SVG fragment reference only
+    return '';
+  });
+  // Strip url(...) references except local fragment refs url(#id)
+  svg = svg.replace(/url\(\s*['"]?(?!#)[^)]*['"]?\s*\)/gi, 'none');
+  return svg;
+}
+
+function buildLayoutCss(layoutSystem, rawPalette, rawTypography) {
+  const palette = {
+    primary: sanitizeCssColor(rawPalette?.primary, '#1E3A8A'),
+    secondary: sanitizeCssColor(rawPalette?.secondary, '#3B82F6'),
+    accent: sanitizeCssColor(rawPalette?.accent, '#0EA5E9'),
+    surface: sanitizeCssColor(rawPalette?.surface, '#F8FAFC'),
+    border: sanitizeCssColor(rawPalette?.border, '#CBD5E1'),
+    text: sanitizeCssColor(rawPalette?.text, '#0F172A'),
+    muted: sanitizeCssColor(rawPalette?.muted, '#475569'),
+    calloutBg: sanitizeCssColor(rawPalette?.calloutBg, '#EFF6FF'),
+  };
+  const typography = {
+    headingFont: sanitizeFontFamily(rawTypography?.headingFont, "'Inter', sans-serif"),
+    bodyFont: sanitizeFontFamily(rawTypography?.bodyFont, "'Inter', sans-serif"),
+    monoFont: sanitizeFontFamily(rawTypography?.monoFont, "'JetBrains Mono', ui-monospace, monospace"),
+    h1Size: sanitizeCssNumber(rawTypography?.h1Size, 16, 12, 28),
+    bodySize: sanitizeCssNumber(rawTypography?.bodySize, 10.5, 8, 16),
+    lineHeight: sanitizeCssNumber(rawTypography?.lineHeight, 1.5, 1.1, 2.2),
+  };
   const common = `
     * { box-sizing: border-box; }
     @page {
@@ -544,10 +603,12 @@ export async function buildDocumentHtml(docData, options = {}) {
 
       let diagramHtml = '';
       if (sec.diagram?.svg) {
-        figureCounter += 1;
-        diagramHtml = `
+        const cleanSvg = sanitizeSvgForRender(sec.diagram.svg);
+        if (cleanSvg) {
+          figureCounter += 1;
+          diagramHtml = `
           <figure class="figure-card">
-            <div class="figure-svg">${sec.diagram.svg}</div>
+            <div class="figure-svg">${cleanSvg}</div>
             <figcaption class="figure-caption">Figure ${figureCounter}: ${escapeHtml(
               sec.diagram.caption || sec.diagram.title || sec.heading
             )}</figcaption>
@@ -557,6 +618,7 @@ export async function buildDocumentHtml(docData, options = {}) {
                 : ''
             }
           </figure>`;
+        }
       }
 
       const tableHtml = renderTableHtml(sec.table);
@@ -659,6 +721,11 @@ export async function renderHtmlToPdfWithChrome(html) {
         '--no-sandbox',
         '--disable-dev-shm-usage',
         '--disable-extensions',
+        '--disable-plugins',
+        '--disable-javascript',
+        '--disable-background-networking',
+        '--disable-sync',
+        '--host-resolver-rules=MAP * ~NOTFOUND',
         '--no-first-run',
         '--no-pdf-header-footer',
         `--print-to-pdf=${pdfPath}`,
@@ -678,18 +745,19 @@ export async function renderHtmlToPdfWithChrome(html) {
  */
 export async function rasterizeSvgToPngWithChrome(svgString, width = 920) {
   const chromePath = findChromeExecutable();
-  if (!chromePath || !svgString) return null;
+  const cleanSvg = sanitizeSvgForRender(svgString);
+  if (!chromePath || !cleanSvg) return null;
 
-  const heightMatch = svgString.match(/height="(\d+(?:\.\d+)?)"/);
-  const widthMatch = svgString.match(/width="(\d+(?:\.\d+)?)"/);
-  const svgW = Math.ceil(Number(widthMatch?.[1] || width));
-  const svgH = Math.ceil(Number(heightMatch?.[1] || 480));
+  const heightMatch = cleanSvg.match(/height="(\d+(?:\.\d+)?)"/);
+  const widthMatch = cleanSvg.match(/width="(\d+(?:\.\d+)?)"/);
+  const svgW = Math.min(2400, Math.max(100, Math.ceil(Number(widthMatch?.[1] || width))));
+  const svgH = Math.min(2400, Math.max(100, Math.ceil(Number(heightMatch?.[1] || 480))));
 
   const tempId = crypto.randomUUID();
   const htmlPath = path.join(os.tmpdir(), `gnanesh-svg-${tempId}.html`);
   const pngPath = path.join(os.tmpdir(), `gnanesh-svg-${tempId}.png`);
 
-  const html = `<!DOCTYPE html><html><body style="margin:0;padding:0;background:#fff;">${svgString}</body></html>`;
+  const html = `<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;"></head><body style="margin:0;padding:0;background:#fff;">${cleanSvg}</body></html>`;
 
   try {
     fs.writeFileSync(htmlPath, html, 'utf8');
@@ -701,6 +769,11 @@ export async function rasterizeSvgToPngWithChrome(svgString, width = 920) {
         '--no-sandbox',
         '--disable-dev-shm-usage',
         '--disable-extensions',
+        '--disable-plugins',
+        '--disable-javascript',
+        '--disable-background-networking',
+        '--disable-sync',
+        '--host-resolver-rules=MAP * ~NOTFOUND',
         '--no-first-run',
         '--hide-scrollbars',
         `--window-size=${svgW},${svgH}`,

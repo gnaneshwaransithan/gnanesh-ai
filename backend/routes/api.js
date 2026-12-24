@@ -78,17 +78,78 @@ import {
   unsubscribePushHandler,
   updateReminderHandler,
 } from '../controllers/reminderController.js';
+import {
+  approveUserHandler,
+  banUserHandler,
+  connectGoogleFormHandler,
+  connectGoogleSheetHandler,
+  createJobHandler,
+  createUserHandler,
+  deleteCandidateHandler,
+  deleteUserHandler,
+  disconnectGoogleSheetHandler,
+  downloadCandidatePdfHandler,
+  exportCandidatesExcelHandler,
+  getAdminOverviewHandler,
+  getCandidateHandler,
+  getGoogleSheetStatusHandler,
+  listAuditLogsHandler,
+  listCandidatesHandler,
+  listJobsHandler,
+  listUsersHandler,
+  rejectUserHandler,
+  restoreUserHandler,
+  retryCandidateHandler,
+  suspendUserHandler,
+  syncGoogleSheetNowHandler,
+  updateDecisionHandler,
+  updateUserEmailHandler,
+  updateUserRoleHandler,
+  updateUserStatusHandler,
+  uploadResumesHandler,
+} from '../controllers/resumeShortlisterController.js';
 import { MAX_DOCUMENT_SIZE_BYTES } from '../services/documentParser.js';
+import { MAX_RESUME_SIZE_BYTES } from '../services/resumeShortlisterService.js';
 import {
   aiRateLimiter,
   authRateLimiter,
+  oauthStartRateLimiter,
+  registerRateLimiter,
   requireAuth,
   requireAuthOrGuest,
   requireCentralPostgres,
+  requireNotViewer,
+  requirePrimaryMainAdmin,
+  uploadRateLimiter,
 } from '../middleware/auth.js';
 import { limitConcurrentAi } from '../middleware/concurrency.js';
 
 const router = express.Router();
+
+function enforceTotalUploadBytes(maxTotalBytes, label = 'files') {
+  return (req, res, next) => {
+    const files = Array.isArray(req.files)
+      ? req.files
+      : req.file
+        ? [req.file]
+        : [];
+    const totalBytes = files.reduce((sum, f) => sum + Number(f?.size || f?.buffer?.length || 0), 0);
+    if (totalBytes > maxTotalBytes) {
+      return res.status(400).json({
+        error: `Combined ${label} upload size exceeds the ${Math.round(maxTotalBytes / (1024 * 1024))} MB limit.`,
+      });
+    }
+    return next();
+  };
+}
+
+const resumeUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_RESUME_SIZE_BYTES,
+    files: 10,
+  },
+});
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -118,7 +179,7 @@ const compareUpload = multer({
   storage: multer.memoryStorage(),
   limits: {
     fileSize: MAX_DOCUMENT_SIZE_BYTES, // 10 MB per file
-    files: 20,
+    files: 10,
   },
 });
 
@@ -128,21 +189,23 @@ router.get('/health', getHealth);
 // Authentication, Guest Session & Google OAuth
 router.get('/auth/session', getSession);
 router.get('/auth/csrf', getCsrf);
-router.post('/auth/register', authRateLimiter, requireCentralPostgres, register);
+router.post('/auth/register', registerRateLimiter, authRateLimiter, requireCentralPostgres, register);
 router.post('/auth/login', authRateLimiter, requireCentralPostgres, login);
 router.post('/auth/logout', logout);
 router.get('/auth/me', requireAuth, me);
 router.get('/auth/storage', requireAuth, getAuthStorage);
-router.get('/auth/google', requireCentralPostgres, googleAuthStart);
+router.get('/auth/google', oauthStartRateLimiter, requireCentralPostgres, googleAuthStart);
 router.get('/auth/google/callback', requireCentralPostgres, googleAuthCallback);
 router.post('/auth/google/exchange', authRateLimiter, requireCentralPostgres, googleAuthExchange);
 
 // Chat & Conversation history (supports Guest Mode + Registered Users)
-router.post('/chat', requireAuthOrGuest, aiRateLimiter, limitConcurrentAi(2), sendChatMessage);
-router.post('/chat/upload-image', requireAuth, imageUpload.single('image'), uploadChatImage);
+router.post('/chat', requireAuthOrGuest, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), sendChatMessage);
+router.post('/chat/upload-image', requireAuth, requireNotViewer, uploadRateLimiter, imageUpload.single('image'), uploadChatImage);
 router.post(
   '/images/generate',
   requireAuth,
+  requireNotViewer,
+  uploadRateLimiter,
   aiRateLimiter,
   limitConcurrentAi(2),
   imageUpload.single('referenceImage'),
@@ -151,19 +214,24 @@ router.post(
 router.get('/images/:filename', requireAuth, serveGeneratedImage);
 router.get('/conversations', requireAuthOrGuest, listConversations);
 router.get('/conversations/:id', requireAuthOrGuest, getConversation);
-router.patch('/conversations/:id', requireAuthOrGuest, renameConversation);
-router.delete('/conversations/:id', requireAuthOrGuest, deleteConversation);
+router.patch('/conversations/:id', requireAuthOrGuest, requireNotViewer, renameConversation);
+router.delete('/conversations/:id', requireAuthOrGuest, requireNotViewer, deleteConversation);
+
+const largeDocJsonParser = express.json({ limit: '12mb' });
 
 // Protected Workspace file upload & AI analysis
 router.post(
   '/workspace/upload',
   requireAuth,
+  requireNotViewer,
+  uploadRateLimiter,
   upload.array('files', MAX_FILES_PER_UPLOAD),
   uploadWorkspaceFiles
 );
 router.post(
   '/workspace/analyze',
   requireAuth,
+  requireNotViewer,
   aiRateLimiter,
   limitConcurrentAi(2),
   analyzeWorkspace
@@ -171,32 +239,42 @@ router.post(
 
 // Protected Saved Projects
 router.get('/projects', requireAuth, listProjects);
-router.post('/projects', requireAuth, createProject);
-router.put('/projects/:id', requireAuth, updateProject);
-router.delete('/projects/:id', requireAuth, deleteProject);
+router.post('/projects', requireAuth, requireNotViewer, createProject);
+router.put('/projects/:id', requireAuth, requireNotViewer, updateProject);
+router.delete('/projects/:id', requireAuth, requireNotViewer, deleteProject);
 
 // Protected User Settings
 router.get('/settings', requireAuth, getSettings);
-router.put('/settings', requireAuth, saveSettings);
-router.post('/settings/test-connection', requireAuth, testOllamaConnection);
+router.put('/settings', requireAuth, requireNotViewer, saveSettings);
+router.post('/settings/test-connection', requireAuth, requireNotViewer, testOllamaConnection);
 
 // Protected Document AI & Document Studio
-router.post('/documents/upload', requireAuth, docUpload.single('document'), uploadDocument);
+router.post('/documents/upload', requireAuth, requireNotViewer, uploadRateLimiter, docUpload.single('document'), uploadDocument);
 router.get('/documents', requireAuth, listDocuments);
 router.get('/documents/generated', requireAuth, listGeneratedDocuments);
 router.get('/documents/generated/:id/download', requireAuth, downloadGeneratedDocument);
-router.delete('/documents/generated/:id', requireAuth, deleteGeneratedDocument);
+router.delete('/documents/generated/:id', requireAuth, requireNotViewer, deleteGeneratedDocument);
 router.post(
   '/documents/generate/plan',
   requireAuth,
+  requireNotViewer,
   aiRateLimiter,
   limitConcurrentAi(2),
   planGeneratedDocument
 );
-router.post('/documents/generate/export', requireAuth, exportGeneratedDocument);
+router.post(
+  '/documents/generate/export',
+  requireAuth,
+  requireNotViewer,
+  largeDocJsonParser,
+  aiRateLimiter,
+  limitConcurrentAi(1),
+  exportGeneratedDocument
+);
 router.post(
   '/documents/advanced/generate',
   requireAuth,
+  requireNotViewer,
   aiRateLimiter,
   limitConcurrentAi(2),
   generateAdvancedDocumentHandler
@@ -204,38 +282,115 @@ router.post(
 router.post(
   '/documents/advanced/regenerate-section',
   requireAuth,
+  requireNotViewer,
+  largeDocJsonParser,
   aiRateLimiter,
   limitConcurrentAi(2),
   regenerateDocumentSectionHandler
 );
-router.post('/documents/ask', requireAuth, aiRateLimiter, limitConcurrentAi(2), askDocument);
+router.post('/documents/ask', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), askDocument);
 router.get('/documents/:id/file', requireAuth, getDocumentFile);
 router.get('/documents/:id', requireAuth, getDocument);
-router.delete('/documents/:id', requireAuth, deleteDocument);
+router.delete('/documents/:id', requireAuth, requireNotViewer, deleteDocument);
 
 // Protected Tools: Website Auditor, Language & Writing, Product Price Comparison
-router.post('/tools/audit-website', requireAuth, aiRateLimiter, limitConcurrentAi(2), auditWebsite);
-router.post('/tools/writing', requireAuth, aiRateLimiter, limitConcurrentAi(2), assistWriting);
-router.post('/tools/price-compare', requireAuth, aiRateLimiter, limitConcurrentAi(2), compareProducts);
-router.post('/tools/products/track', requireAuth, trackProductHandler);
+router.post('/tools/audit-website', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), auditWebsite);
+router.post('/tools/writing', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), assistWriting);
+router.post('/tools/price-compare', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), compareProducts);
+router.post('/tools/products/track', requireAuth, requireNotViewer, trackProductHandler);
 router.get('/tools/products/tracked', requireAuth, listTrackedProductsHandler);
-router.delete('/tools/products/tracked/:id', requireAuth, untrackProductHandler);
+router.delete('/tools/products/tracked/:id', requireAuth, requireNotViewer, untrackProductHandler);
 
 // Protected Compare & Convert Studio
-router.post('/tools/compare/pdfs', requireAuth, compareUpload.array('files', 2), comparePdfsHandler);
-router.post('/tools/compare/documents', requireAuth, compareUpload.array('files', 2), compareDocumentsHandler);
-router.post('/tools/convert', requireAuth, compareUpload.array('files', 20), convertFilesHandler);
+router.post(
+  '/tools/compare/pdfs',
+  requireAuth,
+  requireNotViewer,
+  uploadRateLimiter,
+  compareUpload.array('files', 2),
+  enforceTotalUploadBytes(20 * 1024 * 1024, 'PDF comparison'),
+  comparePdfsHandler
+);
+router.post(
+  '/tools/compare/documents',
+  requireAuth,
+  requireNotViewer,
+  uploadRateLimiter,
+  compareUpload.array('files', 2),
+  enforceTotalUploadBytes(20 * 1024 * 1024, 'document comparison'),
+  compareDocumentsHandler
+);
+router.post(
+  '/tools/convert',
+  requireAuth,
+  requireNotViewer,
+  uploadRateLimiter,
+  compareUpload.array('files', 10),
+  enforceTotalUploadBytes(35 * 1024 * 1024, 'conversion'),
+  convertFilesHandler
+);
 
 // Protected Smart Reminders
 router.get('/reminders/channels', requireAuth, getReminderChannelsStatusHandler);
-router.post('/reminders/push/subscribe', requireAuth, subscribePushHandler);
-router.post('/reminders/push/unsubscribe', requireAuth, unsubscribePushHandler);
-router.post('/reminders/parse', requireAuth, parseReminderHandler);
+router.post('/reminders/push/subscribe', requireAuth, requireNotViewer, subscribePushHandler);
+router.post('/reminders/push/unsubscribe', requireAuth, requireNotViewer, unsubscribePushHandler);
+router.post('/reminders/parse', requireAuth, requireNotViewer, parseReminderHandler);
 router.get('/reminders', requireAuth, listRemindersHandler);
-router.post('/reminders', requireAuth, createReminderHandler);
-router.put('/reminders/:id', requireAuth, updateReminderHandler);
-router.post('/reminders/:id/complete', requireAuth, completeReminderHandler);
-router.delete('/reminders/:id', requireAuth, deleteReminderHandler);
-router.post('/reminders/check-due', requireAuth, checkDueRemindersHandler);
+router.post('/reminders', requireAuth, requireNotViewer, createReminderHandler);
+router.put('/reminders/:id', requireAuth, requireNotViewer, updateReminderHandler);
+router.post('/reminders/:id/complete', requireAuth, requireNotViewer, completeReminderHandler);
+router.delete('/reminders/:id', requireAuth, requireNotViewer, deleteReminderHandler);
+router.post('/reminders/check-due', requireAuth, requireNotViewer, checkDueRemindersHandler);
+
+// Protected Resume Shortlister
+router.get('/shortlister/jobs', requireAuth, listJobsHandler);
+router.post('/shortlister/jobs', requireAuth, requireNotViewer, createJobHandler);
+router.get('/shortlister/candidates', requireAuth, listCandidatesHandler);
+router.get('/shortlister/candidates/:id', requireAuth, getCandidateHandler);
+router.post(
+  '/shortlister/upload',
+  requireAuth,
+  requireNotViewer,
+  uploadRateLimiter,
+  aiRateLimiter,
+  resumeUpload.array('resumes', 10),
+  enforceTotalUploadBytes(30 * 1024 * 1024, 'resume PDF'),
+  uploadResumesHandler
+);
+router.post('/shortlister/candidates/:id/retry', requireAuth, requireNotViewer, aiRateLimiter, retryCandidateHandler);
+router.patch('/shortlister/candidates/:id/decision', requireAuth, requireNotViewer, updateDecisionHandler);
+router.delete('/shortlister/candidates/:id', requireAuth, requirePrimaryMainAdmin, deleteCandidateHandler);
+router.get('/shortlister/candidates/:id/pdf', requireAuth, downloadCandidatePdfHandler);
+router.get('/shortlister/export.xlsx', requireAuth, exportCandidatesExcelHandler);
+
+// Primary Main Admin-Only Panel, Account Lifecycle Management, Audit Logs & Centralized Google Form Integration
+router.get('/admin/overview', requireAuth, requirePrimaryMainAdmin, getAdminOverviewHandler);
+router.get('/admin/users', requireAuth, requirePrimaryMainAdmin, listUsersHandler);
+router.post('/admin/users', requireAuth, requirePrimaryMainAdmin, createUserHandler);
+router.post('/admin/users/:id/approve', requireAuth, requirePrimaryMainAdmin, approveUserHandler);
+router.post('/admin/users/:id/reject', requireAuth, requirePrimaryMainAdmin, rejectUserHandler);
+router.post('/admin/users/:id/suspend', requireAuth, requirePrimaryMainAdmin, suspendUserHandler);
+router.post('/admin/users/:id/ban', requireAuth, requirePrimaryMainAdmin, banUserHandler);
+router.post('/admin/users/:id/restore', requireAuth, requirePrimaryMainAdmin, restoreUserHandler);
+router.delete('/admin/users/:id', requireAuth, requirePrimaryMainAdmin, deleteUserHandler);
+router.patch('/admin/users/:id/email', requireAuth, requirePrimaryMainAdmin, updateUserEmailHandler);
+router.patch('/admin/users/:id/role', requireAuth, requirePrimaryMainAdmin, updateUserRoleHandler);
+router.patch('/admin/users/:id/status', requireAuth, requirePrimaryMainAdmin, updateUserStatusHandler);
+router.get('/admin/audit-logs', requireAuth, requirePrimaryMainAdmin, listAuditLogsHandler);
+router.get('/shortlister/google-sheet/status', requireAuth, requirePrimaryMainAdmin, getGoogleSheetStatusHandler);
+router.post('/shortlister/google-sheet/connect', requireAuth, requirePrimaryMainAdmin, connectGoogleSheetHandler);
+router.post('/shortlister/google-form/connect', requireAuth, requirePrimaryMainAdmin, connectGoogleFormHandler);
+router.post(
+  '/shortlister/google-sheet/connections/:id/sync',
+  requireAuth,
+  requirePrimaryMainAdmin,
+  syncGoogleSheetNowHandler
+);
+router.delete(
+  '/shortlister/google-sheet/connections/:id',
+  requireAuth,
+  requirePrimaryMainAdmin,
+  disconnectGoogleSheetHandler
+);
 
 export default router;

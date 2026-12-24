@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -38,7 +38,7 @@ const MOCK_ADVANCED_DOC = {
   title: 'Mobile Responsive UI Preview Document',
   subtitle: 'Dev-only in-memory preview for Document Studio layout verification',
   categoryName: 'Technical Documentation',
-  design: {
+  designProfile: {
     palette: {
       primary: '#4F46E5',
       secondary: '#0EA5E9',
@@ -92,6 +92,12 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported, pre
   const [statusMsg, setStatusMsg] = useState('');
 
   const abortRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const handleGenerate = async () => {
     if (previewMode) {
@@ -160,6 +166,10 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported, pre
   };
 
   const handleRegenerateSection = async (sectionIndex) => {
+    if (previewMode) {
+      setStatusMsg('Dev UI Preview active: section regeneration disabled in preview mode.');
+      return;
+    }
     if (!docData || regeneratingIdx !== null) return;
     setError('');
     setStatusMsg('');
@@ -187,6 +197,10 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported, pre
   };
 
   const handleDownload = async (format) => {
+    if (previewMode) {
+      setStatusMsg('Dev UI Preview active: export disabled in preview mode.');
+      return;
+    }
     if (!docData || exportingFormat) return;
     setError('');
     setExportingFormat(format);
@@ -683,7 +697,11 @@ export default function AdvancedDocumentCreator({ selectedModel, onExported, pre
                     ))}
                     {currentSection.diagram?.svg && (
                       <div style={{ background: '#F8FAFC', border: '1px solid #CBD5E1', borderRadius: 8, padding: 12 }}>
-                        <div dangerouslySetInnerHTML={{ __html: currentSection.diagram.svg }} />
+                        <img
+                          src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(currentSection.diagram.svg)}`}
+                          alt={currentSection.diagram.caption || currentSection.diagram.title || 'Generated diagram'}
+                          style={{ display: 'block', maxWidth: '100%', height: 'auto', margin: '0 auto' }}
+                        />
                         <div style={{ marginTop: 8, fontWeight: 700, fontSize: 12.5, color: palette.primary }}>
                           {currentSection.diagram.caption || currentSection.diagram.title}
                         </div>

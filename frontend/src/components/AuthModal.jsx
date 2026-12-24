@@ -18,16 +18,16 @@ export default function AuthModal({
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [infoMsg, setInfoMsg] = useState('');
 
   useEffect(() => {
     if (isOpen) {
       setMode(initialMode);
       setError('');
+      setInfoMsg('');
       setLoading(false);
     }
   }, [isOpen, initialMode]);
-
-  if (!isOpen) return null;
 
   const handleGoogleContinue = () => {
     if (!googleEnabled) {
@@ -43,6 +43,7 @@ export default function AuthModal({
     e.preventDefault();
     if (loading) return;
     setError('');
+    setInfoMsg('');
     setLoading(true);
     try {
       const data =
@@ -50,7 +51,15 @@ export default function AuthModal({
           ? await api.auth.register({ name: name.trim(), email: email.trim(), password })
           : await api.auth.login({ email: email.trim(), password });
 
-      if (data?.user) {
+      if (data?.pendingApproval) {
+        setName('');
+        setPassword('');
+        setInfoMsg(
+          data.message ||
+            'Your account has been created and is awaiting administrator approval. You will be able to sign in once approved.'
+        );
+        setMode('login');
+      } else if (data?.user) {
         setName('');
         setEmail('');
         setPassword('');
@@ -63,7 +72,7 @@ export default function AuthModal({
       const msg = err.message || 'Authentication failed.';
       if (msg.includes('DATABASE_URL')) {
         setError(
-          'Email accounts require PostgreSQL DATABASE_URL in backend/.env. You can close this dialog and continue using all local features as a guest without signing in.'
+          'Email accounts require PostgreSQL DATABASE_URL in backend/.env. You can close this dialog to continue using Dashboard and AI Chat as a guest.'
         );
       } else {
         setError(msg);
@@ -73,11 +82,22 @@ export default function AuthModal({
     }
   };
 
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose?.();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
+
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Sign in to Gnanesh AI"
+      aria-labelledby="auth-modal-heading"
       style={{
         position: 'fixed',
         inset: 0,
@@ -127,7 +147,7 @@ export default function AuthModal({
           </div>
         </div>
 
-        <h2 style={{ fontSize: 17, fontWeight: 600, marginBottom: 6 }}>
+        <h2 id="auth-modal-heading" style={{ fontSize: 17, fontWeight: 600, marginBottom: 6 }}>
           {mode === 'login' ? 'Sign in to Gnanesh AI' : 'Create your account'}
         </h2>
         <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 16 }}>
@@ -136,9 +156,14 @@ export default function AuthModal({
         </p>
 
         {error && (
-          <div className="alert alert-error" style={{ marginBottom: 14 }}>
+          <div className="alert alert-error" role="alert" style={{ marginBottom: 14 }}>
             <AlertCircle size={15} />
             <span>{error}</span>
+          </div>
+        )}
+        {infoMsg && (
+          <div className="alert alert-success" role="status" style={{ marginBottom: 14 }}>
+            <span>{infoMsg}</span>
           </div>
         )}
 
@@ -202,11 +227,11 @@ export default function AuthModal({
                 id="modal-password"
                 type="password"
                 className="form-input"
-                placeholder="Minimum 8 characters"
+                placeholder={mode === 'register' ? 'Minimum 8 characters' : 'Enter your password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
-                minLength={8}
+                minLength={mode === 'register' ? 8 : undefined}
                 autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
               />
             </div>
@@ -239,6 +264,7 @@ export default function AuthModal({
                 type="button"
                 onClick={() => {
                   setError('');
+                  setInfoMsg('');
                   setMode(mode === 'login' ? 'register' : 'login');
                 }}
                 style={{ color: 'var(--accent-primary)', fontWeight: 600 }}

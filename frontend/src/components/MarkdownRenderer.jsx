@@ -1,18 +1,26 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
 
 function CodeBlock({ className, children }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef(null);
   const language = (className || '').replace('language-', '') || 'code';
   const codeText = String(children).replace(/\n$/, '');
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(codeText);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1800);
     } catch {
       // ignore clipboard errors
     }
@@ -38,12 +46,17 @@ function CodeBlock({ className, children }) {
  * Separates Qwen3 <think>...</think> reasoning blocks from the visible answer.
  */
 function splitThinking(rawText = '') {
-  const thinkMatch = rawText.match(/<think>([\s\S]*?)(<\/think>|$)/i);
-  if (!thinkMatch) {
+  const re = /<think>([\s\S]*?)(<\/think>|$)/gi;
+  const parts = [];
+  let match;
+  while ((match = re.exec(rawText)) !== null) {
+    if (match[1].trim()) parts.push(match[1].trim());
+  }
+  if (parts.length === 0) {
     return { thinking: '', answer: rawText };
   }
-  const thinking = thinkMatch[1].trim();
-  const answer = rawText.replace(/<think>[\s\S]*?(<\/think>|$)/i, '').trim();
+  const thinking = parts.join('\n\n');
+  const answer = rawText.replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').trim();
   return { thinking, answer };
 }
 
@@ -61,12 +74,18 @@ const MarkdownRenderer = React.memo(function MarkdownRenderer({ content }) {
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
-          code({ inline, className, children, ...props }) {
-            const text = String(children);
-            const isBlock = !inline && (className || text.includes('\n'));
-            if (isBlock) {
-              return <CodeBlock className={className}>{children}</CodeBlock>;
+          pre({ children }) {
+            const child = React.Children.toArray(children)[0];
+            if (React.isValidElement(child) && child.props) {
+              return (
+                <CodeBlock className={child.props.className}>
+                  {child.props.children}
+                </CodeBlock>
+              );
             }
+            return <pre className="code-block-pre">{children}</pre>;
+          },
+          code({ className, children, ...props }) {
             return (
               <code className={className} {...props}>
                 {children}
