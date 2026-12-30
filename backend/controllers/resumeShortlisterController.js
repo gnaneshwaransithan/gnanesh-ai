@@ -66,6 +66,10 @@ import {
 } from '../services/resumeShortlisterService.js';
 import { readResumePdf } from '../services/objectStorageService.js';
 import { recoverDriveResumePdf } from '../services/googleSheetSyncService.js';
+import {
+  generateCandidateReportPdfBuffer,
+  sanitizeReportFilename,
+} from '../services/candidateReportPdfService.js';
 
 export async function listJobsHandler(req, res, next) {
   try {
@@ -356,6 +360,40 @@ export async function downloadCandidatePdfHandler(req, res, next) {
       res.destroy(streamErr);
     });
     return stream.pipe(res);
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function downloadCandidateReportPdfHandler(req, res, next) {
+  try {
+    const canReadAll = canReadAllCandidates(req);
+    const detail = await getShortlistCandidateDetail(req.user.id, req.params.id, undefined, {
+      includeAllUsers: canReadAll,
+    });
+    if (!detail?.candidate) {
+      return res.status(404).json({ error: 'Candidate not found.' });
+    }
+    if (!canReadAll && isRestrictedSubmissionSource(detail.candidate.source)) {
+      return res.status(403).json({
+        error: 'Administrator privileges required to export Google Form candidate reports.',
+      });
+    }
+
+    const pdfBuffer = await generateCandidateReportPdfBuffer(
+      detail.candidate,
+      detail.similarCandidates || []
+    );
+    const safeFilename = sanitizeReportFilename(detail.candidate.fullName);
+    const encodedName = encodeURIComponent(safeFilename);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${safeFilename}"; filename*=UTF-8''${encodedName}`
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.send(pdfBuffer);
   } catch (err) {
     return next(err);
   }

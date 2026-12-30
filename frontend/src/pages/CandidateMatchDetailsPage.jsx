@@ -6,6 +6,7 @@ import {
   Check,
   CheckCircle2,
   Code2,
+  Download,
   FileText,
   Globe,
   GraduationCap,
@@ -113,6 +114,7 @@ export default function CandidateMatchDetailsPage({ user, candidateId, onBack, o
   const [saving, setSaving] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
+  const [reportPdfBusy, setReportPdfBusy] = useState(false);
 
   const loadDetail = useCallback(async () => {
     if (!candidateId) {
@@ -224,6 +226,47 @@ export default function CandidateMatchDetailsPage({ user, candidateId, onBack, o
       setError(err?.message || 'Unable to preview candidate PDF.');
     } finally {
       setPdfBusy(false);
+    }
+  };
+
+  const handleDownloadReportPdf = async () => {
+    if (!candidate?.id || reportPdfBusy) return;
+    if (import.meta.env.DEV && candidate.id === 'dev-preview') {
+      setError('PDF evaluation export requires a saved database candidate record.');
+      return;
+    }
+    setReportPdfBusy(true);
+    setError('');
+    try {
+      const res = await fetch(api.shortlister.getReportPdfUrl(candidate.id), {
+        credentials: 'include',
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body?.error || `Could not export evaluation PDF (HTTP ${res.status}).`);
+      }
+      const cd = res.headers.get('content-disposition') || '';
+      const fnMatch = cd.match(/filename="([^"]+)"/i);
+      const fallbackBase = String(candidate.fullName || 'candidate')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 60);
+      const filename = fnMatch?.[1] || `${fallbackBase || 'candidate'}-evaluation-report.pdf`;
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+      setNotice('Evaluation report PDF downloaded.');
+    } catch (err) {
+      setError(err?.message || 'Unable to download evaluation report PDF.');
+    } finally {
+      setReportPdfBusy(false);
     }
   };
 
@@ -365,6 +408,15 @@ export default function CandidateMatchDetailsPage({ user, candidateId, onBack, o
             <button type="button" className="btn-secondary" onClick={handleShare}>
               <Share2 size={14} />
               <span>Share Match</span>
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={reportPdfBusy}
+              onClick={handleDownloadReportPdf}
+            >
+              {reportPdfBusy ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
+              <span>{reportPdfBusy ? 'Generating PDF...' : 'Download PDF'}</span>
             </button>
           </div>
         </header>

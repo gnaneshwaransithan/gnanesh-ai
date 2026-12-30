@@ -14,6 +14,7 @@ export const VALID_PAGES = new Set([
   'shortlister',
   'shortlister-detail',
   'reminders',
+  'notes',
   'projects',
   'settings',
   'admin',

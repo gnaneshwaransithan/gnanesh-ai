@@ -27,6 +27,7 @@ const ProductComparisonPage = lazy(() => import('./pages/ProductComparisonPage.j
 const VoiceChatPage = lazy(() => import('./pages/VoiceChatPage.jsx'));
 const ImageToolsStudioPage = lazy(() => import('./pages/ImageToolsStudioPage.jsx'));
 const RemindersPage = lazy(() => import('./pages/RemindersPage.jsx'));
+const NotesPage = lazy(() => import('./pages/NotesPage.jsx'));
 const ResumeShortlisterPage = lazy(() => import('./pages/ResumeShortlisterPage.jsx'));
 const CandidateMatchDetailsPage = lazy(() => import('./pages/CandidateMatchDetailsPage.jsx'));
 const AdminPanelPage = lazy(() => import('./pages/AdminPanelPage.jsx'));
@@ -866,6 +867,8 @@ export default function App() {
               health={health}
             />
           )}
+
+          {activePage === 'notes' && <NotesPage user={user} />}
 
           {activePage === 'projects' && (
             <ProjectsPage

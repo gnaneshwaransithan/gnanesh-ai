@@ -91,6 +91,7 @@ import {
   deleteUserHandler,
   disconnectGoogleSheetHandler,
   downloadCandidatePdfHandler,
+  downloadCandidateReportPdfHandler,
   exportCandidatesExcelHandler,
   getAdminOverviewHandler,
   getCandidateHandler,
@@ -111,7 +112,22 @@ import {
   updateUserStatusHandler,
   uploadResumesHandler,
 } from '../controllers/resumeShortlisterController.js';
+import {
+  bootstrapNotesHandler,
+  createNoteFolderHandler,
+  createNoteItemHandler,
+  deleteNoteFolderHandler,
+  deleteNoteItemHandler,
+  downloadNoteFileHandler,
+  getNoteItemHandler,
+  listNoteFoldersHandler,
+  listNoteItemsHandler,
+  updateNoteFolderHandler,
+  updateNoteItemHandler,
+  uploadNoteFilesHandler,
+} from '../controllers/notesController.js';
 import { MAX_DOCUMENT_SIZE_BYTES } from '../services/documentParser.js';
+import { MAX_NOTE_FILE_BYTES } from '../services/notesService.js';
 import { MAX_RESUME_SIZE_BYTES } from '../services/resumeShortlisterService.js';
 import {
   aiRateLimiter,
@@ -145,6 +161,14 @@ function enforceTotalUploadBytes(maxTotalBytes, label = 'files') {
     return next();
   };
 }
+
+const noteUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_NOTE_FILE_BYTES, // 10 MB per file
+    files: 5,
+  },
+});
 
 const resumeUpload = multer({
   storage: multer.memoryStorage(),
@@ -347,6 +371,28 @@ router.post('/reminders/:id/complete', requireAuth, requireNotViewer, completeRe
 router.delete('/reminders/:id', requireAuth, requireNotViewer, deleteReminderHandler);
 router.post('/reminders/check-due', requireAuth, requireNotViewer, checkDueRemindersHandler);
 
+// Protected Personal Notes & File Manager
+router.get('/notes/bootstrap', requireAuth, bootstrapNotesHandler);
+router.get('/notes/folders', requireAuth, listNoteFoldersHandler);
+router.post('/notes/folders', requireAuth, requireNotViewer, createNoteFolderHandler);
+router.patch('/notes/folders/:id', requireAuth, requireNotViewer, updateNoteFolderHandler);
+router.delete('/notes/folders/:id', requireAuth, requireNotViewer, deleteNoteFolderHandler);
+router.get('/notes/items', requireAuth, listNoteItemsHandler);
+router.get('/notes/items/:id', requireAuth, getNoteItemHandler);
+router.post('/notes/items', requireAuth, requireNotViewer, createNoteItemHandler);
+router.patch('/notes/items/:id', requireAuth, requireNotViewer, updateNoteItemHandler);
+router.delete('/notes/items/:id', requireAuth, requireNotViewer, deleteNoteItemHandler);
+router.post(
+  '/notes/upload',
+  requireAuth,
+  requireNotViewer,
+  uploadRateLimiter,
+  noteUpload.array('files', 5),
+  enforceTotalUploadBytes(25 * 1024 * 1024, 'Notes file'),
+  uploadNoteFilesHandler
+);
+router.get('/notes/items/:id/file', requireAuth, downloadNoteFileHandler);
+
 // Protected Resume Shortlister
 router.get('/shortlister/jobs', requireAuth, listJobsHandler);
 router.post('/shortlister/jobs', requireAuth, requireNotViewer, createJobHandler);
@@ -366,6 +412,7 @@ router.post('/shortlister/candidates/:id/retry', requireAuth, requireNotViewer, 
 router.patch('/shortlister/candidates/:id/decision', requireAuth, requireNotViewer, updateDecisionHandler);
 router.delete('/shortlister/candidates/:id', requireAuth, requirePrimaryMainAdmin, deleteCandidateHandler);
 router.get('/shortlister/candidates/:id/pdf', requireAuth, downloadCandidatePdfHandler);
+router.get('/shortlister/candidates/:id/report.pdf', requireAuth, downloadCandidateReportPdfHandler);
 router.get('/shortlister/export.xlsx', requireAuth, exportCandidatesExcelHandler);
 
 // Primary Main Admin-Only Panel, Account Lifecycle Management, Audit Logs & Centralized Google Form Integration

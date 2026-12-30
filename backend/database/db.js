@@ -547,6 +547,7 @@ async function runInitDatabaseSteps() {
   await runMigration014ReconcileStatusAndIndexes(db);
   await runMigration015RevokedJwtTokens(db);
   await runMigration016FileBlobs(db);
+  await runMigration017NotesFileManager(db);
 
   const now = new Date().toISOString();
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
@@ -1500,6 +1501,83 @@ export async function runMigration016FileBlobs(executor = db) {
      VALUES (?, ?)
      ON CONFLICT (version) DO NOTHING`,
     ['016_file_blobs', new Date().toISOString()]
+  );
+
+  return { applied: true, alreadyApplied: false };
+}
+
+export async function runMigration017NotesFileManager(executor = db) {
+  const existing = await executor.queryOne(
+    'SELECT version FROM schema_migrations WHERE version = ?',
+    ['017_notes_file_manager']
+  );
+  if (existing) {
+    return { applied: false, alreadyApplied: true };
+  }
+
+  await executor.execute(
+    `CREATE TABLE IF NOT EXISTS note_folders (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      parent_id TEXT,
+      name TEXT NOT NULL,
+      slug TEXT,
+      icon TEXT,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 100,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`
+  );
+  await executor.execute(
+    `CREATE UNIQUE INDEX IF NOT EXISTS uq_note_folders_user_default_slug
+     ON note_folders(user_id, slug)
+     WHERE slug IS NOT NULL`
+  );
+  await executor.execute(
+    `CREATE INDEX IF NOT EXISTS idx_note_folders_user_parent
+     ON note_folders(user_id, parent_id)`
+  );
+
+  await executor.execute(
+    `CREATE TABLE IF NOT EXISTS note_items (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      folder_id TEXT,
+      title TEXT NOT NULL,
+      item_type TEXT NOT NULL DEFAULT 'note',
+      content TEXT NOT NULL DEFAULT '',
+      url TEXT,
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      is_favorite INTEGER NOT NULL DEFAULT 0,
+      filename TEXT,
+      storage_filename TEXT,
+      mime_type TEXT,
+      file_ext TEXT,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      sha256 TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`
+  );
+  await executor.execute(
+    `CREATE INDEX IF NOT EXISTS idx_note_items_user_folder
+     ON note_items(user_id, folder_id, updated_at DESC)`
+  );
+  await executor.execute(
+    `CREATE INDEX IF NOT EXISTS idx_note_items_user_fav
+     ON note_items(user_id, is_favorite)`
+  );
+  await executor.execute(
+    `CREATE INDEX IF NOT EXISTS idx_note_items_user_updated
+     ON note_items(user_id, updated_at DESC)`
+  );
+
+  await executor.execute(
+    `INSERT INTO schema_migrations (version, applied_at)
+     VALUES (?, ?)
+     ON CONFLICT (version) DO NOTHING`,
+    ['017_notes_file_manager', new Date().toISOString()]
   );
 
   return { applied: true, alreadyApplied: false };

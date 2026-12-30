@@ -19,6 +19,7 @@ import {
   ShieldCheck,
   ShoppingBag,
   SlidersHorizontal,
+  StickyNote,
   Sun,
   Trash2,
   User,
@@ -234,6 +235,18 @@ export default function Sidebar({
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <Bell size={15} />
             <span>Smart Reminders</span>
+          </span>
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
+        </button>
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'notes' ? 'active' : ''}`}
+          onClick={() => handleNav('notes')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <StickyNote size={15} />
+            <span>Notes</span>
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>

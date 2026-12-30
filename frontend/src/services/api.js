@@ -400,6 +400,106 @@ export const api = {
       }),
   },
 
+  notes: {
+    bootstrap: () => request('/notes/bootstrap'),
+    listFolders: () => request('/notes/folders'),
+    createFolder: (payload) =>
+      request('/notes/folders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    updateFolder: (id, payload) =>
+      request(`/notes/folders/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    deleteFolder: (id) =>
+      request(`/notes/folders/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    listItems: (params = {}) => {
+      const qs = new URLSearchParams();
+      Object.entries(params).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+      });
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return request(`/notes/items${suffix}`);
+    },
+    getItem: (id) => request(`/notes/items/${encodeURIComponent(id)}`),
+    createItem: (payload) =>
+      request('/notes/items', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    updateItem: (id, payload) =>
+      request(`/notes/items/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    deleteItem: (id) =>
+      request(`/notes/items/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    uploadFiles: (files, { folderId = '', tags = '' } = {}) => {
+      const formData = new FormData();
+      if (folderId) formData.append('folderId', folderId);
+      if (tags) formData.append('tags', tags);
+      for (const file of files || []) {
+        formData.append('files', file);
+      }
+      return request('/notes/upload', {
+        method: 'POST',
+        body: formData,
+        timeoutMs: 60000,
+      });
+    },
+    getFileUrl: (id, { inline = false } = {}) =>
+      `${API_BASE}/notes/items/${encodeURIComponent(id)}/file${inline ? '?inline=1' : ''}`,
+    downloadFile: async (id, fallbackFilename = 'download') => {
+      const res = await fetch(`${API_BASE}/notes/items/${encodeURIComponent(id)}/file`, {
+        credentials: 'include',
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.error || `Download failed (HTTP ${res.status}).`);
+      }
+      const disposition = res.headers.get('content-disposition') || '';
+      const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";\n]+)"?/i);
+      let filename = fallbackFilename;
+      if (match?.[1]) {
+        try {
+          filename = decodeURIComponent(match[1]);
+        } catch {
+          filename = match[1];
+        }
+      }
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objectUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    },
+    fetchFileBlob: async (id, { inline = true } = {}) => {
+      const res = await fetch(
+        `${API_BASE}/notes/items/${encodeURIComponent(id)}/file${inline ? '?inline=1' : ''}`,
+        { credentials: 'include' }
+      );
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.error || `Unable to load file preview (HTTP ${res.status}).`);
+      }
+      return res.blob();
+    },
+  },
+
   /**
    * Stage 3 Backend API Contract for Resume Shortlister:
    * - GET    /api/shortlister/jobs
@@ -455,6 +555,7 @@ export const api = {
         method: 'DELETE',
       }),
     getPdfUrl: (id) => `${API_BASE}/shortlister/candidates/${encodeURIComponent(id)}/pdf`,
+    getReportPdfUrl: (id) => `${API_BASE}/shortlister/candidates/${encodeURIComponent(id)}/report.pdf`,
     getExportExcelUrl: (params = {}) => {
       const qs = new URLSearchParams();
       Object.entries(params).forEach(([k, v]) => {
