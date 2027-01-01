@@ -18,7 +18,8 @@ export async function listProjects(req, res, next) {
       `SELECT id, name, description, active_file, files_json, created_at, updated_at
        FROM projects
        WHERE user_id = ?
-       ORDER BY updated_at DESC`,
+       ORDER BY updated_at DESC
+       LIMIT 100`,
       [req.user.id]
     );
 
@@ -38,6 +39,48 @@ export async function listProjects(req, res, next) {
   }
 }
 
+const MAX_PROJECT_FILES = 100;
+const MAX_PROJECT_SERIALIZED_BYTES = 2 * 1024 * 1024;
+
+function validateProjectFiles(files, { requireNonEmpty = false } = {}) {
+  if (!Array.isArray(files)) {
+    return { ok: false, error: 'Project files must be an array.' };
+  }
+  if (requireNonEmpty && files.length === 0) {
+    return { ok: false, error: 'Project must contain at least one file.' };
+  }
+  if (files.length > MAX_PROJECT_FILES) {
+    return { ok: false, error: `Project cannot exceed ${MAX_PROJECT_FILES} files.` };
+  }
+  const normalized = [];
+  for (const f of files) {
+    if (!f || typeof f !== 'object' || Array.isArray(f)) {
+      return { ok: false, error: 'Each project file must be an object.' };
+    }
+    const name = String(f.name || '').trim().slice(0, 180);
+    if (!name) {
+      return { ok: false, error: 'Each project file must have a valid name.' };
+    }
+    normalized.push({
+      id: typeof f.id === 'string' && f.id.trim() ? f.id.trim().slice(0, 120) : crypto.randomUUID(),
+      name,
+      language: typeof f.language === 'string' ? f.language.slice(0, 40) : 'plaintext',
+      content: typeof f.content === 'string' ? f.content : '',
+    });
+  }
+  const serialized = JSON.stringify(normalized);
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_PROJECT_SERIALIZED_BYTES) {
+    return { ok: false, error: 'Project exceeds the 2 MB maximum size limit.' };
+  }
+  return { ok: true, files: normalized, serialized };
+}
+
+function validateActiveFile(activeFile) {
+  if (activeFile === null || activeFile === undefined || activeFile === '') return null;
+  if (typeof activeFile !== 'string') return undefined;
+  return activeFile.trim().slice(0, 180) || null;
+}
+
 export async function createProject(req, res, next) {
   try {
     const { name, description = '', activeFile = null, files = [] } = req.body || {};
@@ -45,8 +88,13 @@ export async function createProject(req, res, next) {
     if (!cleanName) {
       return res.status(400).json({ error: 'Project name is required.' });
     }
-    if (!Array.isArray(files) || files.length === 0) {
-      return res.status(400).json({ error: 'Project must contain at least one file.' });
+    const filesCheck = validateProjectFiles(files, { requireNonEmpty: true });
+    if (!filesCheck.ok) {
+      return res.status(400).json({ error: filesCheck.error });
+    }
+    const cleanActiveFile = validateActiveFile(activeFile);
+    if (cleanActiveFile === undefined) {
+      return res.status(400).json({ error: 'activeFile must be a string or null.' });
     }
 
     const id = crypto.randomUUID();
@@ -59,8 +107,8 @@ export async function createProject(req, res, next) {
         req.user.id,
         cleanName.slice(0, 120),
         String(description).slice(0, 500),
-        activeFile,
-        JSON.stringify(files),
+        cleanActiveFile,
+        filesCheck.serialized,
         now,
         now,
       ]
@@ -71,8 +119,8 @@ export async function createProject(req, res, next) {
         id,
         name: cleanName.slice(0, 120),
         description: String(description).slice(0, 500),
-        activeFile,
-        files,
+        activeFile: cleanActiveFile,
+        files: filesCheck.files,
       },
     });
   } catch (err) {
@@ -88,6 +136,14 @@ export async function updateProject(req, res, next) {
     if (!cleanName) {
       return res.status(400).json({ error: 'Project name is required.' });
     }
+    const filesCheck = validateProjectFiles(files, { requireNonEmpty: false });
+    if (!filesCheck.ok) {
+      return res.status(400).json({ error: filesCheck.error });
+    }
+    const cleanActiveFile = validateActiveFile(activeFile);
+    if (cleanActiveFile === undefined) {
+      return res.status(400).json({ error: 'activeFile must be a string or null.' });
+    }
 
     const now = new Date().toISOString();
     const result = await db.execute(
@@ -97,8 +153,8 @@ export async function updateProject(req, res, next) {
       [
         cleanName.slice(0, 120),
         String(description).slice(0, 500),
-        activeFile,
-        JSON.stringify(files),
+        cleanActiveFile,
+        filesCheck.serialized,
         now,
         id,
         req.user.id,

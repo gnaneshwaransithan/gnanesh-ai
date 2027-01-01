@@ -7,6 +7,7 @@ export const VALID_PAGES = new Set([
   'documents',
   'images',
   'auditor',
+  'security',
   'writing',
   'prices',
   'voice',

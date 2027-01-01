@@ -34,7 +34,8 @@ import {
   testOllamaConnection,
 } from '../controllers/settingsController.js';
 import {
-  generateCloudflareImageHandler,
+  generatePhoenixImageHandler,
+  getPhoenixUsageHandler,
   serveGeneratedImage,
   uploadChatImage,
 } from '../controllers/imageController.js';
@@ -130,6 +131,14 @@ import { MAX_DOCUMENT_SIZE_BYTES } from '../services/documentParser.js';
 import { MAX_NOTE_FILE_BYTES } from '../services/notesService.js';
 import { MAX_RESUME_SIZE_BYTES } from '../services/resumeShortlisterService.js';
 import {
+  compareSecurityScansHandler,
+  deleteSecurityScanHandler,
+  downloadSecurityReportPdfHandler,
+  getSecurityScanHandler,
+  listSecurityScansHandler,
+  runSecurityScanHandler,
+} from '../controllers/securityAuditorController.js';
+import {
   aiRateLimiter,
   authRateLimiter,
   oauthStartRateLimiter,
@@ -139,6 +148,7 @@ import {
   requireCentralPostgres,
   requireNotViewer,
   requirePrimaryMainAdmin,
+  securityScanRateLimiter,
   uploadRateLimiter,
 } from '../middleware/auth.js';
 import { limitConcurrentAi } from '../middleware/concurrency.js';
@@ -228,6 +238,7 @@ router.post('/auth/google/exchange', authRateLimiter, requireCentralPostgres, go
 // Chat & Conversation history (supports Guest Mode + Registered Users)
 router.post('/chat', requireAuthOrGuest, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), sendChatMessage);
 router.post('/chat/upload-image', requireAuth, requireNotViewer, uploadRateLimiter, imageUpload.single('image'), uploadChatImage);
+router.get('/images/usage', requireAuth, getPhoenixUsageHandler);
 router.post(
   '/images/generate',
   requireAuth,
@@ -236,7 +247,7 @@ router.post(
   aiRateLimiter,
   limitConcurrentAi(2),
   imageUpload.single('referenceImage'),
-  generateCloudflareImageHandler
+  generatePhoenixImageHandler
 );
 router.get('/images/:filename', requireAuth, serveGeneratedImage);
 router.get('/conversations', requireAuthOrGuest, listConversations);
@@ -322,8 +333,16 @@ router.delete('/documents/:id', requireAuth, requireNotViewer, deleteDocument);
 
 // Protected Tools: Website Auditor, Language & Writing, Product Price Comparison
 router.post('/tools/audit-website', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), auditWebsite);
-router.post('/tools/audit-website/jobs', requireAuth, requireNotViewer, aiRateLimiter, startWebsiteAuditJob);
-router.get('/tools/audit-website/jobs/:jobId', requireAuth, requireNotViewer, getWebsiteAuditJobStatus);
+router.post('/tools/audit-website/jobs', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), startWebsiteAuditJob);
+router.get('/tools/audit-website/jobs/:jobId', requireAuth, getWebsiteAuditJobStatus);
+
+// Protected AI Security Auditor (strict SSRF protection, user ownership, scan rate limit)
+router.post('/security-auditor/scan', requireAuth, requireNotViewer, securityScanRateLimiter, limitConcurrentAi(2), runSecurityScanHandler);
+router.get('/security-auditor/scans', requireAuth, listSecurityScansHandler);
+router.get('/security-auditor/scans/compare', requireAuth, compareSecurityScansHandler);
+router.get('/security-auditor/scans/:id', requireAuth, getSecurityScanHandler);
+router.get('/security-auditor/scans/:id/report.pdf', requireAuth, downloadSecurityReportPdfHandler);
+router.delete('/security-auditor/scans/:id', requireAuth, requireNotViewer, deleteSecurityScanHandler);
 router.post('/tools/writing', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), assistWriting);
 router.post('/tools/price-compare', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), compareProducts);
 router.post('/tools/products/track', requireAuth, requireNotViewer, trackProductHandler);

@@ -1,5 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import Editor, { DiffEditor } from '@monaco-editor/react';
+import Editor, { DiffEditor, loader } from '@monaco-editor/react';
+
+// Align CDN runtime version with installed monaco-editor@0.58.0 (eliminates 0.55.1 loader drift).
+// Note: upstream Monaco 0.58.0 still vendors DOMPurify 3.4.17; tracked separately.
+loader.config({
+  paths: {
+    vs: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.58.0/min/vs',
+  },
+});
 import {
   AlertCircle,
   BookOpen,
@@ -47,6 +55,7 @@ import {
 import {
   PREVIEW_VIEWPORTS,
   buildIsolatedTabHtml,
+  buildJsRunnerSrcDoc,
   buildPreviewDocument,
   mergeGeneratedFiles,
   sanitizePreviewFileName,
@@ -362,30 +371,7 @@ export default function WorkspacePage({
     // Execute untrusted JS inside an isolated sandboxed iframe (allow-scripts ONLY, no allow-same-origin)
     // so it has zero access to app DOM, cookies, localStorage, CSRF token, or authenticated APIs.
     const runId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    const runnerHtml = `<!doctype html><html><body><script>
-      (function () {
-        var logs = [];
-        var fmt = function (v) {
-          if (typeof v === 'object' && v !== null) {
-            try { return JSON.stringify(v); } catch (_) { return String(v); }
-          }
-          return String(v);
-        };
-        var safeConsole = {
-          log: function () { logs.push('> ' + Array.prototype.map.call(arguments, fmt).join(' ')); },
-          warn: function () { logs.push('> [warn] ' + Array.prototype.map.call(arguments, fmt).join(' ')); },
-          error: function () { logs.push('> [error] ' + Array.prototype.map.call(arguments, fmt).join(' ')); },
-        };
-        try {
-          var fn = new Function('console', ${JSON.stringify(activeFile.content)});
-          var ret = fn(safeConsole);
-          if (ret !== undefined) logs.push('> Return: ' + fmt(ret));
-          parent.postMessage({ type: 'gnanesh-ws-run', runId: ${JSON.stringify(runId)}, ok: true, logs: logs }, '*');
-        } catch (err) {
-          parent.postMessage({ type: 'gnanesh-ws-run', runId: ${JSON.stringify(runId)}, ok: false, error: err && err.message ? err.message : String(err), logs: logs }, '*');
-        }
-      })();
-    <\/script></body></html>`;
+    const runnerHtml = buildJsRunnerSrcDoc(activeFile.content, runId);
 
     const iframe = document.createElement('iframe');
     iframe.setAttribute('sandbox', 'allow-scripts');

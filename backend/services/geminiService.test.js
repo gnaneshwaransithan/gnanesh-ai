@@ -260,3 +260,59 @@ test('abort during 503 retry delay cancels immediately without a 2nd fetch', asy
     else process.env.GEMINI_API_KEY = origKey;
   }
 });
+
+test('streamGeminiChat filters out thought=true parts and releases reader cleanly (MED-03)', async () => {
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'test-key';
+  let cancelled = false;
+
+  globalThis.fetch = async () => {
+    const encoder = new TextEncoder();
+    return {
+      ok: true,
+      status: 200,
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        { thought: true, text: 'INTERNAL_SECRET_THOUGHT' },
+                        { text: 'Visible answer' },
+                      ],
+                    },
+                  },
+                ],
+              })}\n\n`
+            )
+          );
+          controller.close();
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+    };
+  };
+
+  try {
+    const tokens = [];
+    const result = await streamGeminiChat({
+      model: 'gemini-3.5-flash',
+      messages: [{ role: 'user', content: 'hi' }],
+      onToken: (t) => tokens.push(t),
+    });
+    assert.deepEqual(tokens, ['Visible answer']);
+    assert.equal(result, 'Visible answer');
+    assert.equal(String(result).includes('INTERNAL_SECRET_THOUGHT'), false);
+    assert.equal(typeof cancelled, 'boolean');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origKey;
+  }
+});

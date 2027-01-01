@@ -4,9 +4,49 @@ import { DEFAULT_MODEL, DEFAULT_OLLAMA_URL } from '../config/constants.js';
 const DEFAULT_MAX_TOKENS = 2048;
 export const OLLAMA_HEALTH_TIMEOUT_MS = 1800;
 export const OLLAMA_HEALTH_CACHE_TTL_MS = 15000;
+export const OLLAMA_HEALTH_CACHE_MAX_ENTRIES = 32;
+export const OLLAMA_WARMUP_TIMEOUT_MS = 10000;
+export const OLLAMA_REQUEST_TIMEOUT_MS = 90000;
 
 const ollamaHealthCache = new Map();
 const inFlightHealthChecks = new Map();
+
+function setHealthCacheEntry(key, value) {
+  const now = Date.now();
+  // Evict expired entries first, then oldest if still above cap
+  for (const [k, entry] of ollamaHealthCache.entries()) {
+    if (now - entry.ts >= OLLAMA_HEALTH_CACHE_TTL_MS) ollamaHealthCache.delete(k);
+  }
+  while (ollamaHealthCache.size >= OLLAMA_HEALTH_CACHE_MAX_ENTRIES) {
+    const oldestKey = ollamaHealthCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    ollamaHealthCache.delete(oldestKey);
+  }
+  ollamaHealthCache.set(key, { ts: now, value });
+}
+
+function buildOllamaSignal(parentSignal, timeoutMs = OLLAMA_REQUEST_TIMEOUT_MS) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!parentSignal) return { signal: timeoutSignal, cleanup: () => {} };
+  if (typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any([parentSignal, timeoutSignal]), cleanup: () => {} };
+  }
+  const ac = new AbortController();
+  const onAbort = () => ac.abort(parentSignal.reason || timeoutSignal.reason);
+  if (parentSignal.aborted) {
+    ac.abort(parentSignal.reason);
+    return { signal: ac.signal, cleanup: () => {} };
+  }
+  parentSignal.addEventListener('abort', onAbort, { once: true });
+  timeoutSignal.addEventListener('abort', onAbort, { once: true });
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      parentSignal.removeEventListener('abort', onAbort);
+      timeoutSignal.removeEventListener('abort', onAbort);
+    },
+  };
+}
 
 export function clearOllamaHealthCache() {
   ollamaHealthCache.clear();
@@ -70,7 +110,7 @@ export async function checkOllamaHealth(
           error: `Ollama responded with HTTP ${res.status}`,
         };
         if (cacheTtlMs > 0) {
-          ollamaHealthCache.set(cacheKey, { ts: Date.now(), value: failResult });
+          setHealthCacheEntry(cacheKey, failResult);
         }
         return failResult;
       }
@@ -96,7 +136,7 @@ export async function checkOllamaHealth(
         defaultModelAvailable,
       };
       if (cacheTtlMs > 0) {
-        ollamaHealthCache.set(cacheKey, { ts: Date.now(), value: okResult });
+        setHealthCacheEntry(cacheKey, okResult);
       }
       return okResult;
     } catch (err) {
@@ -111,7 +151,7 @@ export async function checkOllamaHealth(
             : `Cannot reach Ollama at ${baseUrl}. Is Ollama running?`,
       };
       if (cacheTtlMs > 0) {
-        ollamaHealthCache.set(cacheKey, { ts: Date.now(), value: errResult });
+        setHealthCacheEntry(cacheKey, errResult);
       }
       return errResult;
     } finally {
@@ -135,6 +175,7 @@ export async function warmupOllamaModel(ollamaUrl = DEFAULT_OLLAMA_URL, model = 
     await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(OLLAMA_WARMUP_TIMEOUT_MS),
       body: JSON.stringify({
         model,
         messages: [],
@@ -178,28 +219,37 @@ export async function streamOllamaChat({
   onToken,
 }) {
   const baseUrl = ollamaUrl.replace(/\/+$/, '');
+  const { signal: reqSignal, cleanup } = buildOllamaSignal(signal, OLLAMA_REQUEST_TIMEOUT_MS);
 
-  const res = await fetch(`${baseUrl}/api/chat`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal,
-    body: JSON.stringify(
-      buildChatPayload({
-        model,
-        messages,
-        temperature,
-        stream: true,
-        maxTokens,
-      })
-    ),
-  });
+  let res;
+  try {
+    res = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: reqSignal,
+      body: JSON.stringify(
+        buildChatPayload({
+          model,
+          messages,
+          temperature,
+          stream: true,
+          maxTokens,
+        })
+      ),
+    });
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
 
   if (!res.ok) {
+    cleanup();
     const text = await res.text().catch(() => '');
     throw new Error(`Ollama error (${res.status}): ${text || res.statusText}`);
   }
 
   if (!res.body) {
+    cleanup();
     throw new Error('Ollama returned an empty response stream.');
   }
 
@@ -209,67 +259,77 @@ export async function streamOllamaChat({
   let buffer = '';
   let fullContent = '';
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
 
-    buffer += decoder.decode(value, { stream: true });
+      buffer += decoder.decode(value, { stream: true });
 
-    const lines = buffer.split('\n');
-    buffer = lines.pop() ?? '';
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
 
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
 
-      let parsed;
+        let parsed;
 
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          continue;
+        }
+
+        if (parsed.error) {
+          throw new Error(parsed.error);
+        }
+
+        // Only send the actual assistant content, not the thinking field.
+        const token = parsed.message?.content || '';
+
+        if (token) {
+          fullContent += token;
+          onToken?.(token);
+          if (isRepetitionLoop(fullContent)) {
+            await reader.cancel().catch(() => {});
+            break;
+          }
+        }
+      }
+      if (isRepetitionLoop(fullContent)) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+
+    if (buffer.trim()) {
       try {
-        parsed = JSON.parse(trimmed);
-      } catch {
-        continue;
-      }
+        const parsed = JSON.parse(buffer.trim());
 
-      if (parsed.error) {
-        throw new Error(parsed.error);
-      }
+        if (parsed.error) {
+          throw new Error(parsed.error);
+        }
 
-      // Only send the actual assistant content, not the thinking field.
-      const token = parsed.message?.content || '';
+        const token = parsed.message?.content || '';
 
-      if (token) {
-        fullContent += token;
-        onToken?.(token);
-        if (isRepetitionLoop(fullContent)) {
-          await reader.cancel().catch(() => {});
-          break;
+        if (token) {
+          fullContent += token;
+          onToken?.(token);
+        }
+      } catch (err) {
+        if (err.message && !err.message.includes('JSON')) {
+          throw err;
         }
       }
     }
-    if (isRepetitionLoop(fullContent)) {
-      await reader.cancel().catch(() => {});
-      break;
-    }
-  }
-
-  if (buffer.trim()) {
+  } finally {
+    cleanup();
+    await reader.cancel().catch(() => {});
     try {
-      const parsed = JSON.parse(buffer.trim());
-
-      if (parsed.error) {
-        throw new Error(parsed.error);
-      }
-
-      const token = parsed.message?.content || '';
-
-      if (token) {
-        fullContent += token;
-        onToken?.(token);
-      }
-    } catch (err) {
-      if (err.message && !err.message.includes('JSON')) {
-        throw err;
-      }
+      reader.releaseLock();
+    } catch {
+      // already released
     }
   }
 
@@ -290,22 +350,28 @@ export async function completeOllamaChat({
   signal,
 }) {
   const baseUrl = ollamaUrl.replace(/\/+$/, '');
+  const { signal: reqSignal, cleanup } = buildOllamaSignal(signal, OLLAMA_REQUEST_TIMEOUT_MS);
 
-  const res = await fetch(`${baseUrl}/api/chat`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal,
-    body: JSON.stringify(
-      buildChatPayload({
-        model,
-        messages,
-        temperature,
-        stream: false,
-        maxTokens,
-        jsonMode,
-      })
-    ),
-  });
+  let res;
+  try {
+    res = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: reqSignal,
+      body: JSON.stringify(
+        buildChatPayload({
+          model,
+          messages,
+          temperature,
+          stream: false,
+          maxTokens,
+          jsonMode,
+        })
+      ),
+    });
+  } finally {
+    cleanup();
+  }
 
   if (!res.ok) {
     const text = await res.text().catch(() => '');

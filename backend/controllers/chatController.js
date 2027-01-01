@@ -99,7 +99,7 @@ export async function getConversation(req, res, next) {
       `SELECT id, conversation_id, role, content, attachments_json, created_at
        FROM messages
        WHERE conversation_id = ?
-       ORDER BY created_at ASC`,
+       ORDER BY created_at ASC, id ASC`,
       [id]
     );
 
@@ -158,6 +158,15 @@ export async function deleteConversation(req, res, next) {
   }
 }
 
+function isRefundableGuestAiError(err) {
+  if (!err) return true;
+  const status = err.status ?? err.upstreamStatus;
+  if (status === 429 || status === 503) return true;
+  if (typeof status === 'number' && status >= 500) return true;
+  if (typeof status === 'number' && status >= 400 && status < 500) return false;
+  return true;
+}
+
 export async function sendChatMessage(req, res, next) {
   try {
     const {
@@ -167,6 +176,7 @@ export async function sendChatMessage(req, res, next) {
       history = [],
       model: requestedModel,
       stream: requestedStream,
+      regenerate = false,
     } = req.body || {};
 
     const userText = String(message || '').trim();
@@ -194,7 +204,7 @@ export async function sendChatMessage(req, res, next) {
       getAllSettings(req.user?.id || null),
       req.isGuest
         ? db.queryOne(
-            'SELECT id FROM conversations WHERE guest_id = ? AND user_id IS NULL ORDER BY created_at ASC LIMIT 1',
+            'SELECT id FROM conversations WHERE guest_id = ? AND user_id IS NULL ORDER BY created_at ASC, id ASC LIMIT 1',
             [req.guest.id]
           )
         : Promise.resolve(null),
@@ -241,7 +251,7 @@ export async function sendChatMessage(req, res, next) {
         `SELECT id, role, content, attachments_json
          FROM messages
          WHERE conversation_id = ?
-         ORDER BY created_at DESC
+         ORDER BY created_at DESC, id DESC
          LIMIT 10`,
         [convId]
       );
@@ -258,7 +268,7 @@ export async function sendChatMessage(req, res, next) {
         `SELECT id, role, content, attachments_json
          FROM messages
          WHERE conversation_id = ?
-         ORDER BY created_at DESC
+         ORDER BY created_at DESC, id DESC
          LIMIT 10`,
         [convId]
       );
@@ -294,9 +304,28 @@ export async function sendChatMessage(req, res, next) {
       }
     }
 
+    let pendingRegenerateDeleteIds = [];
+    let regenerateCommitted = false;
+    if (regenerate && convId && historyRows.length > 0) {
+      const last = historyRows[historyRows.length - 1];
+      if (last?.role === 'assistant' && last?.id) {
+        pendingRegenerateDeleteIds.push(last.id);
+        const prev = historyRows[historyRows.length - 2];
+        if (prev?.role === 'user' && prev?.id) {
+          pendingRegenerateDeleteIds.push(prev.id);
+        }
+      } else if (last?.role === 'user' && last?.id) {
+        pendingRegenerateDeleteIds.push(last.id);
+      }
+      if (pendingRegenerateDeleteIds.length > 0) {
+        const deleteSet = new Set(pendingRegenerateDeleteIds);
+        historyRows = historyRows.filter((r) => !deleteSet.has(r.id));
+      }
+    }
+
     const userMessageId = crypto.randomUUID();
-    const insertUserMsgPromise = (targetConvId) =>
-      db.execute(
+    const insertUserMsgPromise = (targetConvId, runner = db) =>
+      runner.execute(
         `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
          VALUES (?, ?, 'user', ?, ?, ?)`,
         [
@@ -307,6 +336,30 @@ export async function sendChatMessage(req, res, next) {
           now,
         ]
       );
+
+    const commitPendingRegenerate = async () => {
+      if (regenerateCommitted || pendingRegenerateDeleteIds.length === 0 || !convId) return;
+      const runSwap = async (runner) => {
+        const placeholders = pendingRegenerateDeleteIds.map(() => '?').join(', ');
+        await runner.execute(
+          `DELETE FROM messages WHERE conversation_id = ? AND id IN (${placeholders})`,
+          [convId, ...pendingRegenerateDeleteIds]
+        );
+        await runner.execute(
+          req.isGuest
+            ? 'UPDATE conversations SET updated_at = ?, model = ? WHERE id = ? AND guest_id = ? AND user_id IS NULL'
+            : 'UPDATE conversations SET updated_at = ?, model = ? WHERE id = ? AND user_id = ?',
+          req.isGuest ? [now, model, convId, req.guest.id] : [now, model, convId, req.user.id]
+        );
+        await insertUserMsgPromise(convId, runner);
+      };
+      if (typeof db.transaction === 'function') {
+        await db.transaction(runSwap);
+      } else {
+        await runSwap(db);
+      }
+      regenerateCommitted = true;
+    };
 
     if (!convId) {
       convId = crypto.randomUUID();
@@ -321,7 +374,7 @@ export async function sendChatMessage(req, res, next) {
           );
         } catch (insertErr) {
           const existing = await db.queryOne(
-            'SELECT id FROM conversations WHERE guest_id = ? AND user_id IS NULL ORDER BY created_at ASC LIMIT 1',
+            'SELECT id FROM conversations WHERE guest_id = ? AND user_id IS NULL ORDER BY created_at ASC, id ASC LIMIT 1',
             [req.guest.id]
           );
           if (!existing) throw insertErr;
@@ -336,7 +389,7 @@ export async function sendChatMessage(req, res, next) {
         );
       }
       await insertUserMsgPromise(convId);
-    } else {
+    } else if (pendingRegenerateDeleteIds.length === 0) {
       await Promise.all([
         db.execute(
           req.isGuest
@@ -538,6 +591,7 @@ export async function sendChatMessage(req, res, next) {
 
       const assistantMessageId = crypto.randomUUID();
       if (convId) {
+        await commitPendingRegenerate();
         await db.execute(
           `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
            VALUES (?, ?, 'assistant', ?, ?, ?)`,
@@ -574,7 +628,14 @@ export async function sendChatMessage(req, res, next) {
         urlResults = await fetchAllUrls(taskRoute.urls);
         const allFailed = urlResults.every((r) => r.error);
         if (allFailed) {
-          return res.status(422).json({ error: urlResults.map((r) => r.error).join(' | ') });
+          if (req.isGuest && guestQuota) {
+            guestQuota = await refundGuestQuota(req.guest.id);
+            await deleteFailedGuestUserMessage(userMessageId);
+          }
+          return res.status(422).json({
+            error: urlResults.map((r) => r.error).join(' | '),
+            ...(guestQuota ? { guest: guestQuota } : {}),
+          });
         }
         const lastMsg = ollamaMessages[ollamaMessages.length - 1];
         lastMsg.content += buildUrlContextText(urlResults);
@@ -605,25 +666,46 @@ export async function sendChatMessage(req, res, next) {
               settings.defaultModel
             );
             if (fallbackModel) {
-              assistantText = await completeOllamaChat({
-                ollamaUrl: settings.ollamaUrl,
-                model: fallbackModel,
-                messages: ollamaMessages,
-                temperature: settings.temperature,
-              });
+              try {
+                assistantText = await completeOllamaChat({
+                  ollamaUrl: settings.ollamaUrl,
+                  model: fallbackModel,
+                  messages: ollamaMessages,
+                  temperature: settings.temperature,
+                });
+              } catch (fallbackErr) {
+                if (req.isGuest && guestQuota && isRefundableGuestAiError(fallbackErr)) {
+                  guestQuota = await refundGuestQuota(req.guest.id);
+                  await deleteFailedGuestUserMessage(userMessageId);
+                  const code = fallbackErr?.status === 503 ? 503 : fallbackErr?.status || 502;
+                  return res.status(code).json({ error: fallbackErr.message, guest: guestQuota });
+                }
+                throw fallbackErr;
+              }
             } else {
+              if (req.isGuest && guestQuota) {
+                guestQuota = await refundGuestQuota(req.guest.id);
+                await deleteFailedGuestUserMessage(userMessageId);
+                return res.status(429).json({ error: QUOTA_UNAVAILABLE_MSG, guest: guestQuota });
+              }
               const quotaErr = new Error(QUOTA_UNAVAILABLE_MSG);
               quotaErr.status = 429;
               throw quotaErr;
             }
           } else {
+            if (req.isGuest && guestQuota) {
+              guestQuota = await refundGuestQuota(req.guest.id);
+              await deleteFailedGuestUserMessage(userMessageId);
+              return res.status(429).json({ error: aiErr.message, guest: guestQuota });
+            }
             throw aiErr;
           }
         } else {
-          if (req.isGuest && guestQuota && (aiErr?.status === 503 || aiErr?.upstreamStatus === 503)) {
+          if (req.isGuest && guestQuota && isRefundableGuestAiError(aiErr)) {
             guestQuota = await refundGuestQuota(req.guest.id);
             await deleteFailedGuestUserMessage(userMessageId);
-            return res.status(503).json({ error: aiErr.message, guest: guestQuota });
+            const code = aiErr?.status === 503 || aiErr?.upstreamStatus === 503 ? 503 : aiErr?.status || 502;
+            return res.status(code).json({ error: aiErr.message, guest: guestQuota });
           }
           throw aiErr;
         }
@@ -631,6 +713,7 @@ export async function sendChatMessage(req, res, next) {
 
       const assistantMessageId = crypto.randomUUID();
       if (convId) {
+        await commitPendingRegenerate();
         await db.execute(
           `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
            VALUES (?, ?, 'assistant', ?, ?, ?)`,
@@ -752,7 +835,14 @@ export async function sendChatMessage(req, res, next) {
         urlResults = await fetchAllUrls(taskRoute.urls, abortController.signal);
         const allFailed = urlResults.every((r) => r.error);
         if (allFailed) {
-          sendEvent('error', { error: urlResults.map((r) => r.error).join(' | ') });
+          if (req.isGuest && guestQuota) {
+            guestQuota = await refundGuestQuota(req.guest.id);
+            await deleteFailedGuestUserMessage(userMessageId);
+          }
+          sendEvent('error', {
+            error: urlResults.map((r) => r.error).join(' | '),
+            ...(guestQuota ? { guest: guestQuota } : {}),
+          });
           res.end();
           return;
         }
@@ -808,7 +898,14 @@ export async function sendChatMessage(req, res, next) {
                 },
               });
             } else {
-              sendEvent('error', { error: QUOTA_UNAVAILABLE_MSG });
+              if (req.isGuest && guestQuota) {
+                guestQuota = await refundGuestQuota(req.guest.id);
+                await deleteFailedGuestUserMessage(userMessageId);
+              }
+              sendEvent('error', {
+                error: QUOTA_UNAVAILABLE_MSG,
+                ...(guestQuota ? { guest: guestQuota } : {}),
+              });
               res.end();
               return;
             }
@@ -822,6 +919,7 @@ export async function sendChatMessage(req, res, next) {
 
       const assistantMessageId = crypto.randomUUID();
       if (convId) {
+        await commitPendingRegenerate();
         await db.execute(
           `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at)
            VALUES (?, ?, 'assistant', ?, ?, ?)`,
@@ -845,12 +943,7 @@ export async function sendChatMessage(req, res, next) {
         res.end();
         return;
       }
-      if (
-        req.isGuest &&
-        guestQuota &&
-        streamedTokensCount === 0 &&
-        (streamErr?.status === 503 || streamErr?.upstreamStatus === 503)
-      ) {
+      if (req.isGuest && guestQuota && streamedTokensCount === 0 && isRefundableGuestAiError(streamErr)) {
         guestQuota = await refundGuestQuota(req.guest.id);
         await deleteFailedGuestUserMessage(userMessageId);
       }

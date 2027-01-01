@@ -82,7 +82,7 @@ function loadDeletedIds() {
   }
 }
 
-export default function ProjectsPage({ projects = [], onOpenProject, onDeleteProject, health }) {
+export default function ProjectsPage({ projects = [], onOpenProject, onDeleteProject, onImportProjects, health }) {
   const dbLabel =
     health?.database === 'postgresql'
       ? health?.dbTarget === 'local'
@@ -257,17 +257,61 @@ export default function ProjectsPage({ projects = [], onOpenProject, onDeletePro
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      const candidate = Array.isArray(parsed) ? parsed[0] : parsed;
-      if (candidate && (candidate.name || Array.isArray(candidate.files))) {
-        onOpenProject?.({
-          id: null,
-          name: candidate.name || file.name.replace(/\.(json|sqlite)$/i, ''),
-          files: Array.isArray(candidate.files) ? candidate.files : [],
-        });
-        setImportNotice('');
+      const isArray = Array.isArray(parsed);
+      const rawList = isArray ? parsed : [parsed];
+      const validList = rawList
+        .filter((item) => item && typeof item === 'object' && (item.name || Array.isArray(item.files)))
+        .slice(0, 50)
+        .map((item, idx) => ({
+          name: String(item.name || (rawList.length === 1 ? file.name.replace(/\.json$/i, '') : `Imported Project ${idx + 1}`)).trim().slice(0, 120),
+          files: Array.isArray(item.files) ? item.files : [],
+          activeFile: typeof item.activeFile === 'string' ? item.activeFile : '',
+        }));
+
+      if (validList.length === 0) {
+        setImportNotice('Selected file does not contain valid workspace JSON.');
         return;
       }
-      setImportNotice('Selected file does not contain valid workspace JSON.');
+
+      if (isArray && validList.length > 1 && typeof onImportProjects === 'function') {
+        const result = await onImportProjects(validList);
+        const skipped = Math.max(0, rawList.length - validList.length);
+        const imported = Number(result?.imported) || 0;
+        const failed = Number(result?.failed) || 0;
+        if (result?.persisted) {
+          setImportNotice(
+            `Imported ${imported} of ${rawList.length} project(s)` +
+              (failed > 0 ? ` (${failed} failed)` : '') +
+              (skipped > 0 ? ` (${skipped} invalid or over 50-project limit skipped)` : '') +
+              '.'
+          );
+          return;
+        }
+        onOpenProject?.({
+          id: null,
+          name: validList[0].name,
+          files: validList[0].files,
+          activeFile: validList[0].activeFile,
+        });
+        setImportNotice(
+          result?.message ||
+            `Opened "${validList[0].name}" (1 of ${rawList.length}). Sign in to save all imported projects.`
+        );
+        return;
+      }
+
+      const candidate = validList[0];
+      onOpenProject?.({
+        id: null,
+        name: candidate.name,
+        files: candidate.files,
+        activeFile: candidate.activeFile,
+      });
+      setImportNotice(
+        isArray && rawList.length > 1
+          ? `Opened "${candidate.name}" (1 of ${rawList.length} projects in backup).`
+          : ''
+      );
     } catch {
       setImportNotice('Could not parse selected file. Exported JSON backups can be imported directly.');
     }
@@ -295,7 +339,7 @@ export default function ProjectsPage({ projects = [], onOpenProject, onDeletePro
             <input
               ref={importInputRef}
               type="file"
-              accept=".json,.sqlite"
+              accept=".json,application/json"
               style={{ display: 'none' }}
               onChange={handleImportFile}
             />
@@ -360,10 +404,10 @@ export default function ProjectsPage({ projects = [], onOpenProject, onDeletePro
 
           <div className="card projects-kpi-card">
             <div className="projects-kpi-top">
-              <span>Local Status</span>
+              <span>Storage Status</span>
             </div>
             <strong className="projects-kpi-status">
-              <span>Synced &amp; Encrypted</span>
+              <span>Saved to {dbLabel}</span>
               <Check size={16} color="#16A34A" strokeWidth={2.5} />
             </strong>
           </div>
@@ -419,9 +463,9 @@ export default function ProjectsPage({ projects = [], onOpenProject, onDeletePro
               <div className="projects-sync-box">
                 <div className="projects-sync-row">
                   <span className="projects-sync-dot" />
-                  <span>Sync Active (IndexedDB)</span>
+                  <span>Stored in {dbLabel}</span>
                 </div>
-                <div className="projects-sync-sub">100% Client-Side Privacy</div>
+                <div className="projects-sync-sub">Pins &amp; Deleted filter stored in browser</div>
               </div>
 
               <button
@@ -431,7 +475,7 @@ export default function ProjectsPage({ projects = [], onOpenProject, onDeletePro
                 onClick={() => handleExportJson(projects, 'json')}
               >
                 <Download size={13} />
-                <span>Download Local Backup (.sqlite)</span>
+                <span>Download Backup (.json)</span>
               </button>
             </section>
 
@@ -858,10 +902,11 @@ export default function ProjectsPage({ projects = [], onOpenProject, onDeletePro
                         <button
                           type="button"
                           className="btn-secondary projects-delete-btn"
+                          title="Moves project to the browser Deleted list. Use Permanent Delete inside Deleted to remove from the database."
                           onClick={() => moveProjectToDeleted(selectedProject.id)}
                         >
                           <Trash2 size={12} />
-                          <span>Delete</span>
+                          <span>Move to Deleted</span>
                         </button>
                       </div>
                     </>

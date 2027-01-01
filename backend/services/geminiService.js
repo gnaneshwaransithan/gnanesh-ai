@@ -185,6 +185,8 @@ async function fetchGeminiWithSingle503Retry(
   return fetch(url, { ...fetchInit, signal: attempt2Signal });
 }
 
+export const DEFAULT_GEMINI_STREAM_TIMEOUT_MS = 60000;
+
 /**
  * Stream chat completion from Google Gemini API (SSE).
  */
@@ -193,6 +195,7 @@ export async function streamGeminiChat({
   messages,
   temperature = 0.2,
   maxTokens = 2048,
+  timeoutMs = DEFAULT_GEMINI_STREAM_TIMEOUT_MS,
   signal,
   onToken,
   retryDelayMs = GEMINI_503_RETRY_DELAY_MS,
@@ -202,6 +205,7 @@ export async function streamGeminiChat({
   const { systemInstruction, contents } = formatMessagesForGemini(messages);
 
   const url = `${GEMINI_API_BASE}/${encodeURIComponent(targetModel)}:streamGenerateContent?alt=sse`;
+  const effectiveTimeoutMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : DEFAULT_GEMINI_STREAM_TIMEOUT_MS;
   const res = await fetchGeminiWithSingle503Retry(
     url,
     {
@@ -220,7 +224,8 @@ export async function streamGeminiChat({
       }),
     },
     signal,
-    retryDelayMs
+    retryDelayMs,
+    effectiveTimeoutMs
   );
 
   if (!res.ok) {
@@ -256,28 +261,38 @@ export async function streamGeminiChat({
 
     const parts = parsed.candidates?.[0]?.content?.parts || [];
     for (const part of parts) {
-      if (part.text) {
+      // Never leak internal reasoning/thinking parts into streamed assistant output
+      if (part && part.thought !== true && part.text) {
         fullContent += part.text;
         onToken?.(part.text);
       }
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
 
-    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-    const events = buffer.split('\n\n');
-    buffer = events.pop() ?? '';
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      const events = buffer.split('\n\n');
+      buffer = events.pop() ?? '';
 
-    for (const rawEvent of events) {
-      processRawEvent(rawEvent);
+      for (const rawEvent of events) {
+        processRawEvent(rawEvent);
+      }
     }
-  }
 
-  if (buffer.trim()) {
-    processRawEvent(buffer);
+    if (buffer.trim()) {
+      processRawEvent(buffer);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    try {
+      reader.releaseLock();
+    } catch {
+      // already released
+    }
   }
 
   return fullContent;

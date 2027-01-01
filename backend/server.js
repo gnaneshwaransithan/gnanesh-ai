@@ -23,7 +23,7 @@ import {
 } from './services/productComparisonService.js';
 import { getHealth } from './controllers/healthController.js';
 import { apiRateLimiter, getEffectiveJwtSecret } from './middleware/auth.js';
-import { isOriginAllowed, requireCsrf } from './middleware/csrf.js';
+import { isOriginAllowed, noStoreApi, requireCsrf } from './middleware/csrf.js';
 import { assertProductionStorageConfigured } from './services/objectStorageService.js';
 
 const app = express();
@@ -80,7 +80,7 @@ app.use((req, res, next) => {
 });
 
 app.get('/health', getHealth);
-app.use('/api', apiRateLimiter, requireCsrf, apiRoutes);
+app.use('/api', noStoreApi, apiRateLimiter, requireCsrf, apiRoutes);
 app.use(errorHandler);
 
 async function startServer() {
@@ -134,20 +134,33 @@ async function startServer() {
   });
 
   let shuttingDown = false;
-  const shutdown = async (signal) => {
+  const shutdown = async (signal, exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[Shutdown] Received ${signal}, closing gracefully...`);
     stopReminderScheduler();
     stopGoogleSheetAutoSync();
     stopPriceTrackerScheduler();
-    await new Promise((resolve) => server.close(() => resolve()));
+    const forceCloseTimer = setTimeout(() => {
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
+      process.exit(1);
+    }, 10000);
+    forceCloseTimer.unref?.();
+    await new Promise((resolve) => {
+      server.close(() => resolve());
+      if (typeof server.closeIdleConnections === 'function') {
+        server.closeIdleConnections();
+      }
+    });
+    clearTimeout(forceCloseTimer);
     await closeDatabase();
-    process.exit(0);
+    process.exit(exitCode);
   };
 
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM', 0));
+  process.on('SIGINT', () => shutdown('SIGINT', 0));
   process.on('unhandledRejection', (reason) => {
     console.error('[UnhandledRejection]', {
       name: reason?.name || 'Error',
@@ -161,7 +174,7 @@ async function startServer() {
       code: err?.code || null,
       message: String(err?.message || 'Unknown exception').slice(0, 300),
     });
-    shutdown('uncaughtException');
+    shutdown('uncaughtException', 1);
   });
 }
 

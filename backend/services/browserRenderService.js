@@ -17,6 +17,31 @@ const DEFAULT_CHROME_PATHS = [
 const RENDER_TIMEOUT_MS = 8500;
 const SETTLE_WAIT_MS = 900;
 const MAX_RENDERED_HTML_BYTES = 2 * 1024 * 1024; // 2 MB
+const DEFAULT_MAX_CONCURRENT_BROWSERS = 1;
+const HARD_MAX_CONCURRENT_BROWSERS = 2;
+
+let activeBrowserRenders = 0;
+
+export function resolveMaxConcurrentBrowsers(env = process.env) {
+  const parsed = Number.parseInt(String(env?.MAX_CONCURRENT_BROWSERS ?? ''), 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return DEFAULT_MAX_CONCURRENT_BROWSERS;
+  return Math.min(HARD_MAX_CONCURRENT_BROWSERS, parsed);
+}
+
+export function getActiveBrowserRenderCount() {
+  return activeBrowserRenders;
+}
+
+export function tryAcquireBrowserSlot(limit = DEFAULT_MAX_CONCURRENT_BROWSERS) {
+  const safeLimit = Math.max(1, Math.min(HARD_MAX_CONCURRENT_BROWSERS, Number(limit) || 1));
+  if (activeBrowserRenders >= safeLimit) return false;
+  activeBrowserRenders += 1;
+  return true;
+}
+
+export function releaseBrowserSlot() {
+  if (activeBrowserRenders > 0) activeBrowserRenders -= 1;
+}
 
 export function findChromeExecutable() {
   for (const p of DEFAULT_CHROME_PATHS) {
@@ -94,18 +119,29 @@ export async function renderPageHtmlWithBrowser(rawUrl, signal, options = {}) {
     return { available: false, html: null, reason: 'Headless Chrome binary not available.' };
   }
 
+  if (signal?.aborted) {
+    return { available: true, html: null, timedOut: false, reason: 'Request aborted.' };
+  }
   const validateFn = options.validateUrlImpl || validateAndResolveUrl;
   const { parsed } = await validateFn(rawUrl);
 
-  const timeoutMs = Number(options.timeoutMs) || RENDER_TIMEOUT_MS;
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gnanesh-js-render-'));
-  const port = await allocateFreeLoopbackPort();
+  const maxConcurrent = resolveMaxConcurrentBrowsers(env);
+  if (!tryAcquireBrowserSlot(maxConcurrent)) {
+    return {
+      available: false,
+      html: null,
+      concurrencyLimited: true,
+      reason: `Headless browser concurrency limit reached (${maxConcurrent} active).`,
+    };
+  }
 
+  const timeoutMs = Number(options.timeoutMs) || RENDER_TIMEOUT_MS;
+  let userDataDir = null;
   let chrome = null;
   let ws = null;
   let timedOut = false;
 
-  const cleanup = () => {
+  const onAbort = () => {
     try {
       ws?.close();
     } catch {
@@ -116,16 +152,31 @@ export async function renderPageHtmlWithBrowser(rawUrl, signal, options = {}) {
     } catch {
       // ignore
     }
-    setTimeout(() => {
-      try {
-        fs.rmSync(userDataDir, { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
-    }, 250);
+  };
+  if (signal) {
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  const cleanup = () => {
+    if (signal) {
+      signal.removeEventListener('abort', onAbort);
+    }
+    onAbort();
+    if (userDataDir) {
+      setTimeout(() => {
+        try {
+          fs.rmSync(userDataDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }, 250);
+    }
   };
 
   try {
+    userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gnanesh-js-render-'));
+    const port = await allocateFreeLoopbackPort();
+    if (signal?.aborted) throw new Error('Request aborted.');
     chrome = spawn(
       chromePath,
       [
@@ -228,6 +279,21 @@ export async function renderPageHtmlWithBrowser(rawUrl, signal, options = {}) {
       const reqUrl = msg.params?.request?.url;
       if (!requestId) return;
 
+      if (signal?.aborted) {
+        try {
+          ws.send(
+            JSON.stringify({
+              id: msgSeq++,
+              method: 'Fetch.failRequest',
+              params: { requestId, errorReason: 'Aborted' },
+            })
+          );
+        } catch {
+          // socket closing
+        }
+        return;
+      }
+
       const check = await evaluateBrowserRequestSafety(reqUrl, validateFn);
       try {
         if (check.allowed) {
@@ -276,5 +342,6 @@ export async function renderPageHtmlWithBrowser(rawUrl, signal, options = {}) {
     };
   } finally {
     cleanup();
+    releaseBrowserSlot();
   }
 }

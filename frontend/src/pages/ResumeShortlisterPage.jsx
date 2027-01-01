@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../services/api.js';
+import { fetchWithTimeout } from '../utils/fetchWithTimeout.js';
 
 function getScoreTone(score) {
   const n = Number(score) || 0;
@@ -146,6 +147,17 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
   // Modals
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
 
+  useEffect(() => {
+    if (!deleteTarget && !uploadModalOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key !== 'Escape') return;
+      if (deleteTarget && !deletingCandidate) setDeleteTarget(null);
+      else if (uploadModalOpen && !uploading) setUploadModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [deleteTarget, deletingCandidate, uploadModalOpen, uploading]);
+
   // Upload / Job creation state
   const [uploadJobMode, setUploadJobMode] = useState('existing');
   const [uploadJobId, setUploadJobId] = useState('');
@@ -244,7 +256,7 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
     setError('');
     try {
       const url = api.shortlister.getExportExcelUrl(params);
-      const res = await fetch(url, { credentials: 'include' });
+      const res = await fetchWithTimeout(url, { credentials: 'include' }, 60000);
       if (!res.ok) {
         const contentType = res.headers.get('content-type') || '';
         if (contentType.includes('application/json')) {
@@ -520,9 +532,11 @@ export default function ResumeShortlisterPage({ user, onOpenAdminPanel, onOpenCa
     setPdfBusyId(candidateId);
     setError('');
     try {
-      const res = await fetch(api.shortlister.getPdfUrl(candidateId), {
-        credentials: 'include',
-      });
+      const res = await fetchWithTimeout(
+        api.shortlister.getPdfUrl(candidateId),
+        { credentials: 'include' },
+        60000
+      );
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body?.error || `Could not open PDF (HTTP ${res.status}).`);

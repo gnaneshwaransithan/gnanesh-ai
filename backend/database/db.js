@@ -145,32 +145,42 @@ function ensureSqliteInstance() {
   return sqliteInstance;
 }
 
+function ensurePgPool() {
+  if (!usePostgres) return null;
+  if (!pgPool) {
+    pgPool = new Pool({
+      connectionString: DATABASE_URL,
+      ssl: resolvePgSslConfig(),
+      max: 10,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 10000,
+      statement_timeout: 30000,
+    });
+    pgPool.on('error', (err) => {
+      console.error('[PG Pool Error] Idle client error:', err?.message || err);
+    });
+  }
+  return pgPool;
+}
+
 if (usePostgres) {
-  pgPool = new Pool({
-    connectionString: DATABASE_URL,
-    ssl: resolvePgSslConfig(),
-    max: 10,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 10000,
-  });
-  pgPool.on('error', (err) => {
-    console.error('[PG Pool Error] Idle client error:', err?.message || err);
-  });
+  ensurePgPool();
 }
 
 function makeExecutor(client) {
   if (usePostgres) {
+    const getClient = () => client || ensurePgPool();
     return {
       async query(sql, params = []) {
-        const res = await client.query(toPgSql(sql), params);
+        const res = await getClient().query(toPgSql(sql), params);
         return res.rows;
       },
       async queryOne(sql, params = []) {
-        const res = await client.query(toPgSql(sql), params);
+        const res = await getClient().query(toPgSql(sql), params);
         return res.rows[0] || null;
       },
       async execute(sql, params = []) {
-        const res = await client.query(toPgSql(sql), params);
+        const res = await getClient().query(toPgSql(sql), params);
         return { changes: res.rowCount ?? 0 };
       },
     };
@@ -190,21 +200,23 @@ function makeExecutor(client) {
   };
 }
 
-const rootExecutor = makeExecutor(usePostgres ? pgPool : null);
+const rootExecutor = makeExecutor(null);
 
 export const db = {
   isPostgres: usePostgres,
   get sqlite() {
     return ensureSqliteInstance();
   },
-  pgPool,
+  get pgPool() {
+    return ensurePgPool();
+  },
   query: rootExecutor.query,
   queryOne: rootExecutor.queryOne,
   execute: rootExecutor.execute,
 
   async transaction(fn) {
     if (usePostgres) {
-      const client = await pgPool.connect();
+      const client = await ensurePgPool().connect();
       try {
         await client.query('BEGIN');
         const tx = makeExecutor(client);
@@ -265,12 +277,18 @@ let initPromise = null;
 const PG_INIT_ADVISORY_LOCK_KEY = 98421077;
 
 export async function closeDatabase() {
-  if (pgPool) {
-    await pgPool.end().catch(() => {});
+  const poolToClose = pgPool;
+  const sqliteToClose = sqliteInstance;
+  pgPool = null;
+  sqliteInstance = null;
+  initialized = false;
+  initPromise = null;
+  if (poolToClose) {
+    await poolToClose.end().catch(() => {});
   }
-  if (sqliteInstance) {
+  if (sqliteToClose) {
     try {
-      sqliteInstance.close();
+      sqliteToClose.close();
     } catch {
       // ignore close error
     }
@@ -284,14 +302,14 @@ export async function initDatabase() {
   initPromise = (async () => {
     let lockClient = null;
     try {
-      if (usePostgres && pgPool) {
+      if (usePostgres) {
         const dbTarget = getDatabaseTargetCategory();
         if (dbTarget === 'neon-pooled') {
           console.warn(
             '[Database] WARNING: Neon pooled endpoint detected (-pooler). Use Neon direct connection URL for session-level pg_advisory_lock compatibility.'
           );
         }
-        lockClient = await pgPool.connect();
+        lockClient = await ensurePgPool().connect();
         await lockClient.query('SELECT pg_advisory_lock($1)', [PG_INIT_ADVISORY_LOCK_KEY]);
       }
       await runInitDatabaseSteps();
@@ -548,6 +566,8 @@ async function runInitDatabaseSteps() {
   await runMigration015RevokedJwtTokens(db);
   await runMigration016FileBlobs(db);
   await runMigration017NotesFileManager(db);
+  await runMigration018SecurityAuditor(db);
+  await runMigration020PhoenixImageQuota(db);
 
   const now = new Date().toISOString();
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
@@ -1396,6 +1416,7 @@ export async function runMigration014ReconcileStatusAndIndexes(executor = db) {
   );
 
   // Add unique functional/partial indexes only when existing data has zero duplicates
+  const skippedIndexes = [];
   const lowerEmailDupes = await executor.query(
     `SELECT LOWER(email) AS le, COUNT(*) AS cnt FROM users GROUP BY LOWER(email) HAVING COUNT(*) > 1`
   );
@@ -1403,6 +1424,9 @@ export async function runMigration014ReconcileStatusAndIndexes(executor = db) {
     await executor.execute(
       'CREATE UNIQUE INDEX IF NOT EXISTS uq_users_lower_email ON users (LOWER(email))'
     );
+  } else {
+    skippedIndexes.push({ index: 'uq_users_lower_email', duplicateGroups: lowerEmailDupes.length });
+    console.warn(`[Migration 014] Skipped uq_users_lower_email due to ${lowerEmailDupes.length} duplicate group(s).`);
   }
 
   const googleSubDupes = await executor.query(
@@ -1414,6 +1438,9 @@ export async function runMigration014ReconcileStatusAndIndexes(executor = db) {
        ON users(google_sub)
        WHERE google_sub IS NOT NULL AND google_sub != ''`
     );
+  } else {
+    skippedIndexes.push({ index: 'uq_users_google_sub', duplicateGroups: googleSubDupes.length });
+    console.warn(`[Migration 014] Skipped uq_users_google_sub due to ${googleSubDupes.length} duplicate group(s).`);
   }
 
   const trackedDupes = await executor.query(
@@ -1423,6 +1450,9 @@ export async function runMigration014ReconcileStatusAndIndexes(executor = db) {
     await executor.execute(
       'CREATE UNIQUE INDEX IF NOT EXISTS uq_tracked_products_user_key ON tracked_products(user_id, product_key)'
     );
+  } else {
+    skippedIndexes.push({ index: 'uq_tracked_products_user_key', duplicateGroups: trackedDupes.length });
+    console.warn(`[Migration 014] Skipped uq_tracked_products_user_key due to ${trackedDupes.length} duplicate group(s).`);
   }
 
   await executor.execute(
@@ -1432,7 +1462,7 @@ export async function runMigration014ReconcileStatusAndIndexes(executor = db) {
     ['014_reconcile_status_and_indexes', now]
   );
 
-  return { applied: true, alreadyApplied: false };
+  return { applied: true, alreadyApplied: false, skippedIndexes };
 }
 
 export async function runMigration015RevokedJwtTokens(executor = db) {
@@ -1578,6 +1608,133 @@ export async function runMigration017NotesFileManager(executor = db) {
      VALUES (?, ?)
      ON CONFLICT (version) DO NOTHING`,
     ['017_notes_file_manager', new Date().toISOString()]
+  );
+
+  return { applied: true, alreadyApplied: false };
+}
+
+export async function runMigration018SecurityAuditor(executor = db) {
+  const existing = await executor.queryOne(
+    'SELECT version FROM schema_migrations WHERE version = ?',
+    ['018_security_auditor']
+  );
+  if (existing) {
+    return { applied: false, alreadyApplied: true };
+  }
+
+  await executor.execute(
+    `CREATE TABLE IF NOT EXISTS security_scans (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      target_url TEXT NOT NULL,
+      final_url TEXT,
+      hostname TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'completed',
+      security_score INTEGER,
+      risk_level TEXT NOT NULL DEFAULT 'unknown',
+      critical_count INTEGER NOT NULL DEFAULT 0,
+      high_count INTEGER NOT NULL DEFAULT 0,
+      medium_count INTEGER NOT NULL DEFAULT 0,
+      low_count INTEGER NOT NULL DEFAULT 0,
+      passed_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      inconclusive_count INTEGER NOT NULL DEFAULT 0,
+      not_checked_count INTEGER NOT NULL DEFAULT 0,
+      wordpress_detected INTEGER NOT NULL DEFAULT 0,
+      http_status INTEGER,
+      response_time_ms INTEGER,
+      redirect_count INTEGER NOT NULL DEFAULT 0,
+      dkim_selector TEXT,
+      scoring_json TEXT NOT NULL DEFAULT '{}',
+      checks_json TEXT NOT NULL DEFAULT '{}',
+      ai_summary_json TEXT,
+      limitations_json TEXT NOT NULL DEFAULT '[]',
+      error_message TEXT,
+      created_at TEXT NOT NULL
+    )`
+  );
+  await executor.execute(
+    `CREATE INDEX IF NOT EXISTS idx_security_scans_user_created
+     ON security_scans(user_id, created_at DESC)`
+  );
+  await executor.execute(
+    `CREATE INDEX IF NOT EXISTS idx_security_scans_user_host
+     ON security_scans(user_id, hostname, created_at DESC)`
+  );
+
+  await executor.execute(
+    `CREATE TABLE IF NOT EXISTS security_findings (
+      id TEXT PRIMARY KEY,
+      scan_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      category TEXT NOT NULL,
+      check_key TEXT NOT NULL,
+      title TEXT NOT NULL,
+      severity TEXT NOT NULL,
+      status TEXT NOT NULL,
+      evidence TEXT NOT NULL DEFAULT '',
+      explanation TEXT NOT NULL DEFAULT '',
+      recommendation TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (scan_id) REFERENCES security_scans(id) ON DELETE CASCADE
+    )`
+  );
+  await executor.execute(
+    `CREATE INDEX IF NOT EXISTS idx_security_findings_scan
+     ON security_findings(scan_id, user_id)`
+  );
+  await executor.execute(
+    `CREATE INDEX IF NOT EXISTS idx_security_findings_user_sev
+     ON security_findings(user_id, severity)`
+  );
+
+  await executor.execute(
+    `INSERT INTO schema_migrations (version, applied_at)
+     VALUES (?, ?)
+     ON CONFLICT (version) DO NOTHING`,
+    ['018_security_auditor', new Date().toISOString()]
+  );
+
+  return { applied: true, alreadyApplied: false };
+}
+
+export async function runMigration020PhoenixImageQuota(executor = db) {
+  const existing = await executor.queryOne(
+    'SELECT version FROM schema_migrations WHERE version = ?',
+    ['020_phoenix_image_quota']
+  );
+  if (existing) {
+    return { applied: false, alreadyApplied: true };
+  }
+
+  await executor.execute(
+    `CREATE TABLE IF NOT EXISTS phoenix_image_quota_reservations (
+      id TEXT PRIMARY KEY,
+      utc_day TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      model TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'reserved',
+      error_code TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT,
+      refunded_at TEXT
+    )`
+  );
+  await executor.execute(
+    `CREATE INDEX IF NOT EXISTS idx_phoenix_quota_day_status
+     ON phoenix_image_quota_reservations(utc_day, status)`
+  );
+  await executor.execute(
+    `CREATE INDEX IF NOT EXISTS idx_phoenix_quota_user_day_status
+     ON phoenix_image_quota_reservations(user_id, utc_day, status)`
+  );
+
+  await executor.execute(
+    `INSERT INTO schema_migrations (version, applied_at)
+     VALUES (?, ?)
+     ON CONFLICT (version) DO NOTHING`,
+    ['020_phoenix_image_quota', new Date().toISOString()]
   );
 
   return { applied: true, alreadyApplied: false };

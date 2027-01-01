@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../services/api.js';
+import { computeUniformUpscaleSize } from '../utils/imageScaleUtils.js';
 
 const ALLOWED_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
 const MAX_REF_BYTES = 4 * 1024 * 1024;
@@ -41,12 +42,17 @@ const STYLE_PRESETS = [
   'Cinematic',
 ];
 
+const PHOENIX_MODEL_ID = '@cf/leonardo/phoenix-1.0';
+const FLUX_MODEL_ID = '@cf/black-forest-labs/flux-1-schnell';
+const DEFAULT_NEGATIVE_PROMPT =
+  'duplicate faces, extra limbs, malformed hands, distorted anatomy, blurry details, unwanted text, watermark, signature';
+
 const ASPECT_RATIOS = [
   { id: '1:1', label: 'Square', sub: '(1024x1024)', w: 18, h: 18, targetWidth: 1024, targetHeight: 1024 },
   { id: '16:9', label: 'Landscape', sub: '(1280x720)', w: 22, h: 13, targetWidth: 1280, targetHeight: 720 },
   { id: '3:4', label: 'Portrait', sub: '(768x1024)', w: 14, h: 19, targetWidth: 768, targetHeight: 1024 },
   { id: '9:16', label: 'Mobile Story', sub: '(576x1024)', w: 12, h: 21, targetWidth: 576, targetHeight: 1024 },
-  { id: '4:5', label: 'Social', sub: '(820x1025)', w: 15, h: 19, targetWidth: 820, targetHeight: 1025 },
+  { id: '4:5', label: 'Social', sub: '(832x1024)', w: 15, h: 19, targetWidth: 832, targetHeight: 1024 },
 ];
 
 async function cropImageToDimensions(dataUrl, targetWidth, targetHeight) {
@@ -88,12 +94,44 @@ async function cropImageToDimensions(dataUrl, targetWidth, targetHeight) {
   return canvas.toDataURL('image/png');
 }
 
+async function ensureMatchingAspect(dataUrl, targetWidth, targetHeight) {
+  if (!dataUrl) return dataUrl;
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  await new Promise((resolve, reject) => {
+    img.onload = resolve;
+    img.onerror = reject;
+    img.src = dataUrl;
+  });
+  const srcW = img.naturalWidth || img.width;
+  const srcH = img.naturalHeight || img.height;
+  const targetRatio = targetWidth / targetHeight;
+  const srcRatio = srcW / srcH;
+  // Skip unnecessary cropping when Phoenix natively returns the requested dimensions/ratio
+  if (Math.abs(srcRatio - targetRatio) <= 0.03) {
+    return dataUrl;
+  }
+  return cropImageToDimensions(dataUrl, targetWidth, targetHeight);
+}
+
 const AVAILABLE_MODELS = [
   {
-    id: '@cf/black-forest-labs/flux-1-schnell',
-    label: '@cf/black-forest-labs/flux-1-schnell',
-    badge: 'Fast • 1.2s',
-    desc: 'Active Cloudflare Workers AI model for rapid, high-detail text-to-image generation.',
+    id: PHOENIX_MODEL_ID,
+    label: 'Leonardo Phoenix 1.0',
+    shortLabel: 'Phoenix 1.0',
+    badge: 'Phoenix • Steps 1–50',
+    desc: 'High prompt adherence with native aspect ratios, negative prompt, seed, guidance (2–10), and steps (1–50). Text-to-image only.',
+    capabilities: ['Negative Prompt', 'Seed', 'Guidance 2–10', 'Steps 1–50', 'Aspect Ratios'],
+    active: true,
+  },
+  {
+    id: FLUX_MODEL_ID,
+    label: 'FLUX.1-schnell',
+    shortLabel: 'FLUX.1-schnell',
+    badge: 'FLUX • Steps 1–8',
+    desc: 'Fast text-to-image generation with steps (1–8). Does not support negative prompt, seed, guidance, custom aspect ratios, or reference images.',
+    capabilities: ['Fast Text-to-Image', 'Steps 1–8'],
+    unsupported: ['Negative Prompt', 'Seed', 'Guidance', 'Custom Aspect Ratios', 'Reference Images'],
     active: true,
   },
 ];
@@ -122,12 +160,17 @@ export default function ImageStudioPage() {
   const [useAsPoseStyleRef, setUseAsPoseStyleRef] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
 
-  // Advanced Settings
+  // Advanced Settings (model-specific defaults preserved independently when switching models)
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [negativePrompt, setNegativePrompt] = useState('');
+  const [negativePrompt, setNegativePrompt] = useState(DEFAULT_NEGATIVE_PROMPT);
   const [seed, setSeed] = useState('');
-  const [steps, setSteps] = useState(28);
-  const [guidanceScale, setGuidanceScale] = useState(7.5);
+  const [guidance, setGuidance] = useState(5);
+  const [numSteps, setNumSteps] = useState(20);
+  const [fluxSteps, setFluxSteps] = useState(4);
+
+  const selectedModelMeta =
+    AVAILABLE_MODELS.find((m) => m.id === selectedModelId) || AVAILABLE_MODELS[0];
+  const isFluxSelected = selectedModelId === FLUX_MODEL_ID;
 
   // Generation & Tabs state
   const [loading, setLoading] = useState(false);
@@ -143,6 +186,12 @@ export default function ImageStudioPage() {
   const [activeTab, setActiveTab] = useState('canvas'); // 'canvas' | 'variations' | 'inpaint' | 'gallery' | 'history'
   const [copiedPrompt, setCopiedPrompt] = useState(false);
 
+  // Model Usage Monitor state (non-blocking application telemetry only)
+  const [usageData, setUsageData] = useState(null);
+  const [usageLoading, setUsageLoading] = useState(false);
+  const [usageError, setUsageError] = useState('');
+  const [usageLastRefreshed, setUsageLastRefreshed] = useState(null);
+
   // Inpainting & Edit canvas state
   const editCanvasRef = useRef(null);
   const [brushSize, setBrushSize] = useState(20);
@@ -153,6 +202,67 @@ export default function ImageStudioPage() {
   const [editStrokes, setEditStrokes] = useState([]);
 
   const fileInputRef = useRef(null);
+  const generationAbortRef = useRef(null);
+  const usageAbortRef = useRef(null);
+  const usageReqIdRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const isMountedRef = useRef(true);
+
+  const fetchUsage = async (modelId = selectedModelId) => {
+    usageAbortRef.current?.abort();
+    const ac = new AbortController();
+    usageAbortRef.current = ac;
+    const reqId = ++usageReqIdRef.current;
+
+    if (isMountedRef.current) {
+      setUsageLoading(true);
+      setUsageError('');
+    }
+
+    try {
+      const res = await api.getImageUsage(ac.signal, modelId);
+      if (!isMountedRef.current || reqId !== usageReqIdRef.current || ac.signal.aborted) return;
+      setUsageData(res?.usage || null);
+      setUsageLastRefreshed(new Date());
+      setUsageError('');
+    } catch (err) {
+      if (
+        ac.signal.aborted ||
+        err?.name === 'AbortError' ||
+        err?.code === 'REQUEST_CANCELLED' ||
+        !isMountedRef.current ||
+        reqId !== usageReqIdRef.current
+      ) {
+        return;
+      }
+      setUsageError(err?.message || 'Unable to load usage telemetry.');
+    } finally {
+      if (usageAbortRef.current === ac) usageAbortRef.current = null;
+      if (isMountedRef.current && reqId === usageReqIdRef.current) {
+        setUsageLoading(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      generationAbortRef.current?.abort();
+      generationAbortRef.current = null;
+      usageAbortRef.current?.abort();
+      usageAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    void fetchUsage(selectedModelId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedModelId]);
+
+  const handleCancelGeneration = () => {
+    generationAbortRef.current?.abort();
+  };
 
   useEffect(() => {
     try {
@@ -194,6 +304,12 @@ export default function ImageStudioPage() {
     img.src = sourceUrl;
   }, [activeTab, generated, referencePreview, brightness, contrast, editStrokes]);
 
+  useEffect(() => {
+    return () => {
+      if (referencePreview) URL.revokeObjectURL(referencePreview);
+    };
+  }, [referencePreview]);
+
   const applyStylePreset = (preset) => {
     setSelectedStyle((prev) => (prev === preset ? '' : preset));
     setPrompt((prev) => {
@@ -222,6 +338,12 @@ export default function ImageStudioPage() {
 
   const processReferenceFile = (file) => {
     if (!file) return;
+    if (isFluxSelected) {
+      setError(
+        `Reference images are not supported by FLUX.1-schnell (${FLUX_MODEL_ID}). Switch to Leonardo Phoenix 1.0 or remove the reference image.`
+      );
+      return;
+    }
     if (!ALLOWED_MIMES.has(file.type)) {
       setError('Reference image must be PNG, JPEG, or WebP.');
       return;
@@ -249,79 +371,139 @@ export default function ImageStudioPage() {
     setReferencePreview('');
   };
 
-  const buildComposedPrompt = (basePrompt) => {
-    const parts = [basePrompt.trim()];
-    if (aspectRatio !== '1:1') {
-      parts.push(`aspect ratio ${aspectRatio}`);
+  const validateClientSettings = (targetModelId = selectedModelId) => {
+    if (targetModelId === FLUX_MODEL_ID) {
+      const s = Number(fluxSteps);
+      if (!Number.isInteger(s) || s < 1 || s > 8) {
+        return 'Steps for FLUX.1-schnell must be an integer between 1 and 8.';
+      }
+      return '';
     }
-    if (referenceFile) {
-      parts.push(
-        useAsPoseStyleRef
-          ? `inspired by reference pose and style (${imageStrength}% influence)`
-          : `closely following uploaded reference composition (${imageStrength}% strength)`
-      );
+    const cleanSeed = String(seed || '').trim();
+    if (cleanSeed !== '' && (!/^\d+$/.test(cleanSeed) || Number(cleanSeed) < 0 || Number(cleanSeed) > 2147483647)) {
+      return 'Seed must be a non-negative integer (0–2147483647).';
     }
-    if (negativePrompt.trim()) {
-      parts.push(`avoid: ${negativePrompt.trim()}`);
+    const g = Number(guidance);
+    if (!Number.isFinite(g) || g < 2 || g > 10) {
+      return 'Guidance must be between 2 and 10.';
     }
-    if (seed.trim()) {
-      parts.push(`seed ${seed.trim()}`);
+    const s = Number(numSteps);
+    if (!Number.isInteger(s) || s < 1 || s > 50) {
+      return 'Steps (num_steps) must be an integer between 1 and 50.';
     }
-    return parts.join(', ');
+    return '';
   };
 
   const runGeneration = async (customPromptOverride = '') => {
+    if (loading || variationsLoading || inFlightRef.current) return null;
+    // Capture selected model at start so switching the dropdown mid-run never interrupts or mislabels it
+    const activeModelId = selectedModelId;
+    const activeIsFlux = activeModelId === FLUX_MODEL_ID;
+    const activeModelLabel = activeIsFlux ? 'FLUX.1-schnell' : 'Leonardo Phoenix 1.0';
     const base = (customPromptOverride || prompt).trim();
     if (!base) {
       setError('Please enter a prompt to generate an image.');
       return null;
     }
+    if (referenceFile) {
+      setError(
+        `Reference images are not supported by ${activeModelLabel} (${activeModelId}) in Image Studio. Remove the reference image to generate.`
+      );
+      return null;
+    }
+    const settingsErr = validateClientSettings(activeModelId);
+    if (settingsErr) {
+      setError(settingsErr);
+      return null;
+    }
 
-    const finalPrompt = buildComposedPrompt(base);
+    const ratioSpec = ASPECT_RATIOS.find((r) => r.id === aspectRatio) || ASPECT_RATIOS[0];
+    const requestParams = activeIsFlux
+      ? {
+          prompt: base,
+          steps: fluxSteps,
+          stylePreset: selectedStyle,
+          model: FLUX_MODEL_ID,
+        }
+      : {
+          prompt: base,
+          negativePrompt,
+          seed,
+          guidance,
+          numSteps,
+          width: ratioSpec.targetWidth,
+          height: ratioSpec.targetHeight,
+          aspectRatio: ratioSpec.id,
+          stylePreset: selectedStyle,
+          model: PHOENIX_MODEL_ID,
+        };
+
+    const ac = new AbortController();
+    generationAbortRef.current = ac;
+    inFlightRef.current = true;
     setError('');
     setLoading(true);
     setActiveTab('canvas');
-    setStatusMessage('Generating image with @cf/black-forest-labs/flux-1-schnell...');
+    setStatusMessage(`Generating image with ${activeModelLabel} (${activeModelId})...`);
     const startedAt = performance.now();
 
     try {
       const data = await api.generateImage({
-        prompt: finalPrompt,
-        referenceFile: null,
+        ...requestParams,
+        signal: ac.signal,
       });
-      const ratioSpec = ASPECT_RATIOS.find((r) => r.id === aspectRatio) || ASPECT_RATIOS[0];
-      const sizedDataUrl = await cropImageToDimensions(
-        data.image?.dataUrl,
-        ratioSpec.targetWidth,
-        ratioSpec.targetHeight
-      );
-      const elapsed = Math.max(100, Math.round(performance.now() - startedAt));
+      if (!isMountedRef.current) return null;
+      const actualModel = data.image?.model || activeModelId;
+      let sizedDataUrl = data.image?.dataUrl;
+      let dimensionsLabel;
+      if (actualModel === FLUX_MODEL_ID) {
+        dimensionsLabel = 'Default (FLUX)';
+      } else {
+        const returnedW = Number(data.image?.settings?.width) || ratioSpec.targetWidth;
+        const returnedH = Number(data.image?.settings?.height) || ratioSpec.targetHeight;
+        sizedDataUrl = await ensureMatchingAspect(data.image?.dataUrl, returnedW, returnedH);
+        dimensionsLabel = `${returnedW} × ${returnedH}`;
+      }
+      if (!isMountedRef.current) return null;
+      const elapsed = data.image?.durationMs || Math.max(100, Math.round(performance.now() - startedAt));
       setGenerationMs(elapsed);
       const item = {
         ...data.image,
+        model: actualModel,
         dataUrl: sizedDataUrl,
-        mimeType:
-          ratioSpec.targetWidth === 1024 && ratioSpec.targetHeight === 1024
-            ? data.image?.mimeType
-            : 'image/png',
+        mimeType: data.image?.mimeType || 'image/png',
         id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         elapsedSec: (elapsed / 1000).toFixed(1),
-        aspectRatio,
-        dimensionsLabel: `${ratioSpec.targetWidth} × ${ratioSpec.targetHeight}`,
-        steps,
-        guidanceScale,
+        aspectRatio: actualModel === FLUX_MODEL_ID ? 'default' : ratioSpec.id,
+        dimensionsLabel,
+        ...(actualModel === FLUX_MODEL_ID
+          ? { steps: data.image?.settings?.steps ?? fluxSteps }
+          : { numSteps, guidance }),
       };
       setGenerated(item);
       setRecentCreations((prev) => [item, ...prev].slice(0, 20));
-      setStatusMessage('Image generated successfully.');
+      setStatusMessage(
+        `Image generated successfully with ${actualModel === FLUX_MODEL_ID ? 'FLUX.1-schnell' : 'Leonardo Phoenix 1.0'}.`
+      );
       return item;
     } catch (err) {
+      if (!isMountedRef.current) return null;
+      if (err?.name === 'AbortError' || err?.code === 'REQUEST_CANCELLED' || ac.signal.aborted) {
+        setStatusMessage('Generation cancelled.');
+        setError('');
+        return null;
+      }
       setError(err.message || 'Image generation failed.');
       setStatusMessage('');
       return null;
     } finally {
-      setLoading(false);
+      if (generationAbortRef.current === ac) generationAbortRef.current = null;
+      inFlightRef.current = false;
+      if (isMountedRef.current) {
+        setLoading(false);
+        void fetchUsage(selectedModelId);
+      }
     }
   };
 
@@ -331,58 +513,136 @@ export default function ImageStudioPage() {
   };
 
   const handleGenerateVariations = async () => {
+    if (loading || variationsLoading || inFlightRef.current) return;
+    // Capture selected model at batch start so all variations use the same model and dropdown switches do not interrupt
+    const activeModelId = selectedModelId;
+    const activeIsFlux = activeModelId === FLUX_MODEL_ID;
+    const activeModelLabel = activeIsFlux ? 'FLUX.1-schnell' : 'Leonardo Phoenix 1.0';
     const base = (generated?.prompt || prompt).trim();
     if (!base) {
       setError('Enter a prompt or generate an image first to create variations.');
       return;
     }
+    if (referenceFile) {
+      setError(
+        `Reference images are not supported by ${activeModelLabel} (${activeModelId}) in Image Studio. Remove the reference image to generate variations.`
+      );
+      return;
+    }
+    const settingsErr = validateClientSettings(activeModelId);
+    if (settingsErr) {
+      setError(settingsErr);
+      return;
+    }
+
+    const variationAngles = [
+      'subtle dramatic lighting shift',
+      'richer harmonious color grading',
+      'slightly wider framing composition',
+      'refined studio detail clarity',
+    ];
+
+    const ac = new AbortController();
+    generationAbortRef.current = ac;
+    inFlightRef.current = true;
     setError('');
     setVariationsLoading(true);
     setActiveTab('variations');
-    const variationAngles = [
-      'cinematic lighting variation',
-      'vivid color palette variation',
-      'wide-angle perspective variation',
-      'minimal studio detail variation',
-    ];
+    setStatusMessage(`Generating variations with ${activeModelLabel} (${activeModelId})...`);
     const results = [];
     try {
       const ratioSpec = ASPECT_RATIOS.find((r) => r.id === aspectRatio) || ASPECT_RATIOS[0];
       for (const angle of variationAngles) {
-        const data = await api.generateImage({
-          prompt: `${buildComposedPrompt(base)}, ${angle}`,
-          referenceFile: null,
-        });
-        const sizedDataUrl = await cropImageToDimensions(
-          data.image?.dataUrl,
-          ratioSpec.targetWidth,
-          ratioSpec.targetHeight
-        );
+        if (ac.signal.aborted || !isMountedRef.current) break;
+        const varPayload = activeIsFlux
+          ? {
+              prompt: `${base}, ${angle}`,
+              steps: fluxSteps,
+              stylePreset: selectedStyle,
+              model: FLUX_MODEL_ID,
+              signal: ac.signal,
+            }
+          : {
+              prompt: `${base}, ${angle}`,
+              negativePrompt,
+              seed,
+              guidance,
+              numSteps,
+              width: ratioSpec.targetWidth,
+              height: ratioSpec.targetHeight,
+              aspectRatio: ratioSpec.id,
+              stylePreset: selectedStyle,
+              model: PHOENIX_MODEL_ID,
+              signal: ac.signal,
+            };
+        const data = await api.generateImage(varPayload);
+        if (!isMountedRef.current) break;
+        const actualModel = data.image?.model || activeModelId;
+        let sizedDataUrl = data.image?.dataUrl;
+        let dimensionsLabel;
+        if (actualModel === FLUX_MODEL_ID) {
+          dimensionsLabel = 'Default (FLUX)';
+        } else {
+          const returnedW = Number(data.image?.settings?.width) || ratioSpec.targetWidth;
+          const returnedH = Number(data.image?.settings?.height) || ratioSpec.targetHeight;
+          sizedDataUrl = await ensureMatchingAspect(data.image?.dataUrl, returnedW, returnedH);
+          dimensionsLabel = `${returnedW} × ${returnedH}`;
+        }
+        if (!isMountedRef.current) break;
         const item = {
           ...data.image,
+          model: actualModel,
           dataUrl: sizedDataUrl,
-          mimeType:
-            ratioSpec.targetWidth === 1024 && ratioSpec.targetHeight === 1024
-              ? data.image?.mimeType
-              : 'image/png',
+          mimeType: data.image?.mimeType || 'image/png',
           id: `var-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          elapsedSec: '1.2',
-          aspectRatio,
-          dimensionsLabel: `${ratioSpec.targetWidth} × ${ratioSpec.targetHeight}`,
+          elapsedSec: ((data.image?.durationMs || 1000) / 1000).toFixed(1),
+          aspectRatio: actualModel === FLUX_MODEL_ID ? 'default' : ratioSpec.id,
+          dimensionsLabel,
+          ...(actualModel === FLUX_MODEL_ID
+            ? { steps: data.image?.settings?.steps ?? fluxSteps }
+            : { numSteps, guidance }),
           label: angle,
         };
         results.push(item);
         setVariations([...results]);
       }
+      if (isMountedRef.current && ac.signal.aborted) {
+        setStatusMessage(
+          results.length > 0
+            ? `Cancelled. Preserved ${results.length} completed variation(s).`
+            : 'Variation generation cancelled.'
+        );
+      } else if (isMountedRef.current && results.length > 0) {
+        setStatusMessage(`Generated ${results.length} variation(s) with ${activeModelLabel}.`);
+      }
     } catch (err) {
-      setError(err.message || 'Failed to generate all variations.');
+      if (!isMountedRef.current) return;
+      if (err?.name === 'AbortError' || err?.code === 'REQUEST_CANCELLED' || ac.signal.aborted) {
+        setStatusMessage(
+          results.length > 0
+            ? `Cancelled. Preserved ${results.length} completed variation(s).`
+            : 'Variation generation cancelled.'
+        );
+        setError('');
+      } else {
+        setError(
+          results.length > 0
+            ? `Saved ${results.length} variation(s) before stopping: ${err.message || 'Generation failed.'}`
+            : err.message || 'Failed to generate variations.'
+        );
+      }
     } finally {
-      setVariationsLoading(false);
+      if (generationAbortRef.current === ac) generationAbortRef.current = null;
+      inFlightRef.current = false;
+      if (isMountedRef.current) {
+        setVariationsLoading(false);
+        void fetchUsage(selectedModelId);
+      }
     }
   };
 
-  const handleUpscale4x = async () => {
+  const handleUpscale2x = async () => {
     if (!generated?.dataUrl || upscaling) return;
     setUpscaling(true);
     setError('');
@@ -394,8 +654,13 @@ export default function ImageStudioPage() {
         img.onerror = reject;
         img.src = generated.dataUrl;
       });
-      const targetW = Math.min(2048, img.width * 2);
-      const targetH = Math.min(2048, img.height * 2);
+      const scaled = computeUniformUpscaleSize(img.width, img.height, 2048, 2);
+      if (scaled.scale <= 1) {
+        setStatusMessage(`Image is already at the maximum ${scaled.width}×${scaled.height} HD resolution.`);
+        return;
+      }
+      const targetW = scaled.width;
+      const targetH = scaled.height;
       const canvas = document.createElement('canvas');
       canvas.width = targetW;
       canvas.height = targetH;
@@ -414,7 +679,11 @@ export default function ImageStudioPage() {
             }
           : prev
       );
-      setStatusMessage(`Upscaled image to ${targetW}×${targetH}.`);
+      setStatusMessage(
+        scaled.capped
+          ? `Upscaled image uniformly to ${targetW}×${targetH} (capped at 2048px max edge).`
+          : `Upscaled image 2× to ${targetW}×${targetH}.`
+      );
     } catch {
       setError('Could not upscale image in browser.');
     } finally {
@@ -524,8 +793,8 @@ export default function ImageStudioPage() {
                 Image Studio
               </h1>
               <p style={{ fontSize: 13, color: 'var(--text-secondary)', margin: 0 }}>
-                Generate and edit images using Cloudflare Workers AI — Flux-1 Schnell &amp; prompt
-                direction.
+                Generate and edit images using Cloudflare Workers AI — {selectedModelMeta.label}{' '}
+                (both models share the same account-level daily Neurons allowance).
               </p>
             </div>
           </div>
@@ -545,7 +814,9 @@ export default function ImageStudioPage() {
                   </option>
                 ))}
               </select>
-              <span className="img-studio-fast-badge">Fast • 1.2s</span>
+              <span className="img-studio-fast-badge">
+                {selectedModelMeta.badge}
+              </span>
             </div>
             <button
               type="button"
@@ -562,7 +833,7 @@ export default function ImageStudioPage() {
         {showModelsModal && (
           <div className="card img-studio-models-drawer">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <strong style={{ fontSize: 13.5 }}>Configured Image Generation Model</strong>
+              <strong style={{ fontSize: 13.5 }}>Configured Image Generation Models</strong>
               <button
                 type="button"
                 className="btn-ghost"
@@ -572,15 +843,41 @@ export default function ImageStudioPage() {
                 <X size={14} />
               </button>
             </div>
-            {AVAILABLE_MODELS.map((m) => (
-              <div key={m.id} className="img-studio-model-row">
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>{m.label}</div>
-                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{m.desc}</div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+              Manual selection only (no automatic fallback). Both models share the same Cloudflare
+              Workers AI account-level Neurons allowance.
+            </div>
+            {AVAILABLE_MODELS.map((m) => {
+              const isSelected = m.id === selectedModelId;
+              return (
+                <div
+                  key={m.id}
+                  className="img-studio-model-row"
+                  style={{
+                    borderColor: isSelected ? 'var(--accent-primary)' : undefined,
+                    cursor: 'pointer',
+                  }}
+                  onClick={() => setSelectedModelId(m.id)}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>
+                      {m.label}{' '}
+                      <code style={{ fontSize: 11, fontWeight: 400, color: 'var(--text-muted)' }}>
+                        {m.id}
+                      </code>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{m.desc}</div>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+                      Supported: {m.capabilities.join(' • ')}
+                      {m.unsupported?.length ? ` | Unsupported: ${m.unsupported.join(', ')}` : ''}
+                    </div>
+                  </div>
+                  <span className="img-studio-fast-badge">
+                    {isSelected ? 'Selected' : m.shortLabel}
+                  </span>
                 </div>
-                <span className="img-studio-fast-badge">{m.badge}</span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -632,11 +929,28 @@ export default function ImageStudioPage() {
             {/* Aspect Ratio & Dimensions Card */}
             <section className="card img-studio-card">
               <div className="img-studio-section-title">Aspect Ratio &amp; Dimensions</div>
-              <div className="img-studio-ratios">
+              {isFluxSelected && (
+                <div
+                  style={{
+                    fontSize: 11.5,
+                    color: 'var(--text-secondary)',
+                    background: 'rgba(99, 102, 241, 0.08)',
+                    border: '1px solid rgba(99, 102, 241, 0.2)',
+                    borderRadius: 8,
+                    padding: '6px 9px',
+                    marginBottom: 8,
+                  }}
+                >
+                  FLUX.1-schnell (<code>{FLUX_MODEL_ID}</code>) uses Cloudflare&apos;s default output size. Custom aspect ratios apply to Leonardo Phoenix 1.0 only.
+                </div>
+              )}
+              <div className="img-studio-ratios" style={isFluxSelected ? { opacity: 0.55 } : undefined}>
                 {ASPECT_RATIOS.map((r) => (
                   <button
                     key={r.id}
                     type="button"
+                    disabled={isFluxSelected}
+                    aria-disabled={isFluxSelected}
                     className={`img-studio-ratio-btn ${aspectRatio === r.id ? 'active' : ''}`}
                     onClick={() => setAspectRatio(r.id)}
                   >
@@ -681,10 +995,33 @@ export default function ImageStudioPage() {
                 )}
               </div>
 
+              <div
+                style={{
+                  fontSize: 11.5,
+                  color: 'var(--text-secondary)',
+                  background: 'rgba(99, 102, 241, 0.08)',
+                  border: '1px solid rgba(99, 102, 241, 0.2)',
+                  borderRadius: 8,
+                  padding: '6px 9px',
+                  marginBottom: 8,
+                }}
+              >
+                {isFluxSelected ? (
+                  <>
+                    Active FLUX.1-schnell (<code>{FLUX_MODEL_ID}</code>) is text-to-image only and does not accept reference images. Uploads are disabled while FLUX is selected.
+                  </>
+                ) : (
+                  <>
+                    Active Leonardo Phoenix 1.0 (<code>{PHOENIX_MODEL_ID}</code>) supports text-to-image only. Attached reference images remain available for Inpaint / Edit.
+                  </>
+                )}
+              </div>
+
               <input
                 ref={fileInputRef}
                 type="file"
                 accept="image/png,image/jpeg,image/webp"
+                disabled={isFluxSelected}
                 onChange={handleFileChange}
                 style={{ display: 'none' }}
               />
@@ -712,23 +1049,32 @@ export default function ImageStudioPage() {
                 </div>
               ) : (
                 <div
-                  className={`doc-studio-dropzone ${isDragging ? 'dragging' : ''}`}
-                  style={{ padding: '14px 12px' }}
-                  onClick={() => fileInputRef.current?.click()}
+                  className={`doc-studio-dropzone ${isDragging && !isFluxSelected ? 'dragging' : ''}`}
+                  style={{
+                    padding: '14px 12px',
+                    opacity: isFluxSelected ? 0.55 : 1,
+                    cursor: isFluxSelected ? 'not-allowed' : 'pointer',
+                  }}
+                  aria-disabled={isFluxSelected}
+                  onClick={() => {
+                    if (!isFluxSelected) fileInputRef.current?.click();
+                  }}
                   onDragOver={(e) => {
                     e.preventDefault();
-                    setIsDragging(true);
+                    if (!isFluxSelected) setIsDragging(true);
                   }}
                   onDragLeave={() => setIsDragging(false)}
                   onDrop={(e) => {
                     e.preventDefault();
                     setIsDragging(false);
-                    processReferenceFile(e.dataTransfer?.files?.[0]);
+                    if (!isFluxSelected) processReferenceFile(e.dataTransfer?.files?.[0]);
                   }}
                 >
                   <Upload size={18} color="var(--text-secondary)" />
                   <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                    Drag &amp; drop reference image here, or browse
+                    {isFluxSelected
+                      ? 'Reference image uploads disabled on FLUX.1-schnell'
+                      : 'Drag & drop reference image here, or browse'}
                   </div>
                   <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     (PNG, JPG, WebP)
@@ -736,10 +1082,10 @@ export default function ImageStudioPage() {
                 </div>
               )}
 
-              <div className="img-studio-influence-row">
+              <div className="img-studio-influence-row" style={{ opacity: 0.6 }}>
                 <div style={{ flex: 1, minWidth: 140 }}>
                   <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 4 }}>
-                    Image Influence / Strength: <strong>{imageStrength}%</strong>
+                    Image Influence / Strength (disabled on {selectedModelMeta.shortLabel} text-to-image)
                   </div>
                   <input
                     type="range"
@@ -747,6 +1093,8 @@ export default function ImageStudioPage() {
                     max={100}
                     value={imageStrength}
                     onChange={(e) => setImageStrength(Number(e.target.value))}
+                    disabled
+                    aria-disabled="true"
                     style={{ width: '100%' }}
                   />
                 </div>
@@ -756,6 +1104,8 @@ export default function ImageStudioPage() {
                     type="checkbox"
                     checked={useAsPoseStyleRef}
                     onChange={(e) => setUseAsPoseStyleRef(e.target.checked)}
+                    disabled
+                    aria-disabled="true"
                   />
                 </label>
               </div>
@@ -776,14 +1126,48 @@ export default function ImageStudioPage() {
               </button>
               {!showAdvanced ? (
                 <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  Negative Prompt &bull; Seed &bull; Steps ({steps}) &bull; Guidance Scale (
-                  {guidanceScale})
+                  {isFluxSelected
+                    ? `Steps (${fluxSteps}/8) • Negative Prompt, Seed & Guidance not supported on FLUX.1-schnell`
+                    : `Negative Prompt • Seed • Guidance (${guidance}) • Steps (${numSteps}/50)`}
+                </div>
+              ) : isFluxSelected ? (
+                <div style={{ display: 'grid', gap: 10, marginTop: 4 }}>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: 'var(--text-secondary)',
+                      background: 'rgba(99, 102, 241, 0.08)',
+                      border: '1px solid rgba(99, 102, 241, 0.2)',
+                      borderRadius: 8,
+                      padding: '6px 9px',
+                    }}
+                  >
+                    <strong>FLUX.1-schnell</strong> supports <strong>Steps (1–8)</strong> only.
+                    Negative Prompt, Seed, and Guidance are not supported and are not sent to FLUX.
+                    Your Phoenix settings are preserved when you switch back.
+                  </div>
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="img-flux-steps">
+                      Steps ({fluxSteps} / 8)
+                    </label>
+                    <input
+                      id="img-flux-steps"
+                      type="range"
+                      min={1}
+                      max={8}
+                      value={fluxSteps}
+                      onChange={(e) => setFluxSteps(Number(e.target.value))}
+                    />
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    Cloudflare Workers AI FLUX.1-schnell (<code>{FLUX_MODEL_ID}</code>): steps 1–8 (default 4).
+                  </div>
                 </div>
               ) : (
                 <div style={{ display: 'grid', gap: 10, marginTop: 4 }}>
                   <div className="form-field">
                     <label className="form-label" htmlFor="img-negative-prompt">
-                      Negative Prompt
+                      Negative Prompt (sent separately to Phoenix 1.0)
                     </label>
                     <input
                       id="img-negative-prompt"
@@ -791,7 +1175,7 @@ export default function ImageStudioPage() {
                       className="form-input"
                       value={negativePrompt}
                       onChange={(e) => setNegativePrompt(e.target.value)}
-                      placeholder="e.g., blurry, watermark, text, distorted"
+                      placeholder="e.g., duplicate faces, extra limbs, blurry, watermark, text"
                     />
                   </div>
                   <div className="img-studio-adv-grid">
@@ -802,6 +1186,9 @@ export default function ImageStudioPage() {
                       <input
                         id="img-seed"
                         type="number"
+                        min={0}
+                        max={2147483647}
+                        step={1}
                         className="form-input"
                         value={seed}
                         onChange={(e) => setSeed(e.target.value)}
@@ -809,32 +1196,35 @@ export default function ImageStudioPage() {
                       />
                     </div>
                     <div className="form-field">
-                      <label className="form-label" htmlFor="img-steps">
-                        Steps ({steps})
-                      </label>
-                      <input
-                        id="img-steps"
-                        type="range"
-                        min={4}
-                        max={50}
-                        value={steps}
-                        onChange={(e) => setSteps(Number(e.target.value))}
-                      />
-                    </div>
-                    <div className="form-field">
                       <label className="form-label" htmlFor="img-guidance">
-                        Guidance ({guidanceScale})
+                        Guidance ({guidance})
                       </label>
                       <input
                         id="img-guidance"
                         type="range"
-                        min={1}
-                        max={15}
+                        min={2}
+                        max={10}
                         step={0.5}
-                        value={guidanceScale}
-                        onChange={(e) => setGuidanceScale(Number(e.target.value))}
+                        value={guidance}
+                        onChange={(e) => setGuidance(Number(e.target.value))}
                       />
                     </div>
+                    <div className="form-field">
+                      <label className="form-label" htmlFor="img-steps">
+                        Steps ({numSteps} / 50)
+                      </label>
+                      <input
+                        id="img-steps"
+                        type="range"
+                        min={1}
+                        max={50}
+                        value={numSteps}
+                        onChange={(e) => setNumSteps(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    Leonardo Phoenix 1.0 official schema: guidance 2–10, num_steps 1–50 (default 20 to conserve Free-plan neurons).
                   </div>
                 </div>
               )}
@@ -862,14 +1252,26 @@ export default function ImageStudioPage() {
               </div>
             )}
 
+            {(loading || variationsLoading) && (
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ width: '100%', justifyContent: 'center' }}
+                onClick={handleCancelGeneration}
+              >
+                <X size={15} />
+                <span>Cancel Active Generation</span>
+              </button>
+            )}
+
             <button
               type="submit"
               className="btn-primary img-studio-generate-btn"
-              disabled={loading || !prompt.trim()}
+              disabled={loading || variationsLoading || !prompt.trim()}
             >
               {loading ? <Loader2 size={16} className="spin" /> : <Sparkles size={16} />}
-              <span>{loading ? 'Generating Image...' : 'Generate Image'}</span>
-              <span className="img-studio-cost-pill">1 Image (Free Quota)</span>
+              <span>{loading ? `Generating with ${selectedModelMeta.shortLabel}...` : 'Generate Image'}</span>
+              <span className="img-studio-cost-pill">{selectedModelMeta.shortLabel}</span>
             </button>
           </form>
 
@@ -935,7 +1337,10 @@ export default function ImageStudioPage() {
                       <>
                         <div className="img-studio-meta-badge">
                           Generated in {generated.elapsedSec || (generationMs / 1000).toFixed(1)}s
-                          &bull; {generated.upscaledLabel || generated.dimensionsLabel || '1024 × 1024'} &bull; Flux-1 Schnell
+                          &bull;{' '}
+                          {generated.model === FLUX_MODEL_ID
+                            ? `${generated.upscaledLabel || `Steps ${generated.steps ?? 4}`} • FLUX.1-schnell`
+                            : `${generated.upscaledLabel || generated.dimensionsLabel || '1024 × 1024'} • Leonardo Phoenix 1.0`}
                         </div>
                         <img
                           src={generated.dataUrl}
@@ -969,10 +1374,10 @@ export default function ImageStudioPage() {
                         type="button"
                         className="btn-secondary"
                         disabled={upscaling}
-                        onClick={handleUpscale4x}
+                        onClick={handleUpscale2x}
                       >
                         {upscaling ? <Loader2 size={14} className="spin" /> : <Maximize2 size={14} />}
-                        <span>Upscale 4x</span>
+                        <span>Upscale 2x</span>
                       </button>
                       <button
                         type="button"
@@ -1047,12 +1452,16 @@ export default function ImageStudioPage() {
                     }}
                   >
                     <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                      Generate 4 distinct stylistic variations from your prompt.
+                      Generate up to 4 stylistic variations using <strong>{selectedModelMeta.label}</strong> (subject to Cloudflare service limits and availability).
                     </div>
                     <button
                       type="button"
                       className="btn-primary"
-                      disabled={variationsLoading || (!prompt.trim() && !generated?.prompt)}
+                      disabled={
+                        variationsLoading ||
+                        loading ||
+                        (!prompt.trim() && !generated?.prompt)
+                      }
                       onClick={handleGenerateVariations}
                     >
                       {variationsLoading ? (
@@ -1335,6 +1744,143 @@ export default function ImageStudioPage() {
                   ))}
                 </div>
               )}
+            </section>
+
+            {/* Model Usage Monitor (non-blocking application telemetry) */}
+            <section className="card img-studio-card" aria-label="Model Usage Monitor">
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                  marginBottom: 8,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 13.5, fontWeight: 600 }}>Model Usage Monitor</span>
+                  {usageData?.utcDay && (
+                    <span className="img-studio-fast-badge">{usageData.utcDay} UTC</span>
+                  )}
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                    {usageLoading
+                      ? 'Refreshing...'
+                      : usageLastRefreshed
+                        ? `Last refreshed: ${usageLastRefreshed.toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit',
+                          })}`
+                        : 'Not yet refreshed'}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ padding: '4px 10px', fontSize: 12 }}
+                    disabled={usageLoading}
+                    onClick={() => fetchUsage(selectedModelId)}
+                  >
+                    <RefreshCw size={12} className={usageLoading ? 'spin' : ''} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+              </div>
+
+              {usageError && (
+                <div
+                  className="alert alert-error"
+                  style={{ fontSize: 12, padding: '6px 10px', marginBottom: 8 }}
+                >
+                  <AlertCircle size={14} style={{ flexShrink: 0 }} />
+                  <span>{usageError}</span>
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+                  gap: 10,
+                }}
+              >
+                {AVAILABLE_MODELS.map((m) => {
+                  const stats =
+                    usageData?.byModel?.[m.id] ||
+                    (usageData?.model === m.id
+                      ? {
+                          userGeneratedToday: usageData.userGeneratedToday ?? 0,
+                          globalGeneratedToday: usageData.globalGeneratedToday ?? 0,
+                          userFailedToday: usageData.userFailedToday ?? 0,
+                          globalFailedToday: usageData.globalFailedToday ?? 0,
+                        }
+                      : {
+                          userGeneratedToday: 0,
+                          globalGeneratedToday: 0,
+                          userFailedToday: 0,
+                          globalFailedToday: 0,
+                        });
+                  const isActive = m.id === selectedModelId;
+                  return (
+                    <div
+                      key={m.id}
+                      style={{
+                        border: `1px solid ${isActive ? 'var(--accent-primary)' : 'var(--border-color)'}`,
+                        borderRadius: 10,
+                        padding: '10px 12px',
+                        background: 'var(--bg-secondary)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                          marginBottom: 6,
+                        }}
+                      >
+                        <strong style={{ fontSize: 12.5 }}>{m.label}</strong>
+                        {isActive && <span className="img-studio-fast-badge">Active</span>}
+                      </div>
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          fontSize: 12,
+                          color: 'var(--text-secondary)',
+                          marginBottom: 3,
+                        }}
+                      >
+                        <span>Completed (You / App)</span>
+                        <strong>
+                          {stats.userGeneratedToday ?? 0} / {stats.globalGeneratedToday ?? 0}
+                        </strong>
+                      </div>
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          fontSize: 12,
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <span>Failed (You / App)</span>
+                        <strong>
+                          {stats.userFailedToday ?? 0} / {stats.globalFailedToday ?? 0}
+                        </strong>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 8 }}>
+                Application telemetry only (today UTC) — not actual Cloudflare Neurons consumption
+                or remaining allowance.
+              </div>
             </section>
           </div>
         </div>

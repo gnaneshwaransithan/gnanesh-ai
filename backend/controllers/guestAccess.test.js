@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import db, { initDatabase } from '../database/db.js';
+import db, { closeDatabase, initDatabase } from '../database/db.js';
 await initDatabase();
 import {
   consumeGuestQuota,
@@ -13,6 +13,7 @@ import {
 } from '../middleware/auth.js';
 import { getConversation, listConversations, safeParseAttachments, sendChatMessage } from './chatController.js';
 import { createOAuthHandoff, googleAuthExchange, login, logout } from './authController.js';
+import { getHealth } from './healthController.js';
 
 function createMockRes() {
   const cookies = {};
@@ -582,6 +583,296 @@ test('10+ concurrent first-message requests for a new guest create only 1 conver
 
     const quotaRow = await db.queryOne('SELECT daily_count FROM guest_sessions WHERE id = ?', [guestId]);
     assert.equal(quotaRow.daily_count, 15);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origKey;
+  }
+});
+
+test('guest quota is refunded and failed user message removed on Gemini 429 (MED-08)', async () => {
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'test-key';
+
+  const guestId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  await db.execute(
+    'INSERT INTO guest_sessions (id, daily_count, quota_date, created_at, updated_at) VALUES (?, 0, ?, ?, ?)',
+    [guestId, now.slice(0, 10), now, now]
+  );
+
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 429,
+    statusText: 'Too Many Requests',
+    headers: new Headers({ 'retry-after': '12' }),
+    json: async () => ({ error: { message: 'Quota exceeded' } }),
+  });
+
+  try {
+    const res = createMockRes();
+    await sendChatMessage(
+      {
+        isGuest: true,
+        guest: { id: guestId },
+        body: { message: 'Trigger 429 refund', stream: false },
+      },
+      res,
+      (err) => {
+        if (err) throw err;
+      }
+    );
+    assert.equal(res.statusCode, 429);
+    const quotaRow = await db.queryOne('SELECT daily_count FROM guest_sessions WHERE id = ?', [guestId]);
+    assert.equal(quotaRow.daily_count, 0);
+
+    const msgs = await db.query(
+      "SELECT id FROM messages WHERE content = 'Trigger 429 refund'"
+    );
+    assert.equal(msgs.length, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origKey;
+  }
+});
+
+test('getHealth never places Gemini model inside ollama.models (MED-05)', async () => {
+  const origEnv = process.env.NODE_ENV;
+  const origProvider = process.env.AI_PROVIDER;
+  const origKey = process.env.GEMINI_API_KEY;
+  process.env.NODE_ENV = 'production';
+  process.env.AI_PROVIDER = 'gemini';
+  process.env.GEMINI_API_KEY = 'test-key';
+
+  try {
+    const res = createMockRes();
+    await getHealth({}, res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.provider, 'gemini');
+    assert.equal(res.body.ollama.connected, false);
+    assert.deepEqual(res.body.ollama.models, []);
+    assert.equal(
+      res.body.ollama.models.some((m) => String(m?.name || '').toLowerCase().includes('gemini')),
+      false
+    );
+  } finally {
+    if (origEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origEnv;
+    if (origProvider === undefined) delete process.env.AI_PROVIDER;
+    else process.env.AI_PROVIDER = origProvider;
+    if (origKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origKey;
+  }
+});
+
+test('Batch 4: sendChatMessage regenerate=true replaces trailing turn without duplicates', async () => {
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'test-key';
+  const userId = crypto.randomUUID();
+  const convId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const msg1Id = crypto.randomUUID();
+  const msg2Id = crypto.randomUUID();
+  const msg3Id = crypto.randomUUID();
+  const msg4Id = crypto.randomUUID();
+
+  await db.execute(
+    `INSERT INTO users (id, name, email, password_hash, role, auth_provider, created_at)
+     VALUES (?, 'Regen User', ?, 'hash', 'user', 'local', ?)`,
+    [userId, `regen-${userId.slice(0, 8)}@example.com`, now]
+  );
+  await db.execute(
+    `INSERT INTO conversations (id, user_id, guest_id, title, mode, language_hint, model, created_at, updated_at)
+     VALUES (?, ?, NULL, 'Regen Test', 'chat', 'auto', 'gemini-3.5-flash', ?, ?)`,
+    [convId, userId, now, now]
+  );
+  await db.execute(
+    `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at) VALUES (?, ?, 'user', 'First Q', NULL, ?)`,
+    [msg1Id, convId, new Date(Date.now() - 4000).toISOString()]
+  );
+  await db.execute(
+    `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at) VALUES (?, ?, 'assistant', 'First A', NULL, ?)`,
+    [msg2Id, convId, new Date(Date.now() - 3000).toISOString()]
+  );
+  await db.execute(
+    `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at) VALUES (?, ?, 'user', 'Second Q', NULL, ?)`,
+    [msg3Id, convId, new Date(Date.now() - 2000).toISOString()]
+  );
+  await db.execute(
+    `INSERT INTO messages (id, conversation_id, role, content, attachments_json, created_at) VALUES (?, ?, 'assistant', 'Old Second A', NULL, ?)`,
+    [msg4Id, convId, new Date(Date.now() - 1000).toISOString()]
+  );
+
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      candidates: [{ content: { parts: [{ text: 'Fresh Second A' }] } }],
+    }),
+  });
+
+  try {
+    const res = createMockRes();
+    await sendChatMessage(
+      {
+        isGuest: false,
+        user: { id: userId },
+        body: { conversationId: convId, message: 'Second Q', stream: false, regenerate: true },
+      },
+      res,
+      (err) => {
+        if (err) throw err;
+      }
+    );
+    assert.equal(res.statusCode, 200);
+    const rows = await db.query(
+      'SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at ASC',
+      [convId]
+    );
+    assert.equal(rows.length, 4);
+    assert.deepEqual(rows.map((r) => r.content), ['First Q', 'First A', 'Second Q', 'Fresh Second A']);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origKey;
+  }
+});
+
+test('Batch 4: initDatabase -> closeDatabase -> initDatabase cycle works cleanly on local test DB', async () => {
+  await initDatabase();
+  const r1 = await db.queryOne('SELECT 1 AS ok');
+  assert.equal(r1.ok, 1);
+
+  await closeDatabase();
+  await initDatabase();
+
+  const r2 = await db.queryOne('SELECT 1 AS ok');
+  assert.equal(r2.ok, 1);
+});
+
+test('Batch 5: Gemini 429 followed by Ollama fallback failure still refunds guest quota and removes failed prompt', async () => {
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'test-key';
+  const guestId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  await db.execute(
+    'INSERT INTO guest_sessions (id, daily_count, quota_date, created_at, updated_at) VALUES (?, 0, ?, ?, ?)',
+    [guestId, now.slice(0, 10), now, now]
+  );
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/api/tags')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ models: [{ name: 'qwen2.5-coder:3b' }] }),
+      };
+    }
+    if (u.includes('/api/chat')) {
+      return {
+        ok: false,
+        status: 503,
+        statusText: 'Service Unavailable',
+        text: async () => 'Ollama crashed',
+      };
+    }
+    return {
+      ok: false,
+      status: 429,
+      statusText: 'Too Many Requests',
+      headers: new Headers(),
+      json: async () => ({ error: { message: 'Quota exceeded' } }),
+    };
+  };
+
+  try {
+    const res = createMockRes();
+    await sendChatMessage(
+      {
+        isGuest: true,
+        guest: { id: guestId },
+        body: { message: 'Fallback failure refund test', stream: false },
+      },
+      res,
+      (err) => {
+        if (err) throw err;
+      }
+    );
+    assert.ok(res.statusCode === 502 || res.statusCode === 503 || res.statusCode === 429);
+    const quotaRow = await db.queryOne('SELECT daily_count FROM guest_sessions WHERE id = ?', [guestId]);
+    assert.equal(quotaRow.daily_count, 0);
+    const msgs = await db.query("SELECT id FROM messages WHERE content = 'Fallback failure refund test'");
+    assert.equal(msgs.length, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origKey;
+  }
+});
+
+test('Item #12: regenerate=true preserves original DB turn when AI generation fails', async () => {
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'test-key';
+  const guestId = crypto.randomUUID();
+  const convId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  await db.execute(
+    'INSERT INTO guest_sessions (id, daily_count, quota_date, created_at, updated_at) VALUES (?, 1, ?, ?, ?)',
+    [guestId, now.slice(0, 10), now, now]
+  );
+  await db.execute(
+    "INSERT INTO conversations (id, user_id, guest_id, title, mode, language_hint, model, created_at, updated_at) VALUES (?, NULL, ?, 'Regen Safe', 'chat', 'auto', 'gemini-2.5-flash', ?, ?)",
+    [convId, guestId, now, now]
+  );
+  await db.execute(
+    "INSERT INTO messages (id, conversation_id, role, content, created_at) VALUES (?, ?, 'user', 'Keep My Q', ?)",
+    [crypto.randomUUID(), convId, '2026-01-01T00:00:01.000Z']
+  );
+  await db.execute(
+    "INSERT INTO messages (id, conversation_id, role, content, created_at) VALUES (?, ?, 'assistant', 'Keep My A', ?)",
+    [crypto.randomUUID(), convId, '2026-01-01T00:00:02.000Z']
+  );
+
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/api/tags')) {
+      return { ok: false, status: 503, text: async () => 'no ollama' };
+    }
+    return {
+      ok: false,
+      status: 429,
+      statusText: 'Too Many Requests',
+      headers: new Headers(),
+      json: async () => ({ error: { message: 'Quota exceeded' } }),
+    };
+  };
+
+  try {
+    const res = createMockRes();
+    await sendChatMessage(
+      {
+        isGuest: true,
+        guest: { id: guestId },
+        body: { conversationId: convId, message: 'Keep My Q', regenerate: true, stream: false },
+      },
+      res,
+      (err) => {
+        if (err) throw err;
+      }
+    );
+    assert.ok(res.statusCode >= 400);
+    const rows = await db.query(
+      'SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, id ASC',
+      [convId]
+    );
+    assert.deepEqual(
+      rows.map((r) => r.content),
+      ['Keep My Q', 'Keep My A']
+    );
   } finally {
     globalThis.fetch = origFetch;
     if (origKey === undefined) delete process.env.GEMINI_API_KEY;

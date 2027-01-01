@@ -102,10 +102,7 @@ function loadAuditHistory() {
 export default function WebsiteAuditorPage() {
   const [url, setUrl] = useState('');
   const [includeAi, setIncludeAi] = useState(true);
-  const [checkVitals, setCheckVitals] = useState(true);
-  const [deepSeo, setDeepSeo] = useState(false);
   const [maxPages, setMaxPages] = useState(20);
-  const [userAgent, setUserAgent] = useState('GnaneshAI Crawler (Mobile/Desktop)');
   const [auditScope, setAuditScope] = useState('domain'); // 'domain' | 'single'
 
   const [loading, setLoading] = useState(false);
@@ -818,22 +815,24 @@ export default function WebsiteAuditorPage() {
                 <span>Include AI-powered explanations &amp; suggested fixes</span>
               </label>
 
-              <label className="audit-checkbox-row">
+              <label className="audit-checkbox-row" title="Performance and mobile friendliness checks run automatically on every audit.">
                 <input
                   type="checkbox"
-                  checked={checkVitals}
-                  onChange={(e) => setCheckVitals(e.target.checked)}
+                  checked={true}
+                  disabled
+                  readOnly
                 />
-                <span>Check Core Web Vitals &amp; mobile responsiveness</span>
+                <span>Check mobile responsiveness &amp; performance (always enabled)</span>
               </label>
 
-              <label className="audit-checkbox-row">
+              <label className="audit-checkbox-row" title="Metadata and SEO checks run automatically on every crawled page.">
                 <input
                   type="checkbox"
-                  checked={deepSeo}
-                  onChange={(e) => setDeepSeo(e.target.checked)}
+                  checked={true}
+                  disabled
+                  readOnly
                 />
-                <span>Deep SEO &amp; Metadata Analysis</span>
+                <span>SEO &amp; Metadata Analysis (always enabled)</span>
               </label>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
@@ -869,14 +868,11 @@ export default function WebsiteAuditorPage() {
                 <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>User-Agent:</span>
                 <select
                   className="select-compact"
-                  value={userAgent}
-                  onChange={(e) => setUserAgent(e.target.value)}
+                  value="GnaneshAI Crawler"
+                  disabled
+                  title="Backend uses a consistent, safe GnaneshAI crawler User-Agent."
                 >
-                  <option value="GnaneshAI Crawler (Mobile/Desktop)">
-                    GnaneshAI Crawler (Mobile/Desktop)
-                  </option>
-                  <option value="Googlebot (Desktop)">Googlebot (Desktop)</option>
-                  <option value="Mobile Crawler">Mobile Crawler</option>
+                  <option value="GnaneshAI Crawler">GnaneshAI Crawler (Standard)</option>
                 </select>
               </div>
 

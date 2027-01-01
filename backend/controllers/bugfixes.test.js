@@ -31,7 +31,12 @@ test('errorHandler returns route-accurate Multer LIMIT_FILE_SIZE and LIMIT_FILE_
   const resDoc = createMockRes();
   errorHandler(sizeErr, { originalUrl: '/api/documents/upload' }, resDoc, () => {});
   assert.equal(resDoc.statusCode, 400);
-  assert.match(resDoc.body.error, /10 MB/i);
+  assert.equal(resDoc.body.error, 'Document file exceeds the 10 MB maximum size.');
+
+  const resNotes = createMockRes();
+  errorHandler(sizeErr, { originalUrl: '/api/notes/upload' }, resNotes, () => {});
+  assert.equal(resNotes.statusCode, 400);
+  assert.equal(resNotes.body.error, 'Notes file exceeds the 10 MB maximum size.');
 
   const resWs = createMockRes();
   errorHandler(sizeErr, { originalUrl: '/api/workspace/upload' }, resWs, () => {});

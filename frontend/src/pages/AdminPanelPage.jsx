@@ -86,7 +86,11 @@ function formatDateInline(iso) {
 }
 
 function csvEscape(val) {
-  return `"${String(val ?? '').replace(/"/g, '""')}"`;
+  let str = String(val ?? '').trim();
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
 }
 
 function RoleIcon({ role }) {
@@ -155,6 +159,18 @@ export default function AdminPanelPage({ user, onOpenShortlister }) {
   const [actionNextRole, setActionNextRole] = useState('user');
   const [actionBusy, setActionBusy] = useState(false);
   const [detailUser, setDetailUser] = useState(null);
+
+  useEffect(() => {
+    if (!detailUser && !actionModal && !showCreateModal) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key !== 'Escape') return;
+      if (detailUser) setDetailUser(null);
+      else if (actionModal && !actionBusy) setActionModal(null);
+      else if (showCreateModal && !creatingUser) setShowCreateModal(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [detailUser, actionModal, actionBusy, showCreateModal, creatingUser]);
 
   // Audit logs state
   const [auditLogs, setAuditLogs] = useState([]);
@@ -318,7 +334,9 @@ export default function AdminPanelPage({ user, onOpenShortlister }) {
     const a = document.createElement('a');
     a.href = url;
     a.download = `gnanesh-ai-accounts-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
     a.click();
+    a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 

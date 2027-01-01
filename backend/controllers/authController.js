@@ -132,6 +132,17 @@ export async function getSession(req, res, next) {
     if (token && isCentralPostgresConfigured()) {
       try {
         const payload = jwt.verify(token, getEffectiveJwtSecret(), { algorithms: ['HS256'] });
+        if (payload?.type === 'guest' || !payload?.sub) {
+          clearStaleAuthCookie(res);
+          const guest = await getOrCreateGuestSession(req, res);
+          return res.json({
+            authenticated: false,
+            localDevUnlocked: isLocalDevAuthRelaxed(),
+            guest,
+            csrfToken,
+            googleEnabled,
+          });
+        }
         const user = await db.queryOne(
           `SELECT ${USER_SAFE_COLUMNS} FROM users WHERE id = ?`,
           [payload.sub]
@@ -169,8 +180,13 @@ export async function getSession(req, res, next) {
           csrfToken,
           googleEnabled,
         });
-      } catch {
-        clearStaleAuthCookie(res);
+      } catch (err) {
+        const jwtErrorNames = new Set(['JsonWebTokenError', 'TokenExpiredError', 'NotBeforeError']);
+        if (jwtErrorNames.has(err?.name)) {
+          clearStaleAuthCookie(res);
+        } else {
+          return next(err);
+        }
       }
     }
 
@@ -317,22 +333,10 @@ export async function login(req, res, next) {
     if (!row) {
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
-    const access = await evaluateAccountAccess(row);
-    if (!access.allowed && (access.code === 'ACCOUNT_DELETED' || access.code === 'ACCOUNT_BANNED')) {
-      await recordAuditLog({
-        actor: { id: row.id, email: row.email, role: row.role },
-        targetType: 'auth',
-        targetId: row.id,
-        targetLabel: row.email,
-        action: 'login_blocked',
-        reason: access.code,
-        metadata: { method: 'local' },
-      }).catch(() => {});
-      return res.status(access.status).json({ error: access.message, code: access.code });
-    }
     if (!row.password_hash || !(await verifyPassword(password, row.password_hash))) {
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
+    const access = await evaluateAccountAccess(row);
     if (!access.allowed) {
       await recordAuditLog({
         actor: { id: row.id, email: row.email, role: row.role },
@@ -496,9 +500,13 @@ export async function googleAuthCallback(req, res) {
     const clientSecret = (process.env.GOOGLE_CLIENT_SECRET || GOOGLE_CLIENT_SECRET).trim();
     const redirectUri = (process.env.GOOGLE_REDIRECT_URI || GOOGLE_REDIRECT_URI).trim();
 
+    const oauthTimeout = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(10000)
+      : undefined;
     const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      ...(oauthTimeout ? { signal: oauthTimeout } : {}),
       body: new URLSearchParams({
         code: String(code),
         client_id: clientId,
@@ -534,8 +542,12 @@ export async function googleAuthCallback(req, res) {
       return redirectWithError('Google did not return an access token.');
     }
 
+    const profileTimeout = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(10000)
+      : undefined;
     const profileRes = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
       headers: { Authorization: `Bearer ${tokenData.access_token}` },
+      ...(profileTimeout ? { signal: profileTimeout } : {}),
     });
     if (!profileRes.ok) {
       return redirectWithError('Failed to fetch Google profile.');
@@ -547,30 +559,52 @@ export async function googleAuthCallback(req, res) {
       return redirectWithError('Google account email must be verified.');
     }
 
-    let user = await db.queryOne(
+    const matchedUsers = await db.query(
       `SELECT ${USER_SAFE_COLUMNS}, google_sub FROM users WHERE LOWER(email) = ? OR (google_sub IS NOT NULL AND google_sub != '' AND google_sub = ?)`,
       [email, googleSub]
     );
+    const uniqueUsers = [];
+    const seenUserIds = new Set();
+    for (const row of matchedUsers || []) {
+      if (row && !seenUserIds.has(row.id)) {
+        seenUserIds.add(row.id);
+        uniqueUsers.push(row);
+      }
+    }
+    if (uniqueUsers.length > 1) {
+      await recordAuditLog({
+        actor: { id: null, email, role: 'unknown' },
+        targetType: 'auth',
+        targetId: null,
+        targetLabel: email,
+        action: 'oauth_identity_conflict',
+        reason: 'Google email and Google subject matched different existing user accounts.',
+        metadata: { method: 'google', matchCount: uniqueUsers.length },
+      }).catch(() => {});
+      return redirectWithError(
+        'Account identity conflict detected for this Google sign-in. Please contact support.'
+      );
+    }
+    let user = uniqueUsers[0] || null;
 
     if (user) {
-      // Prevent OAuth account replacement for the protected primary Main Admin
-      if (
-        isProtectedMainAdminEmail(user.email) &&
-        user.google_sub &&
-        profile.sub &&
-        String(user.google_sub) !== String(profile.sub)
-      ) {
+      // Prevent OAuth identity substitution for any account already linked to a different Google sub
+      if (user.google_sub && profile.sub && String(user.google_sub) !== String(profile.sub)) {
         await recordAuditLog({
           actor: { id: null, email, role: 'unknown' },
           targetType: 'auth',
           targetId: user.id,
           targetLabel: user.email,
           action: 'oauth_replacement_blocked',
-          reason: 'Attempted to link a different Google identity to the protected primary Main Admin.',
+          reason: isProtectedMainAdminEmail(user.email)
+            ? 'Attempted to link a different Google identity to the protected primary Main Admin.'
+            : 'Attempted to sign in with a mismatched Google identity for an existing linked email.',
           metadata: { method: 'google' },
         }).catch(() => {});
         return redirectWithError(
-          'Google identity mismatch for the protected primary Main Admin account.'
+          isProtectedMainAdminEmail(user.email)
+            ? 'Google identity mismatch for the protected primary Main Admin account.'
+            : 'Google identity mismatch for this account. Please use the linked Google account.'
         );
       }
       const access = await evaluateAccountAccess(user);
@@ -627,7 +661,11 @@ export async function googleAuthCallback(req, res) {
     return res.redirect(
       `${frontendUrl}/?auth=google_handoff&code=${encodeURIComponent(handoffCode)}`
     );
-  } catch {
+  } catch (oauthErr) {
+    console.warn('[Google OAuth Callback Error]', {
+      name: oauthErr?.name || 'Error',
+      code: oauthErr?.code || null,
+    });
     return redirectWithError('Google sign-in failed. Please try again.');
   }
 }

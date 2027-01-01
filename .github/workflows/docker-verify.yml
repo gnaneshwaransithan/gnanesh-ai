@@ -4,7 +4,11 @@ on:
   workflow_dispatch:
   push:
     branches:
+      - main
       - test/docker-verify
+  pull_request:
+    branches:
+      - main
 
 jobs:
   verify-backend-docker:
@@ -34,20 +38,26 @@ jobs:
           docker run -d --name gnanesh-verify-container \
             -e PORT=3199 \
             -e NODE_ENV=test \
-            -e JWT_SECRET=ci-verify-only-not-prod \
+            -e ALLOW_TEST_SQLITE=1 \
+            -e STORAGE_PROVIDER=local \
+            -e JWT_SECRET=ci-verify-only-not-prod-secret-min-24 \
             -e AI_PROVIDER=gemini \
             gnanesh-backend-verify
           trap 'docker logs gnanesh-verify-container || true; docker rm -f gnanesh-verify-container || true' EXIT
-          sleep 3
-          docker exec gnanesh-verify-container node -e "
-          fetch('http://127.0.0.1:3199/health')
-            .then(async (r) => {
+          docker exec gnanesh-verify-container node --input-type=module -e "
+          let lastErr = null;
+          for (let i = 0; i < 20; i += 1) {
+            try {
+              const r = await fetch('http://127.0.0.1:3199/health');
               const body = await r.json();
-              console.log('Health status:', r.status, body);
-              if (r.status !== 200 || !body.backend) process.exit(1);
-            })
-            .catch((e) => {
-              console.error(e);
-              process.exit(1);
-            });
+              console.log('Health attempt', i + 1, r.status, body);
+              if (r.status === 200 && body.backend) process.exit(0);
+              lastErr = new Error('Unexpected status ' + r.status);
+            } catch (e) {
+              lastErr = e;
+            }
+            await new Promise((res) => setTimeout(res, 1000));
+          }
+          console.error('Container failed health check:', lastErr);
+          process.exit(1);
           "

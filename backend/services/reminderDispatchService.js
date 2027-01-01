@@ -6,6 +6,18 @@ const require = createRequire(import.meta.url);
 const webpush = require('web-push');
 const nodemailer = require('nodemailer');
 
+let lastVapidSignature = '';
+
+function ensureVapidDetails(webpushImpl, cfg) {
+  const sig = `${cfg.subject}|${cfg.publicKey}|${cfg.privateKey}`;
+  if (webpushImpl !== webpush || sig !== lastVapidSignature) {
+    webpushImpl.setVapidDetails(cfg.subject, cfg.publicKey, cfg.privateKey);
+    if (webpushImpl === webpush) {
+      lastVapidSignature = sig;
+    }
+  }
+}
+
 function cleanEnv(val) {
   return String(val ?? '')
     .trim()
@@ -119,7 +131,7 @@ export async function dispatchWebPushReminder({
     };
   }
 
-  webpushImpl.setVapidDetails(cfg.subject, cfg.publicKey, cfg.privateKey);
+  ensureVapidDetails(webpushImpl, cfg);
   const timeStr = dueAt ? new Date(dueAt).toLocaleString() : 'Now';
   const payload = JSON.stringify({
     title: 'Gnanesh AI Reminder',
@@ -336,7 +348,7 @@ export async function dispatchEmailReminder({
       reason: 'Email provider (SMTP or RESEND_API_KEY) is not configured.',
     };
   }
-  if (!recipient || !recipient.includes('@')) {
+  if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(recipient)) {
     return {
       sent: false,
       status: 'no_recipient',
@@ -350,6 +362,7 @@ export async function dispatchEmailReminder({
   const textBody = `Reminder: ${title}\nScheduled: ${timeStr}${timezone ? ` (${timezone})` : ''}`;
 
   if (activeProvider === 'smtp') {
+    const ownsTransporter = !smtpTransportImpl;
     const transporter =
       smtpTransportImpl ||
       nodemailer.createTransport({
@@ -396,6 +409,13 @@ export async function dispatchEmailReminder({
       };
     } finally {
       if (timerId) clearTimeout(timerId);
+      if (ownsTransporter && typeof transporter.close === 'function') {
+        try {
+          transporter.close();
+        } catch {
+          // ignore close errors
+        }
+      }
     }
   }
 

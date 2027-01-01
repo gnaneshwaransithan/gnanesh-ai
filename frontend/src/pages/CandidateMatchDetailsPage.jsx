@@ -22,6 +22,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../services/api.js';
+import { fetchWithTimeout } from '../utils/fetchWithTimeout.js';
 
 function isScannedPdfCandidate(candidate) {
   return /scanned or image-only pdf/i.test(String(candidate?.analysisError || ''));
@@ -113,6 +114,15 @@ export default function CandidateMatchDetailsPage({ user, candidateId, onBack, o
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (!profileModalOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setProfileModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [profileModalOpen]);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [reportPdfBusy, setReportPdfBusy] = useState(false);
 
@@ -211,9 +221,11 @@ export default function CandidateMatchDetailsPage({ user, candidateId, onBack, o
     setPdfBusy(true);
     setError('');
     try {
-      const res = await fetch(api.shortlister.getPdfUrl(candidate.id), {
-        credentials: 'include',
-      });
+      const res = await fetchWithTimeout(
+        api.shortlister.getPdfUrl(candidate.id),
+        { credentials: 'include' },
+        60000
+      );
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body?.error || `Could not open PDF (HTTP ${res.status}).`);
@@ -238,9 +250,11 @@ export default function CandidateMatchDetailsPage({ user, candidateId, onBack, o
     setReportPdfBusy(true);
     setError('');
     try {
-      const res = await fetch(api.shortlister.getReportPdfUrl(candidate.id), {
-        credentials: 'include',
-      });
+      const res = await fetchWithTimeout(
+        api.shortlister.getReportPdfUrl(candidate.id),
+        { credentials: 'include' },
+        60000
+      );
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body?.error || `Could not export evaluation PDF (HTTP ${res.status}).`);

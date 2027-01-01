@@ -472,6 +472,9 @@ test('file upload validation, magic bytes, .env.example, ZIP, rollback, and PG b
         }
         return testDb.execute(sql, params);
       },
+      async transaction(fn) {
+        return fn(this);
+      },
     };
     const countBefore = (await testDb.query('SELECT object_key FROM file_blobs')).length;
     await assert.rejects(
@@ -730,4 +733,164 @@ test('Notes HTTP routes enforce auth, CSRF, viewer RBAC, CRUD, and safe download
     prodServer.close();
     ctrlServer.close();
   }
+});
+
+test('Batch 1 MED-01 & MED-02: Spoofed client MIME type is ignored for .sh/.vue uploads and summary counts are accurate', async () => {
+  await initDatabase();
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const uid = `mime_user_${suffix}`;
+  const now = new Date().toISOString();
+  await db.execute(
+    `INSERT INTO users (id, name, email, password_hash, role, created_at) VALUES (?, ?, ?, 'hash', 'user', ?)`,
+    [uid, 'Mime User', `mime-${suffix}@example.com`, now]
+  );
+  const tmpDir = path.join(os.tmpdir(), `gnanesh-notes-mime-${suffix}`);
+  try {
+    const uploaded = await uploadNoteFile(
+      uid,
+      {
+        file: {
+          originalname: 'script.sh',
+          mimetype: 'image/png', // spoofed client MIME type
+          buffer: Buffer.from('#!/bin/sh\necho hi\n', 'utf8'),
+        },
+      },
+      { dbClient: db, localDir: tmpDir }
+    );
+    assert.equal(uploaded.mimeType, 'text/plain; charset=utf-8');
+    const blobInfo = await readNoteFileBlob(uid, uploaded.id, { dbClient: db, localDir: tmpDir });
+    assert.equal(blobInfo.canInline, false);
+    assert.equal(blobInfo.mimeType, 'text/plain; charset=utf-8');
+
+    const counts = await (await import('./notesService.js')).getNotesSummaryCounts(uid, { dbClient: db });
+    assert.equal(counts.totalItems, 1);
+    assert.ok(counts.totalBytes > 0);
+  } finally {
+    await db.execute('DELETE FROM note_items WHERE user_id = ?', [uid]);
+    await db.execute('DELETE FROM note_folders WHERE user_id = ?', [uid]);
+    await db.execute('DELETE FROM users WHERE id = ?', [uid]);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 5: uploadNoteFilesHandler preserves HTTP 413 when per-user quota is exceeded', async () => {
+  await initDatabase();
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const uid = `quota_user_${suffix}`;
+  const now = new Date().toISOString();
+  await db.execute(
+    `INSERT INTO users (id, name, email, password_hash, role, created_at) VALUES (?, ?, ?, 'hash', 'user', ?)`,
+    [uid, 'Quota User', `quota-${suffix}@example.com`, now]
+  );
+  // Seed a synthetic row at full 250 MB quota
+  await db.execute(
+    `INSERT INTO note_items (id, user_id, folder_id, title, item_type, content, tags_json, is_favorite, size_bytes, created_at, updated_at)
+     VALUES (?, ?, NULL, 'Big Filler', 'note', '', '[]', 0, ?, ?, ?)`,
+    [`nitem_fill_${suffix}`, uid, 250 * 1024 * 1024, now, now]
+  );
+
+  const { uploadNoteFilesHandler } = await import('../controllers/notesController.js');
+  let statusCode = 200;
+  let body = null;
+  const mockRes = {
+    status(code) {
+      statusCode = code;
+      return this;
+    },
+    json(payload) {
+      body = payload;
+      return this;
+    },
+  };
+  try {
+    await uploadNoteFilesHandler(
+      {
+        user: { id: uid },
+        files: [
+          {
+            originalname: 'tiny.txt',
+            mimetype: 'text/plain',
+            buffer: Buffer.from('hello world', 'utf8'),
+          },
+        ],
+        body: {},
+      },
+      mockRes,
+      (err) => {
+        if (err) throw err;
+      }
+    );
+    assert.equal(statusCode, 413);
+    assert.match(body?.error || '', /quota exceeded/i);
+  } finally {
+    await db.execute('DELETE FROM note_items WHERE user_id = ?', [uid]);
+    await db.execute('DELETE FROM note_folders WHERE user_id = ?', [uid]);
+    await db.execute('DELETE FROM users WHERE id = ?', [uid]);
+  }
+});
+
+test('MED-02: listNoteItems applies SQL-level LIMIT, OFFSET, and escaped LIKE search', async () => {
+  const captured = [];
+  const spyDb = {
+    async query(sql, params = []) {
+      captured.push({ sql, params });
+      return [];
+    },
+    async queryOne() {
+      return null;
+    },
+    async execute() {
+      return { changes: 0 };
+    },
+  };
+
+  await listNoteItems(
+    'user-sql-limit-test',
+    { search: '50%_off\\deal', limit: 25, offset: 50 },
+    { dbClient: spyDb }
+  );
+
+  assert.equal(captured.length, 1);
+  assert.match(captured[0].sql, /LIMIT \? OFFSET \?$/);
+  assert.match(captured[0].sql, /LIKE \? ESCAPE '\\'/);
+  assert.equal(captured[0].params.at(-2), 25);
+  assert.equal(captured[0].params.at(-1), 50);
+  // Wildcards %, _, and \ must be escaped before wrapping in %...%
+  assert.equal(captured[0].params[1], '%50\\%\\_off\\\\deal%');
+});
+
+test('listNoteItems with includeFullContent=false projects preview and flags contentTruncated', async () => {
+  const spyDb = {
+    async query(sql) {
+      assert.match(sql, /SUBSTR\(COALESCE\(content, ''\), 1, 280\) AS content/);
+      assert.match(sql, /LENGTH\(COALESCE\(content, ''\)\) AS content_length/);
+      return [
+        {
+          id: 'n1',
+          user_id: 'u1',
+          title: 'Long Note',
+          item_type: 'note',
+          content: 'a'.repeat(280),
+          content_length: 900,
+          tags_json: '[]',
+          is_favorite: 0,
+          size_bytes: 900,
+          created_at: '2026-01-01',
+          updated_at: '2026-01-01',
+        },
+      ];
+    },
+    async queryOne() {
+      return null;
+    },
+    async execute() {
+      return { changes: 0 };
+    },
+  };
+
+  const items = await listNoteItems('u1', { includeFullContent: false }, { dbClient: spyDb });
+  assert.equal(items.length, 1);
+  assert.equal(items[0].content.length, 280);
+  assert.equal(items[0].contentLength, 900);
+  assert.equal(items[0].contentTruncated, true);
 });

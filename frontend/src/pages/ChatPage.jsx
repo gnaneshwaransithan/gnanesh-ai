@@ -31,6 +31,20 @@ import {
   stopSpeech,
 } from '../utils/voiceUtils.js';
 
+const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+
+function getSafeChatImageSrc(img, resolveApiUrlFn) {
+  if (img?.dataUrl) {
+    const raw = String(img.dataUrl).trim();
+    if (SAFE_IMAGE_DATA_URL_RE.test(raw)) return raw;
+    return '';
+  }
+  const resolved = resolveApiUrlFn(img?.url);
+  if (!resolved) return '';
+  if (resolved.startsWith('/') || /^https?:\/\//i.test(resolved)) return resolved;
+  return '';
+}
+
 export default function ChatPage({
   isGuest = false,
   allowLocalUnauthed = false,
@@ -157,6 +171,16 @@ export default function ChatPage({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isStreaming]);
 
+  useEffect(() => {
+    return () => {
+      if (rafIdRef.current) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      abortRef.current?.abort();
+    };
+  }, []);
+
   const handleFileAttach = async (e) => {
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
@@ -214,20 +238,36 @@ export default function ChatPage({
     if (isStreaming) return;
     for (let i = msgIndex - 1; i >= 0; i -= 1) {
       if (messages[i].role === 'user') {
-        handleSend(messages[i].content);
+        const targetUser = messages[i];
+        const priorHistory = messages.slice(0, i);
+        const prevAttachments = Array.isArray(targetUser.attachments) ? targetUser.attachments : [];
+        handleSend(targetUser.content, {
+          overrideAttachments: prevAttachments,
+          overrideHistory: priorHistory,
+          regenerate: true,
+          restoreOnError: messages,
+        });
         return;
       }
     }
   };
 
-  const handleSend = async (overrideText) => {
-    const text = (overrideText ?? input).trim();
-    if ((!text && attachments.length === 0) || isStreaming) return;
+  const handleSend = async (overrideText, opts = {}) => {
+    const isOverride = overrideText !== undefined;
+    const text = (isOverride ? overrideText : input).trim();
+    const currentAttachments = Array.isArray(opts.overrideAttachments)
+      ? opts.overrideAttachments
+      : [...attachments];
+    const baseHistory = Array.isArray(opts.overrideHistory) ? opts.overrideHistory : messages;
+    const isRegenerate = Boolean(opts.regenerate);
+    const restoreSnapshot = Array.isArray(opts.restoreOnError) ? opts.restoreOnError : null;
+    if ((!text && currentAttachments.length === 0) || isStreaming) return;
 
     setError('');
-    const currentAttachments = [...attachments];
-    if (!overrideText) setInput('');
-    setAttachments([]);
+    if (!isOverride) {
+      setInput('');
+      setAttachments([]);
+    }
 
     const userMsg = {
       id: `local-user-${Date.now()}`,
@@ -242,7 +282,7 @@ export default function ChatPage({
       content: '',
     };
 
-    setMessages((prev) => [...prev, userMsg, assistantMsg]);
+    setMessages([...baseHistory, userMsg, assistantMsg]);
     setIsStreaming(true);
 
     const controller = new AbortController();
@@ -271,15 +311,22 @@ export default function ChatPage({
           setIsStreaming(false);
           return;
         }
-        const activeRefFile = imageRefFile;
-        setImageStatus(
-          activeRefFile
-            ? 'Sending image request to @cf/black-forest-labs/flux-1-schnell...'
-            : 'Generating image with @cf/black-forest-labs/flux-1-schnell...'
-        );
+        if (imageRefFile) {
+          setError(
+            'Reference images are not supported by the active Cloudflare FLUX (@cf/black-forest-labs/flux-1-schnell) text-to-image model. Remove the reference image to generate.'
+          );
+          setMessages((prev) =>
+            restoreSnapshot
+              ? restoreSnapshot
+              : prev.filter((m) => m.id !== assistantMsgId && m.id !== userMsg.id)
+          );
+          setIsStreaming(false);
+          return;
+        }
+        setImageStatus('Generating image with @cf/black-forest-labs/flux-1-schnell...');
         const data = await api.generateImage({
           prompt: text,
-          referenceFile: activeRefFile,
+          referenceFile: null,
           signal: controller.signal,
         });
         if (imageRefPreview) URL.revokeObjectURL(imageRefPreview);
@@ -317,8 +364,9 @@ export default function ChatPage({
           conversationId: isGuest ? null : conversationId,
           message: text,
           attachments: currentAttachments,
+          regenerate: isRegenerate,
           history: isGuest
-            ? messages
+            ? baseHistory
                 .filter((m) => m && typeof m.content === 'string' && m.content.trim())
                 .slice(-9)
                 .map((m) => ({ role: m.role, content: m.content }))
@@ -396,7 +444,9 @@ export default function ChatPage({
             }
             setError(err.message);
             setMessages((prev) =>
-              prev.filter((m) => !(m.id === assistantMsgId && !m.content))
+              restoreSnapshot && !receivedFirstToken
+                ? restoreSnapshot
+                : prev.filter((m) => !(m.id === assistantMsgId && !m.content))
             );
             setIsStreaming(false);
           },
@@ -413,7 +463,9 @@ export default function ChatPage({
         setError(err.message || 'Failed to communicate with Gnanesh AI backend.');
       }
       setMessages((prev) =>
-        prev.filter((m) => !(m.id === assistantMsgId && !m.content))
+        restoreSnapshot && !receivedFirstToken
+          ? restoreSnapshot
+          : prev.filter((m) => !(m.id === assistantMsgId && !m.content))
       );
     } finally {
       setImageStatus('');
@@ -464,10 +516,13 @@ export default function ChatPage({
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 8 }}>
                       {msg.attachments
                         .filter((f) => f.type === 'generated-image')
-                        .map((img, idx) => (
+                        .map((img, idx) => {
+                          const safeImgSrc = getSafeChatImageSrc(img, resolveApiUrl);
+                          if (!safeImgSrc) return null;
+                          return (
                           <div key={img.id || idx} className="generated-image-card">
                             <img
-                              src={img.dataUrl ? img.dataUrl : resolveApiUrl(img.url)}
+                              src={safeImgSrc}
                               alt={img.prompt || 'Generated AI image'}
                               className="generated-image-preview"
                             />
@@ -478,7 +533,7 @@ export default function ChatPage({
                                   : `${img.provider === 'local-sd' ? 'Local SD' : 'Pollinations AI'} • ${img.width}×${img.height}`}
                               </span>
                               <a
-                                href={img.dataUrl ? img.dataUrl : resolveApiUrl(img.url)}
+                                href={safeImgSrc}
                                 download={img.name || 'gnanesh-ai-image.png'}
                                 className="btn-ghost"
                                 style={{ textDecoration: 'none' }}
@@ -488,7 +543,8 @@ export default function ChatPage({
                               </a>
                             </div>
                           </div>
-                        ))}
+                          );
+                        })}
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                         {msg.attachments
                           .filter(

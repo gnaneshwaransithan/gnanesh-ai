@@ -1373,12 +1373,16 @@ export async function recordAndBuildPriceHistory({
       );
     }
 
-    const rawRows = await dbClient.query(
+    const rawRowsDesc = await dbClient.query(
       `SELECT retailer, url, price, original_price, currency, availability, checked_at
        FROM product_price_history
        WHERE product_key = ?
-       ORDER BY checked_at ASC`,
+       ORDER BY checked_at DESC
+       LIMIT 1000`,
       [productKey]
+    );
+    const rawRows = [...(rawRowsDesc || [])].sort((a, b) =>
+      String(a?.checked_at || '').localeCompare(String(b?.checked_at || ''))
     );
 
     if (!rawRows || rawRows.length === 0) {

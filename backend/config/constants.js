@@ -18,7 +18,8 @@ export const CLOUDFLARE_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN || '';
 export const CORS_ORIGIN = process.env.CORS_ORIGIN || 'http://localhost:5173';
 export const DATABASE_URL = process.env.DATABASE_URL || '';
 export const JWT_SECRET =
-  process.env.JWT_SECRET || 'dev-only-insecure-secret-change-in-production';
+  process.env.JWT_SECRET ||
+  (NODE_ENV === 'production' ? '' : 'dev-only-insecure-secret-change-in-production');
 export const AUTH_COOKIE_NAME = 'gnanesh_token';
 export const CSRF_COOKIE_NAME = 'gnanesh_csrf';
 export const GUEST_COOKIE_NAME = 'gnanesh_guest';
