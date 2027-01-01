@@ -22,6 +22,7 @@ const SettingsPage = lazy(() => import('./pages/SettingsPage.jsx'));
 const DocumentStudioPage = lazy(() => import('./pages/DocumentStudioPage.jsx'));
 const ImageStudioPage = lazy(() => import('./pages/ImageStudioPage.jsx'));
 const WebsiteAuditorPage = lazy(() => import('./pages/WebsiteAuditorPage.jsx'));
+const SecurityAuditorPage = lazy(() => import('./pages/SecurityAuditorPage.jsx'));
 const LanguageWritingPage = lazy(() => import('./pages/LanguageWritingPage.jsx'));
 const ProductComparisonPage = lazy(() => import('./pages/ProductComparisonPage.jsx'));
 const VoiceChatPage = lazy(() => import('./pages/VoiceChatPage.jsx'));
@@ -31,6 +32,26 @@ const NotesPage = lazy(() => import('./pages/NotesPage.jsx'));
 const ResumeShortlisterPage = lazy(() => import('./pages/ResumeShortlisterPage.jsx'));
 const CandidateMatchDetailsPage = lazy(() => import('./pages/CandidateMatchDetailsPage.jsx'));
 const AdminPanelPage = lazy(() => import('./pages/AdminPanelPage.jsx'));
+
+const PRIVATE_ROBOTS_PAGES = new Set([
+  'admin',
+  'settings',
+  'notes',
+  'shortlister',
+  'shortlister-detail',
+  'security',
+  'reminders',
+  'projects',
+  'chat',
+  'workspace',
+  'documents',
+  'images',
+  'auditor',
+  'writing',
+  'prices',
+  'voice',
+  'compare',
+]);
 
 const INITIAL_WORKSPACE_FILES = [
   {
@@ -228,6 +249,22 @@ export default function App() {
     }
     persistPage(typeof window !== 'undefined' ? window.localStorage : null, accessible);
   }, [authChecking, user, allowLocalUnauthed, activePage]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    let meta = document.querySelector('meta[name="robots"]');
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.setAttribute('name', 'robots');
+      document.head.appendChild(meta);
+    }
+    meta.setAttribute(
+      'content',
+      PRIVATE_ROBOTS_PAGES.has(activePage)
+        ? 'noindex, nofollow'
+        : 'index, follow, max-image-preview:large'
+    );
+  }, [activePage]);
 
   useEffect(() => {
     if (authChecking) return;
@@ -505,6 +542,8 @@ export default function App() {
       ['compare', 'image-tools', 'image tools', 'compress', 'resize', 'watermark', 'background', 'crop'],
       ['documents', 'document', 'pdf', 'docx', 'zip', 'merge', 'split'],
       ['images', 'image', 'photo', 'picture', 'draw', 'studio'],
+      ['notes', 'note', 'notes', 'library', 'prompt', 'snippet'],
+      ['security', 'security', 'ssl', 'tls', 'headers', 'dns', 'spf', 'dmarc'],
       ['shortlister', 'shortlister', 'resume', 'candidate'],
       ['auditor', 'auditor', 'audit', 'seo'],
       ['writing', 'writing', 'translate', 'grammar', 'email'],
@@ -595,6 +634,36 @@ export default function App() {
     } catch {
       // ignore
     }
+  };
+
+  const handleImportProjects = async (projectList) => {
+    if (!user) {
+      return {
+        persisted: false,
+        imported: 0,
+        failed: 0,
+        message: 'Sign in to save multi-project JSON backups. Opened the first project in Workspace.',
+      };
+    }
+    let imported = 0;
+    let failed = 0;
+    for (const proj of projectList) {
+      try {
+        await api.createProject({
+          name: proj.name,
+          language: proj.files?.[0]?.language || 'javascript',
+          activeFile: proj.activeFile || proj.files?.[0]?.name || '',
+          files: proj.files,
+        });
+        imported += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    if (imported > 0) {
+      await loadProjects();
+    }
+    return { persisted: true, imported, failed };
   };
 
   useEffect(() => {
@@ -875,6 +944,7 @@ export default function App() {
               projects={projects}
               onOpenProject={handleOpenProject}
               onDeleteProject={handleDeleteProject}
+              onImportProjects={handleImportProjects}
               health={health}
             />
           )}
@@ -886,6 +956,8 @@ export default function App() {
           {activePage === 'images' && <ImageStudioPage />}
 
           {activePage === 'auditor' && <WebsiteAuditorPage />}
+
+          {activePage === 'security' && <SecurityAuditorPage user={user} />}
 
           {activePage === 'writing' && <LanguageWritingPage />}
 
@@ -947,6 +1019,7 @@ export default function App() {
               onChangeTheme={setTheme}
               projects={projects}
               health={health}
+              onOpenReminders={() => handleNavigate('reminders')}
               onSettingsUpdated={(updated) => {
                 setSettings(updated);
                 setSelectedModel(updated.defaultModel);

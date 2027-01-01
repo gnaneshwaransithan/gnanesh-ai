@@ -134,12 +134,15 @@ export function buildPreviewDocument(files = [], entryHtmlName = '') {
   });
 
   const bridge = buildRuntimeBridgeScript();
+  const previewCsp =
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\'; style-src \'unsafe-inline\' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; img-src data: blob: https:; media-src data: blob:; connect-src \'none\'; form-action \'none\'; base-uri \'none\'; object-src \'none\';">';
+  const injectedHead = `${previewCsp}\n${bridge}`;
   if (/<head\b[^>]*>/i.test(html)) {
-    html = html.replace(/<head\b[^>]*>/i, (m) => `${m}\n${bridge}`);
+    html = html.replace(/<head\b[^>]*>/i, (m) => `${m}\n${injectedHead}`);
   } else if (/<html\b[^>]*>/i.test(html)) {
-    html = html.replace(/<html\b[^>]*>/i, (m) => `${m}\n<head>${bridge}</head>`);
+    html = html.replace(/<html\b[^>]*>/i, (m) => `${m}\n<head>${injectedHead}</head>`);
   } else {
-    html = `<!DOCTYPE html><html><head><meta charset="utf-8">${bridge}</head><body>${html}</body></html>`;
+    html = `<!DOCTYPE html><html><head><meta charset="utf-8">${injectedHead}</head><body>${html}</body></html>`;
   }
 
   return {
@@ -203,4 +206,41 @@ export function mergeGeneratedFiles(existingFiles = [], generatedFiles = []) {
   }
 
   return { files: next, created, updated };
+}
+
+/**
+ * Build an isolated sandboxed JS runner srcDoc that executes user code inside an inline
+ * `<script>` tag wrapped in try/catch — avoiding `new Function()` / `eval()` so strict
+ * CSP without `'unsafe-eval'` works in production.
+ */
+export function buildJsRunnerSrcDoc(code = '', runId = '') {
+  const safeUserCode = escapeInlineClosingTag(String(code || ''), 'script');
+  const safeRunId = JSON.stringify(String(runId || ''));
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none';"></head><body><script>
+      (function () {
+        var logs = [];
+        var fmt = function (v) {
+          if (typeof v === 'object' && v !== null) {
+            try { return JSON.stringify(v); } catch (_) { return String(v); }
+          }
+          return String(v);
+        };
+        var console = {
+          log: function () { logs.push('> ' + Array.prototype.map.call(arguments, fmt).join(' ')); },
+          warn: function () { logs.push('> [warn] ' + Array.prototype.map.call(arguments, fmt).join(' ')); },
+          error: function () { logs.push('> [error] ' + Array.prototype.map.call(arguments, fmt).join(' ')); },
+        };
+        window.addEventListener('error', function (ev) {
+          parent.postMessage({ type: 'gnanesh-ws-run', runId: ${safeRunId}, ok: false, error: ev && ev.message ? ev.message : 'Runtime error', logs: logs }, '*');
+        });
+        try {
+          (function (console) {
+            ${safeUserCode}
+          })(console);
+          parent.postMessage({ type: 'gnanesh-ws-run', runId: ${safeRunId}, ok: true, logs: logs }, '*');
+        } catch (err) {
+          parent.postMessage({ type: 'gnanesh-ws-run', runId: ${safeRunId}, ok: false, error: err && err.message ? err.message : String(err), logs: logs }, '*');
+        }
+      })();
+    <\/script></body></html>`;
 }

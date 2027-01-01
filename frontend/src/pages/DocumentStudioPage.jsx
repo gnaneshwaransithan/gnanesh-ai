@@ -67,6 +67,14 @@ function buildContentJsonFromMarkdown(title, markdown) {
   return { title: title || 'Document Insights', sections };
 }
 
+function csvSafeCell(val) {
+  let str = String(val ?? '').trim();
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
 function extractCsvFromMarkdown(markdown) {
   const lines = String(markdown || '').split('\n');
   const tableRows = [];
@@ -80,7 +88,7 @@ function extractCsvFromMarkdown(markdown) {
     const cells = line
       .slice(1, -1)
       .split('|')
-      .map((c) => `"${c.trim().replace(/"/g, '""')}"`);
+      .map((c) => csvSafeCell(c));
     tableRows.push(cells.join(','));
   }
   if (tableRows.length > 0) return tableRows.join('\n');
@@ -93,11 +101,11 @@ function extractCsvFromMarkdown(markdown) {
       const cleaned = l.replace(/^[-*#>\s]+/, '');
       const colonIdx = cleaned.indexOf(':');
       if (colonIdx > 0 && colonIdx < 48) {
-        const k = cleaned.slice(0, colonIdx).trim().replace(/"/g, '""');
-        const v = cleaned.slice(colonIdx + 1).trim().replace(/"/g, '""');
-        fallbackRows.push(`"${k}","${v}"`);
+        const k = csvSafeCell(cleaned.slice(0, colonIdx));
+        const v = csvSafeCell(cleaned.slice(colonIdx + 1));
+        fallbackRows.push(`${k},${v}`);
       } else {
-        fallbackRows.push(`"Line ${idx + 1}","${cleaned.replace(/"/g, '""')}"`);
+        fallbackRows.push(`${csvSafeCell(`Line ${idx + 1}`)},${csvSafeCell(cleaned)}`);
       }
     });
   return fallbackRows.join('\n');
@@ -351,7 +359,16 @@ export default function DocumentStudioPage({ selectedModel, previewMode = false 
     if (!file || !selectedDocId) return;
     if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
       const blobUrl = URL.createObjectURL(file);
-      setLocalPdfUrls((prev) => ({ ...prev, [selectedDocId]: blobUrl }));
+      setLocalPdfUrls((prev) => {
+        if (prev[selectedDocId]) {
+          try {
+            URL.revokeObjectURL(prev[selectedDocId]);
+          } catch {
+            // ignore
+          }
+        }
+        return { ...prev, [selectedDocId]: blobUrl };
+      });
     }
   };
 

@@ -204,6 +204,18 @@ export default function Sidebar({
         </button>
         <button
           type="button"
+          className={`nav-item ${activePage === 'security' ? 'active' : ''}`}
+          onClick={() => handleNav('security')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <ShieldCheck size={15} />
+            <span>AI Security Auditor</span>
+          </span>
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
+        </button>
+        <button
+          type="button"
           className={`nav-item ${activePage === 'writing' ? 'active' : ''}`}
           onClick={() => handleNav('writing')}
           style={{ justifyContent: 'space-between' }}

@@ -10,6 +10,9 @@ export function errorHandler(err, req, res, _next) {
       if (reqPath.includes('/shortlister')) {
         return res.status(400).json({ error: 'Resume PDF exceeds the 5 MB maximum size.' });
       }
+      if (reqPath.includes('/notes')) {
+        return res.status(400).json({ error: 'Notes file exceeds the 10 MB maximum size.' });
+      }
       if (reqPath.includes('/documents') || reqPath.includes('/tools/compare') || reqPath.includes('/tools/convert')) {
         return res.status(400).json({ error: 'Document file exceeds the 10 MB maximum size.' });
       }
@@ -18,6 +21,12 @@ export function errorHandler(err, req, res, _next) {
     if (err.code === 'LIMIT_FILE_COUNT') {
       if (reqPath.includes('/images') || reqPath.includes('/upload-image') || reqPath.includes('/documents')) {
         return res.status(400).json({ error: 'Only 1 file can be uploaded at a time.' });
+      }
+      if (reqPath.includes('/tools/compare')) {
+        return res.status(400).json({ error: 'Too many files uploaded at once (max 2).' });
+      }
+      if (reqPath.includes('/notes')) {
+        return res.status(400).json({ error: 'Too many files uploaded at once (max 5).' });
       }
       if (reqPath.includes('/shortlister') || reqPath.includes('/tools/convert')) {
         return res.status(400).json({ error: 'Too many files uploaded at once (max 10).' });

@@ -37,6 +37,8 @@ export async function validateServiceUrl(rawUrl, label, options = {}) {
   if (
     !host ||
     host === '169.254.169.254' ||
+    host === '::ffff:169.254.169.254' ||
+    host === '::ffff:a9fe:a9fe' ||
     host === 'metadata.google.internal' ||
     host === 'metadata.goog' ||
     host === 'metadata' ||
@@ -103,8 +105,17 @@ export async function saveSettings(req, res, next) {
       });
     }
 
-    if (typeof defaultModel === 'string' && defaultModel.trim()) {
-      updates.defaultModel = defaultModel.trim();
+    if (defaultModel !== undefined) {
+      if (typeof defaultModel !== 'string') {
+        return res.status(400).json({ error: 'defaultModel must be a string.' });
+      }
+      const cleanModel = defaultModel.trim();
+      if (cleanModel.length > 120) {
+        return res.status(400).json({ error: 'defaultModel must be 120 characters or fewer.' });
+      }
+      if (cleanModel) {
+        updates.defaultModel = cleanModel;
+      }
     }
     if (['auto', 'english', 'tamil', 'tanglish'].includes(responseLanguage)) {
       updates.responseLanguage = responseLanguage;
@@ -146,7 +157,17 @@ export async function testOllamaConnection(req, res, next) {
       // Revalidate DB-stored URL in production before issuing outbound health probe
       url = await validateServiceUrl(url, 'Ollama URL');
     }
-    const model = req.body?.defaultModel?.trim() || settings.defaultModel;
+    let model = settings.defaultModel;
+    if (req.body?.defaultModel !== undefined) {
+      if (typeof req.body.defaultModel !== 'string') {
+        return res.status(400).json({ error: 'defaultModel must be a string.' });
+      }
+      const cleanModel = req.body.defaultModel.trim();
+      if (cleanModel.length > 120) {
+        return res.status(400).json({ error: 'defaultModel must be 120 characters or fewer.' });
+      }
+      if (cleanModel) model = cleanModel;
+    }
     const result = await checkOllamaHealth(url, model, { bypassCache: true });
     res.json(result);
   } catch (err) {

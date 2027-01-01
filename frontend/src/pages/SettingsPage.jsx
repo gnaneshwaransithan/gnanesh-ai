@@ -58,9 +58,9 @@ const VOICE_OPTIONS = [
 const QUICK_MENU = [
   { id: 'ai', label: 'AI Brain & Model', icon: Brain },
   { id: 'lang', label: 'Language & Voice', icon: Globe },
+  { id: 'notifications', label: 'Notifications', icon: Bell },
   { id: 'appearance', label: 'Appearance & Themes', icon: Palette },
   { id: 'privacy', label: 'Privacy & Storage', icon: Lock },
-  { id: 'notifications', label: 'Notifications & Alerts', icon: Bell },
 ];
 
 function loadUiPrefs() {
@@ -88,6 +88,7 @@ export default function SettingsPage({
   projects = [],
   health,
   onSettingsUpdated,
+  onOpenReminders,
 }) {
   const savedUiPrefs = loadUiPrefs();
 
@@ -110,6 +111,11 @@ export default function SettingsPage({
   const [activeCategory, setActiveCategory] = useState('ai');
 
   const [testing, setTesting] = useState(false);
+  const [notifPermission, setNotifPermission] = useState(() =>
+    typeof window !== 'undefined' && typeof window.Notification !== 'undefined'
+      ? window.Notification.permission
+      : 'unsupported'
+  );
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState(null);
   const [saveMsg, setSaveMsg] = useState('');
@@ -129,7 +135,13 @@ export default function SettingsPage({
     }
   }, [settings]);
 
+  const skipPersistRef = React.useRef(false);
+
   useEffect(() => {
+    if (skipPersistRef.current) {
+      skipPersistRef.current = false;
+      return;
+    }
     try {
       localStorage.setItem(
         PREFS_META_KEY,
@@ -229,9 +241,33 @@ export default function SettingsPage({
   };
 
   const handleClearCache = () => {
+    const differsFromDefaults =
+      displayRole !== 'AI Developer & Creator' ||
+      voicePerson !== 'rahul-en-IN' ||
+      uiScale !== 'normal' ||
+      advancedMode !== false;
+    if (differsFromDefaults) {
+      skipPersistRef.current = true;
+    }
+    try {
+      const cacheKeys = [
+        PREFS_META_KEY,
+        'gnanesh_ai_pinned_projects_v1',
+        'gnanesh_ai_deleted_projects_v1',
+      ];
+      for (const k of cacheKeys) {
+        window.localStorage.removeItem(k);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    setDisplayRole('AI Developer & Creator');
+    setVoicePerson('rahul-en-IN');
+    setUiScale('normal');
+    setAdvancedMode(false);
     setTestResult(null);
     setError('');
-    setSaveMsg('Temporary UI cache cleared.');
+    setSaveMsg('Temporary UI cache and browser preferences cleared. Account data in database is unchanged.');
   };
 
   const jumpToCategory = (catId) => {
@@ -585,10 +621,10 @@ export default function SettingsPage({
             {/* Bottom 2-Column Row */}
             <div className="settings-dual-grid">
               <section id="settings-sec-privacy" className="card settings-card">
-                <div className="settings-card-title">Local Storage &amp; Data Privacy</div>
+                <div className="settings-card-title">Storage &amp; Data Privacy</div>
                 <div className="settings-privacy-note">
                   <Check size={14} color="#16A34A" />
-                  <span>All project data is stored 100% locally on this device.</span>
+                  <span>Projects and settings are saved in {accountDbLabel.replace(' Account', '')}; UI preferences stay in your browser.</span>
                 </div>
                 <div className="settings-privacy-actions">
                   <button
@@ -644,7 +680,7 @@ export default function SettingsPage({
                   </button>
                 </div>
 
-                <div id="settings-sec-notifications" className="settings-seg-row">
+                <div className="settings-seg-row">
                   {[
                     { id: 'small', label: 'Small' },
                     { id: 'normal', label: 'Normal' },
@@ -663,6 +699,54 @@ export default function SettingsPage({
                 </div>
               </section>
             </div>
+
+            <section id="settings-sec-notifications" className="card settings-card">
+              <div className="settings-card-title">Notifications</div>
+              <div className="settings-privacy-note">
+                <Bell size={14} color="#6366F1" />
+                <span>
+                  Browser notification status:{' '}
+                  <strong>
+                    {notifPermission === 'granted'
+                      ? 'Enabled'
+                      : notifPermission === 'denied'
+                        ? 'Blocked in browser settings'
+                        : notifPermission === 'unsupported'
+                          ? 'Not supported in this browser'
+                          : 'Not yet enabled'}
+                  </strong>
+                  . Email, WhatsApp, and Web Push reminder channels are managed in Smart Reminders.
+                </span>
+              </div>
+              <div className="settings-privacy-actions">
+                {notifPermission !== 'unsupported' && notifPermission !== 'granted' && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={async () => {
+                      try {
+                        const result = await window.Notification.requestPermission();
+                        setNotifPermission(result);
+                      } catch {
+                        // ignore permission errors
+                      }
+                    }}
+                  >
+                    <Bell size={13} />
+                    <span>Enable Browser Notifications</span>
+                  </button>
+                )}
+                {typeof onOpenReminders === 'function' && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={onOpenReminders}
+                  >
+                    <span>Manage Reminder Channels</span>
+                  </button>
+                )}
+              </div>
+            </section>
 
             {error && (
               <div className="alert alert-error">

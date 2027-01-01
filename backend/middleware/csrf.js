@@ -38,6 +38,11 @@ export function issueCsrfToken(res) {
   return token;
 }
 
+export function noStoreApi(_req, res, next) {
+  res.setHeader('Cache-Control', 'private, no-store');
+  return next();
+}
+
 export function requireCsrf(req, res, next) {
   if (SAFE_METHODS.has(req.method)) {
     return next();
@@ -46,7 +51,7 @@ export function requireCsrf(req, res, next) {
   // Strict Origin check when Origin header is present
   const origin = req.headers.origin;
   if (origin && !isOriginAllowed(origin)) {
-    return res.status(403).json({ error: 'Request origin is not allowed.' });
+    return res.status(403).json({ error: 'Request origin is not allowed.', code: 'ORIGIN_NOT_ALLOWED' });
   }
 
   // Login, Register, and Google OAuth handoff exchange
@@ -66,13 +71,13 @@ export function requireCsrf(req, res, next) {
     typeof headerToken !== 'string' ||
     !cookieToken
   ) {
-    return res.status(403).json({ error: 'Invalid or missing CSRF token.' });
+    return res.status(403).json({ error: 'Invalid or missing CSRF token.', code: 'CSRF_INVALID' });
   }
 
   const cookieBuf = Buffer.from(cookieToken, 'utf8');
   const headerBuf = Buffer.from(headerToken, 'utf8');
   if (cookieBuf.length !== headerBuf.length || !crypto.timingSafeEqual(cookieBuf, headerBuf)) {
-    return res.status(403).json({ error: 'CSRF token mismatch.' });
+    return res.status(403).json({ error: 'CSRF token mismatch.', code: 'CSRF_INVALID' });
   }
 
   return next();

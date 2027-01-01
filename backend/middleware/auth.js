@@ -529,8 +529,13 @@ export async function requireAuth(req, res, next) {
 
     req.user = { ...user, is_active: 1 };
     return next();
-  } catch {
-    return res.status(401).json({ error: 'Invalid or expired authentication session.' });
+  } catch (err) {
+    const jwtErrorNames = new Set(['JsonWebTokenError', 'TokenExpiredError', 'NotBeforeError']);
+    if (jwtErrorNames.has(err?.name)) {
+      clearStaleAuthCookie(res);
+      return res.status(401).json({ error: 'Invalid or expired authentication session.' });
+    }
+    return next(err);
   }
 }
 
@@ -660,4 +665,13 @@ export const apiRateLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many API requests. Please try again shortly.' },
+});
+
+export const securityScanRateLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.user?.id || ipKeyGenerator(req.ip),
+  message: { error: 'Security scan rate limit exceeded (10 scans per 5 minutes). Please try again shortly.' },
 });

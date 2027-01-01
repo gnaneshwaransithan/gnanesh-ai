@@ -14,9 +14,12 @@ import {
   Mic,
   Play,
   Settings,
+  ShieldCheck,
   ShoppingBag,
   Star,
+  StickyNote,
   TrendingUp,
+  Users,
   Wand2,
   Zap,
 } from 'lucide-react';
@@ -69,6 +72,33 @@ const FEATURE_CARDS = [
     icon: Globe,
     gradient: 'linear-gradient(135deg, #00D2FF, #6366F1)',
     tint: 'linear-gradient(180deg, rgba(0, 210, 255, 0.08) 0%, rgba(255,255,255,0) 65%)',
+  },
+  {
+    id: 'security',
+    title: 'AI Security Auditor',
+    desc: 'Inspect SSL/TLS, security headers, DNS, SPF/DMARC, cookies, and WordPress risks.',
+    pill: 'Security',
+    icon: ShieldCheck,
+    gradient: 'linear-gradient(135deg, #0EA5E9, #4F46E5)',
+    tint: 'linear-gradient(180deg, rgba(14, 165, 233, 0.08) 0%, rgba(255,255,255,0) 65%)',
+  },
+  {
+    id: 'notes',
+    title: 'Notes & Library',
+    desc: 'Organize prompts, code snippets, documents, images, and ideas in nested folders.',
+    pill: 'Personal',
+    icon: StickyNote,
+    gradient: 'linear-gradient(135deg, #6366F1, #0EA5E9)',
+    tint: 'linear-gradient(180deg, rgba(99, 102, 241, 0.08) 0%, rgba(255,255,255,0) 65%)',
+  },
+  {
+    id: 'shortlister',
+    title: 'Resume Shortlister',
+    desc: 'Screen candidate resumes, review score breakdowns, and export evaluation PDFs.',
+    pill: 'Recruiting',
+    icon: Users,
+    gradient: 'linear-gradient(135deg, #10B981, #2563EB)',
+    tint: 'linear-gradient(180deg, rgba(16, 185, 129, 0.08) 0%, rgba(255,255,255,0) 65%)',
   },
   {
     id: 'writing',
@@ -183,13 +213,18 @@ export default function DashboardPage({
               </button>
             </div>
           </div>
-          <img
-            src="/hero-banner-art.png?v=15"
-            alt="Gnanesh AI Assistant Robot"
-            width={1024}
-            height={576}
-            className="hero-robot-img"
-          />
+          <picture>
+            <source srcSet="/hero-banner-art.webp?v=1" type="image/webp" />
+            <img
+              src="/hero-banner-art.jpg"
+              alt="Gnanesh AI Assistant Robot"
+              width={1024}
+              height={576}
+              fetchpriority="high"
+              decoding="async"
+              className="hero-robot-img"
+            />
+          </picture>
         </section>
 
         {/* Feature Cards Grid */}

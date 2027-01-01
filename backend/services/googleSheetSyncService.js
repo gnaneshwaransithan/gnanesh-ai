@@ -1099,6 +1099,21 @@ function mapRowValues(headers, rowArr, mapping) {
   };
 }
 
+async function safeMigrateLegacySourceRowKey(dbClient, candidateId, ownerUserId, sourceRowKey, nowIso) {
+  try {
+    await dbClient.execute(
+      `UPDATE shortlist_candidates SET source_row_key = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
+      [sourceRowKey, nowIso, candidateId, ownerUserId]
+    );
+    return { migrated: true, conflict: false };
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
+      return { migrated: false, conflict: true };
+    }
+    throw err;
+  }
+}
+
 export async function syncConnectionRows(
   userId,
   connectionId,
@@ -1183,26 +1198,6 @@ export async function syncConnectionRows(
       if (rowArr.every((cell) => !String(cell ?? '').trim())) continue;
 
       const rowNumber = i + 2;
-      const sourceRowKey = `${conn.spreadsheet_id}:${conn.worksheet_name}:row:${rowNumber}`;
-
-      // Duplicate row prevention before downloading PDF or calling Gemini.
-      // Uses stable row key `${spreadsheet_id}:${worksheet_name}:row:${rowNumber}`.
-      // Handles edited responses safely in place (zero duplicates):
-      // - Unchanged non-failed row -> skipped as duplicate.
-      // - Metadata-only edit (same drive_file_id) -> updates contact/metadata fields in place
-      //   while preserving recruiter decision, score, and stored PDF.
-      // - Resume link replaced (drive_file_id changed) -> re-downloads & re-analyzes in place
-      //   without deleting valid existing data on download failure.
-      // - Failed row (non-scanned) -> retried on manual/initial sync, or auto-sync when edited.
-      const existingByRow = await dbClient.queryOne(
-        `SELECT id, status, job_id, full_name, email, phone, experience_label, applied_position,
-                portfolio_url, submitted_skills_json, resume_storage_path, resume_filename,
-                drive_file_id, analysis_error
-         FROM shortlist_candidates
-         WHERE user_id = ? AND source_connection_id = ? AND source_row_key = ?`,
-        [ownerUserId, connectionId, sourceRowKey]
-      );
-
       const rowData = mapRowValues(headers, rowArr, mapping);
       const normalizedPortfolio = normalizeSubmittedPortfolioUrl(rowData.portfolioUrl);
       const portfolioUrlValue = normalizedPortfolio?.url || null;
@@ -1220,12 +1215,75 @@ export async function syncConnectionRows(
       const submittedSkillsJson = JSON.stringify(submittedSkills);
 
       let appliedAt = new Date().toISOString();
+      let hasExplicitAppliedAt = false;
       if (rowData.appliedAt) {
         const parsedDate = new Date(rowData.appliedAt);
-        if (!Number.isNaN(parsedDate.getTime())) appliedAt = parsedDate.toISOString();
+        if (!Number.isNaN(parsedDate.getTime())) {
+          appliedAt = parsedDate.toISOString();
+          hasExplicitAppliedAt = true;
+        }
       }
 
       const fileId = extractDriveFileId(rowData.resumeUrl);
+      const normalizedFullName = String(rowData.fullName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      const legacyRowKey = `${conn.spreadsheet_id}:${conn.worksheet_name}:row:${rowNumber}`;
+      // Prefer immutable Google Form submission identity (at least two attributes) so BOTH
+      // row deletion/reordering AND resume-link edits map cleanly without colliding on shared fileIds.
+      const stableIdentity =
+        hasExplicitAppliedAt && email
+          ? `${appliedAt}|${email.toLowerCase()}`
+          : hasExplicitAppliedAt && fileId
+            ? `${appliedAt}|${fileId}`
+            : email && fileId
+              ? `${email.toLowerCase()}|${fileId}`
+              : normalizedFullName && fileId
+                ? `${normalizedFullName}|${fileId}`
+                : '';
+      const sourceRowKey = stableIdentity
+        ? `${conn.spreadsheet_id}:${conn.worksheet_name}:fp:${crypto.createHash('sha256').update(stableIdentity).digest('hex').slice(0, 24)}`
+        : legacyRowKey;
+
+      // Duplicate row prevention before downloading PDF or calling Gemini.
+      // Prefers stable content-derived fingerprint key so deleting/reordering sheet rows
+      // never overwrites an unrelated candidate. Falls back to legacy `:row:<N>` key ONLY
+      // when email/appliedAt or drive_file_id confirms it is the same applicant.
+      let matchedLegacyRow = false;
+      let existingByRow = await dbClient.queryOne(
+        `SELECT id, status, job_id, full_name, email, phone, experience_label, applied_position,
+                portfolio_url, submitted_skills_json, resume_storage_path, resume_filename,
+                drive_file_id, analysis_error, created_at
+         FROM shortlist_candidates
+         WHERE user_id = ? AND source_connection_id = ? AND source_row_key = ?`,
+        [ownerUserId, connectionId, sourceRowKey]
+      );
+      if (!existingByRow && sourceRowKey !== legacyRowKey) {
+        const legacyCandidate = await dbClient.queryOne(
+          `SELECT id, status, job_id, full_name, email, phone, experience_label, applied_position,
+                  portfolio_url, submitted_skills_json, resume_storage_path, resume_filename,
+                  drive_file_id, analysis_error, created_at
+           FROM shortlist_candidates
+           WHERE user_id = ? AND source_connection_id = ? AND source_row_key = ?`,
+          [ownerUserId, connectionId, legacyRowKey]
+        );
+        if (legacyCandidate) {
+          const emailLower = email ? email.toLowerCase() : '';
+          const existingEmailLower = legacyCandidate.email ? String(legacyCandidate.email).toLowerCase() : '';
+          const sameEmail = Boolean(emailLower && existingEmailLower && emailLower === existingEmailLower);
+          const emailConflicts = Boolean(emailLower && existingEmailLower && emailLower !== existingEmailLower);
+          const sameDrive = Boolean(fileId && legacyCandidate.drive_file_id && fileId === String(legacyCandidate.drive_file_id).trim());
+          const existingCreatedMs = legacyCandidate.created_at ? new Date(legacyCandidate.created_at).getTime() : NaN;
+          const rowAppliedMs = hasExplicitAppliedAt ? new Date(appliedAt).getTime() : NaN;
+          const sameTimestampIfPresent =
+            !hasExplicitAppliedAt ||
+            Number.isNaN(existingCreatedMs) ||
+            Number.isNaN(rowAppliedMs) ||
+            Math.abs(existingCreatedMs - rowAppliedMs) < 24 * 60 * 60 * 1000;
+          if ((sameEmail && sameTimestampIfPresent) || (sameDrive && !emailConflicts && sameTimestampIfPresent)) {
+            existingByRow = legacyCandidate;
+            matchedLegacyRow = true;
+          }
+        }
+      }
       const existingDriveId = String(existingByRow?.drive_file_id || '').trim() || null;
       const driveFileChanged = Boolean(existingByRow && fileId && fileId !== existingDriveId);
       const nextFullName = rowData.fullName.slice(0, 120);
@@ -1257,26 +1315,39 @@ export async function syncConnectionRows(
 
       if (existingByRow && !isRetryableFailedRow && !driveFileChanged) {
         if (metadataChanged) {
-          await dbClient.execute(
-            `UPDATE shortlist_candidates
-             SET full_name = ?, email = ?, phone = ?, experience_label = ?,
-                 applied_position = ?, portfolio_url = ?, submitted_skills_json = ?, updated_at = ?
-             WHERE id = ? AND user_id = ?`,
-            [
-              nextFullName,
-              email,
-              nextPhone,
-              nextExp,
-              appliedRoleLabel ? appliedRoleLabel.slice(0, 120) : existingByRow.applied_position,
-              portfolioUrlValue,
-              submittedSkillsJson,
-              nowIso,
-              existingByRow.id,
-              ownerUserId,
-            ]
-          );
-          updatedCount += 1;
+          try {
+            await dbClient.execute(
+              `UPDATE shortlist_candidates
+               SET full_name = ?, email = ?, phone = ?, experience_label = ?,
+                   applied_position = ?, portfolio_url = ?, submitted_skills_json = ?,
+                   source_row_key = ?, updated_at = ?
+               WHERE id = ? AND user_id = ?`,
+              [
+                nextFullName,
+                email,
+                nextPhone,
+                nextExp,
+                appliedRoleLabel ? appliedRoleLabel.slice(0, 120) : existingByRow.applied_position,
+                portfolioUrlValue,
+                submittedSkillsJson,
+                sourceRowKey,
+                nowIso,
+                existingByRow.id,
+                ownerUserId,
+              ]
+            );
+            updatedCount += 1;
+          } catch (updErr) {
+            if (matchedLegacyRow && isUniqueConstraintError(updErr)) {
+              skippedDuplicateCount += 1;
+            } else {
+              throw updErr;
+            }
+          }
         } else {
+          if (matchedLegacyRow) {
+            await safeMigrateLegacySourceRowKey(dbClient, existingByRow.id, ownerUserId, sourceRowKey, nowIso);
+          }
           skippedDuplicateCount += 1;
         }
         continue;
@@ -1284,6 +1355,9 @@ export async function syncConnectionRows(
 
       const isUpdatingExistingRow = Boolean(existingByRow && (isRetryableFailedRow || driveFileChanged));
       const candidateId = isUpdatingExistingRow ? existingByRow.id : `cand_${crypto.randomUUID()}`;
+      if (isUpdatingExistingRow && matchedLegacyRow) {
+        await safeMigrateLegacySourceRowKey(dbClient, candidateId, ownerUserId, sourceRowKey, nowIso);
+      }
 
       if (!fileId) {
         failedCount += 1;

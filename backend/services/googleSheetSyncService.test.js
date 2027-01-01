@@ -1767,3 +1767,191 @@ test('syncConnectionRows updates edited responses in place without duplicates an
     clearServiceAccountTokenCache();
   }
 });
+
+test('Batch 5: legacy :row:<N> source_row_key migrates to fingerprint on confirmed match without duplicating reordered rows', async () => {
+  const db = createTestDb();
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const tmpDir = path.join(os.tmpdir(), `gnanesh-legacy-mig-${suffix}`);
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const adminId = `admin_leg_${suffix}`;
+  const now = new Date().toISOString();
+  const spreadsheetId = `sheet_leg_${suffix}`;
+  const driveId = `drv_leg_${suffix}_aaaaaaaaaaaa`;
+  const pdfBytes = Buffer.from('%PDF-1.4\nLegacy candidate PDF\n%%EOF');
+
+  const connId = `gconn_leg_${suffix}`;
+  await db.execute(
+    `INSERT INTO shortlist_google_connections
+       (id, user_id, spreadsheet_id, spreadsheet_name, worksheet_name, auth_mode, status, auto_sync_enabled, created_at, updated_at)
+     VALUES (?, ?, ?, 'Legacy Sheet', 'Form responses 1', 'service_account', 'active', 0, ?, ?)`,
+    [connId, adminId, spreadsheetId, now, now]
+  );
+
+  const legacyKey = `${spreadsheetId}:Form responses 1:row:2`;
+  const candId = `cand_leg_${suffix}`;
+  const pdfPath = path.join(tmpDir, `${candId}.pdf`);
+  fs.writeFileSync(pdfPath, pdfBytes);
+  await db.execute(
+    `INSERT INTO shortlist_candidates
+       (id, user_id, job_id, source, source_connection_id, source_row_key, drive_file_id,
+        full_name, email, phone, experience_label, applied_position,
+        resume_filename, resume_storage_path, resume_sha256, resume_size_bytes,
+        match_score, status, created_at, updated_at)
+     VALUES (?, ?, 'job_unconfigured', 'google_sheets_sync', ?, ?, ?, 'Priya Nair', 'priya@example.com',
+             '9998887776', '2 years', 'Developer', 'priya.pdf', ?, 'sha', ?, 82, 'shortlisted', ?, ?)`,
+    [candId, adminId, connId, legacyKey, driveId, pdfPath, pdfBytes.length, now, now]
+  );
+
+  const mockFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('oauth2.googleapis.com/token')) {
+      return makeJsonResponse({ access_token: 'tok-leg', expires_in: 3600 });
+    }
+    if (s.includes('/values/')) {
+      return makeJsonResponse({
+        values: [
+          ['Timestamp', 'Full Name', 'Email', 'Phone', 'Role', 'Experience', 'Resume'],
+          [now, 'Priya Nair', 'priya@example.com', '9998887776', 'Developer', '2 years', `https://drive.google.com/open?id=${driveId}`],
+          [now, 'Priya Nair', 'priya@example.com', '9998887776', 'Developer', '2 years', `https://drive.google.com/open?id=${driveId}`],
+        ],
+      });
+    }
+    if (s.includes('/spreadsheets/')) {
+      return makeJsonResponse({
+        properties: { title: 'Legacy Sheet' },
+        sheets: [{ properties: { title: 'Form responses 1', sheetId: 0 } }],
+      });
+    }
+    return makeJsonResponse({}, 404);
+  };
+
+  try {
+    const res = await syncConnectionRows(adminId, connId, {
+      triggerType: 'manual',
+      centralized: true,
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetch,
+      storageRoot: tmpDir,
+    });
+    assert.equal(res.skippedDuplicateCount, 2);
+    const updatedRow = await db.queryOne('SELECT source_row_key FROM shortlist_candidates WHERE id = ?', [candId]);
+    assert.match(updatedRow.source_row_key, /:fp:[0-9a-f]{24}$/);
+    const countRow = await db.queryOne(
+      'SELECT COUNT(*) AS cnt FROM shortlist_candidates WHERE source_connection_id = ?',
+      [connId]
+    );
+    assert.equal(Number(countRow.cnt), 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    clearServiceAccountTokenCache();
+  }
+});
+
+test('M2: same drive_file_id with conflicting email never overwrites legacy candidate, and unique race on key migration is skipped safely', async () => {
+  const db = createTestDb();
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const tmpDir = path.join(os.tmpdir(), `gnanesh-m2-${suffix}`);
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const adminId = `admin_m2_${suffix}`;
+  const now = new Date().toISOString();
+  const spreadsheetId = `sheet_m2_${suffix}`;
+  const sharedDriveId = `drv_m2_${suffix}_bbbbbbbbbbbb`;
+  const pdfBytes = Buffer.from('%PDF-1.4\nShared PDF content\n%%EOF');
+
+  const connId = `gconn_m2_${suffix}`;
+  await db.execute(
+    `INSERT INTO shortlist_google_connections
+       (id, user_id, spreadsheet_id, spreadsheet_name, worksheet_name, auth_mode, status, auto_sync_enabled, created_at, updated_at)
+     VALUES (?, ?, ?, 'M2 Sheet', 'Form responses 1', 'service_account', 'active', 0, ?, ?)`,
+    [connId, adminId, spreadsheetId, now, now]
+  );
+
+  const legacyKey = `${spreadsheetId}:Form responses 1:row:2`;
+  const origCandId = `cand_m2_orig_${suffix}`;
+  const pdfPath = path.join(tmpDir, `${origCandId}.pdf`);
+  fs.writeFileSync(pdfPath, pdfBytes);
+  await db.execute(
+    `INSERT INTO shortlist_candidates
+       (id, user_id, job_id, source, source_connection_id, source_row_key, drive_file_id,
+        full_name, email, phone, experience_label, applied_position,
+        resume_filename, resume_storage_path, resume_sha256, resume_size_bytes,
+        match_score, status, created_at, updated_at)
+     VALUES (?, ?, 'job_unconfigured', 'google_sheets_sync', ?, ?, ?, 'Original Person', 'original@example.com',
+             '1111111111', '2 years', 'Developer', 'orig.pdf', ?, 'sha', ?, 90, 'shortlisted', ?, ?)`,
+    [origCandId, adminId, connId, legacyKey, sharedDriveId, pdfPath, pdfBytes.length, now, now]
+  );
+
+  const mockFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('oauth2.googleapis.com/token')) {
+      return makeJsonResponse({ access_token: 'tok-m2', expires_in: 3600 });
+    }
+    if (s.includes('/values/')) {
+      return makeJsonResponse({
+        values: [
+          ['Timestamp', 'Full Name', 'Email', 'Phone', 'Role', 'Experience', 'Resume'],
+          [now, 'Different Person', 'different@example.com', '2222222222', 'Developer', '1 year', `https://drive.google.com/open?id=${sharedDriveId}`],
+        ],
+      });
+    }
+    if (s.includes('/spreadsheets/')) {
+      return makeJsonResponse({
+        properties: { title: 'M2 Sheet' },
+        sheets: [{ properties: { title: 'Form responses 1', sheetId: 0 } }],
+      });
+    }
+    if (s.includes('drive/v3/files/')) {
+      if (s.includes('alt=media')) {
+        return {
+          ok: true,
+          status: 200,
+          async arrayBuffer() {
+            return pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength);
+          },
+        };
+      }
+      return makeJsonResponse({ name: 'shared.pdf', mimeType: 'application/pdf', size: pdfBytes.length });
+    }
+    return makeJsonResponse({}, 404);
+  };
+
+  try {
+    await syncConnectionRows(adminId, connId, {
+      triggerType: 'manual',
+      centralized: true,
+      dbClient: db,
+      env: TEST_ENV,
+      fetchImpl: mockFetch,
+      storageRoot: tmpDir,
+      parseDocImpl: async () => ({ extractedText: 'Different Person Developer', metadata: { isScannedPdf: false } }),
+      analyzeImpl: async () => ({
+        fullName: 'Different Person',
+        email: 'different@example.com',
+        phone: '2222222222',
+        experienceLabel: '1 year',
+        matchScore: 55,
+        scoreBreakdown: {},
+        matchedSkills: [],
+        partialSkills: [],
+        missingSkills: [],
+        keyStrengths: [],
+        missingEvidence: [],
+        educationSummary: '',
+        aiSummary: '',
+        analysisModel: 'test',
+        recommendedStatus: 'rejected',
+      }),
+    });
+    const orig = await db.queryOne('SELECT email, full_name, status, match_score FROM shortlist_candidates WHERE id = ?', [origCandId]);
+    assert.equal(orig.email, 'original@example.com');
+    assert.equal(orig.full_name, 'Original Person');
+    assert.equal(orig.status, 'shortlisted');
+    assert.equal(orig.match_score, 90);
+    const totalRow = await db.queryOne('SELECT COUNT(*) AS cnt FROM shortlist_candidates WHERE source_connection_id = ?', [connId]);
+    assert.equal(Number(totalRow.cnt), 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    clearServiceAccountTokenCache();
+  }
+});

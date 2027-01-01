@@ -10,6 +10,29 @@ import {
 export const NOTES_STORAGE_CATEGORY = 'notes-files';
 export const NOTES_LOCAL_DIR = path.join(DATA_DIR, NOTES_STORAGE_CATEGORY);
 export const MAX_NOTE_FILE_BYTES = 10 * 1024 * 1024; // 10 MB per uploaded file
+export const MAX_NOTES_USER_BYTES = Number(process.env.MAX_NOTES_USER_BYTES) || 250 * 1024 * 1024; // 250 MB per user
+
+const notesUserUploadQueues = new Map();
+
+async function withNotesUserUploadLock(userId, fn) {
+  const key = String(userId || '');
+  const prev = notesUserUploadQueues.get(key) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => current, () => current);
+  notesUserUploadQueues.set(key, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (notesUserUploadQueues.get(key) === chained) {
+      notesUserUploadQueues.delete(key);
+    }
+  }
+}
 export const MAX_NOTE_TEXT_CHARS = 250_000;
 export const MAX_TEXT_PREVIEW_BYTES = 200 * 1024;
 
@@ -117,6 +140,8 @@ const EXT_TO_MIME = Object.freeze({
   '.pdf': 'application/pdf',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.doc': 'application/msword',
+  '.rtf': 'application/rtf',
+  '.odt': 'application/vnd.oasis.opendocument.text',
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.xls': 'application/vnd.ms-excel',
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
@@ -137,6 +162,19 @@ const EXT_TO_MIME = Object.freeze({
   '.htm': 'text/plain; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.scss': 'text/plain; charset=utf-8',
+  '.sass': 'text/plain; charset=utf-8',
+  '.java': 'text/plain; charset=utf-8',
+  '.c': 'text/plain; charset=utf-8',
+  '.cpp': 'text/plain; charset=utf-8',
+  '.h': 'text/plain; charset=utf-8',
+  '.hpp': 'text/plain; charset=utf-8',
+  '.go': 'text/plain; charset=utf-8',
+  '.rb': 'text/plain; charset=utf-8',
+  '.rs': 'text/plain; charset=utf-8',
+  '.sh': 'text/plain; charset=utf-8',
+  '.vue': 'text/plain; charset=utf-8',
+  '.svelte': 'text/plain; charset=utf-8',
+  '.env.example': 'text/plain; charset=utf-8',
   '.sql': 'text/plain; charset=utf-8',
   '.xml': 'application/xml; charset=utf-8',
   '.yaml': 'text/plain; charset=utf-8',
@@ -288,13 +326,23 @@ function parseTagsJson(raw) {
 
 function mapItemRow(row) {
   if (!row) return null;
+  const content = row.content || '';
+  const contentLength =
+    row.content_length !== undefined && row.content_length !== null
+      ? Number(row.content_length)
+      : content.length;
+  const contentTruncated = Boolean(
+    row.content_length !== undefined && row.content_length !== null && contentLength > content.length
+  );
   return {
     id: row.id,
     userId: row.user_id,
     folderId: row.folder_id || null,
     title: row.title,
     itemType: row.item_type || 'note',
-    content: row.content || '',
+    content,
+    contentLength,
+    contentTruncated,
     url: row.url || null,
     tags: parseTagsJson(row.tags_json),
     isFavorite: Boolean(row.is_favorite),
@@ -492,21 +540,23 @@ export async function deleteNoteFolder(
   { dbClient = db, localDir = NOTES_LOCAL_DIR, env = process.env, fetchImpl = fetch } = {}
 ) {
   const existing = await assertOwnedFolder(userId, folderId, dbClient);
-  const allUserFolders = await dbClient.query(
-    'SELECT id, parent_id FROM note_folders WHERE user_id = ?',
-    [userId]
-  );
-  const descendants = collectDescendantIds(allUserFolders || [], existing.id);
-  const folderIdsToDelete = [existing.id, ...Array.from(descendants)];
-
-  const placeholders = folderIdsToDelete.map(() => '?').join(', ');
-  const itemsToDelete = await dbClient.query(
-    `SELECT id, storage_filename FROM note_items
-     WHERE user_id = ? AND folder_id IN (${placeholders})`,
-    [userId, ...folderIdsToDelete]
-  );
+  let itemsToDelete = [];
+  let folderIdsToDelete = [existing.id];
 
   const runDelete = async (tx) => {
+    const allUserFolders = await tx.query(
+      'SELECT id, parent_id FROM note_folders WHERE user_id = ?',
+      [userId]
+    );
+    const descendants = collectDescendantIds(allUserFolders || [], existing.id);
+    folderIdsToDelete = [existing.id, ...Array.from(descendants)];
+
+    const placeholders = folderIdsToDelete.map(() => '?').join(', ');
+    itemsToDelete = await tx.query(
+      `SELECT id, storage_filename FROM note_items
+       WHERE user_id = ? AND folder_id IN (${placeholders})`,
+      [userId, ...folderIdsToDelete]
+    );
     await tx.execute(
       `DELETE FROM note_items WHERE user_id = ? AND folder_id IN (${placeholders})`,
       [userId, ...folderIdsToDelete]
@@ -556,6 +606,8 @@ export async function listNoteItems(
     sortBy = 'updated_at',
     sortDir = 'desc',
     limit = 200,
+    offset = 0,
+    includeFullContent = true,
   } = {},
   { dbClient = db } = {}
 ) {
@@ -590,39 +642,65 @@ export async function listNoteItems(
     params.push(cleanType);
   }
 
+  const q = String(search || '').trim().toLowerCase();
+  if (q) {
+    const escaped = q.replace(/[\\%_]/g, '\\$&');
+    const likePattern = `%${escaped}%`;
+    where += ` AND (
+      LOWER(COALESCE(title, '')) LIKE ? ESCAPE '\\'
+      OR LOWER(COALESCE(content, '')) LIKE ? ESCAPE '\\'
+      OR LOWER(COALESCE(filename, '')) LIKE ? ESCAPE '\\'
+      OR LOWER(COALESCE(url, '')) LIKE ? ESCAPE '\\'
+      OR LOWER(COALESCE(item_type, '')) LIKE ? ESCAPE '\\'
+      OR LOWER(COALESCE(tags_json, '')) LIKE ? ESCAPE '\\'
+    )`;
+    params.push(likePattern, likePattern, likePattern, likePattern, likePattern, likePattern);
+  }
+
   const safeDir = String(sortDir || '').toLowerCase() === 'asc' ? 'ASC' : 'DESC';
   let orderClause = `ORDER BY updated_at ${safeDir}, id DESC`;
   if (sortBy === 'name' || sortBy === 'title') {
-    orderClause = `ORDER BY LOWER(title) ${safeDir}, updated_at DESC`;
+    orderClause = `ORDER BY LOWER(title) ${safeDir}, updated_at DESC, id DESC`;
   } else if (sortBy === 'type' || sortBy === 'itemType') {
-    orderClause = `ORDER BY item_type ${safeDir}, LOWER(title) ASC`;
+    orderClause = `ORDER BY item_type ${safeDir}, LOWER(title) ASC, id DESC`;
   }
 
   const safeLimit = Math.max(1, Math.min(500, Number(limit) || 200));
-  const rows = await dbClient.query(
-    `SELECT * FROM note_items ${where} ${orderClause}`,
-    params
+  const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+  const selectCols = includeFullContent
+    ? '*'
+    : `id, user_id, folder_id, title, item_type,
+       SUBSTR(COALESCE(content, ''), 1, 280) AS content,
+       LENGTH(COALESCE(content, '')) AS content_length,
+       url, tags_json, is_favorite, filename, storage_filename,
+       mime_type, file_ext, size_bytes, created_at, updated_at`;
+  const sql =
+    safeOffset > 0
+      ? `SELECT ${selectCols} FROM note_items ${where} ${orderClause} LIMIT ? OFFSET ?`
+      : `SELECT ${selectCols} FROM note_items ${where} ${orderClause} LIMIT ?`;
+  const queryParams = safeOffset > 0 ? [...params, safeLimit, safeOffset] : [...params, safeLimit];
+  const rows = await dbClient.query(sql, queryParams);
+
+  return (rows || []).map(mapItemRow);
+}
+
+export async function getNotesSummaryCounts(userId, { dbClient = db } = {}) {
+  const row = await dbClient.queryOne(
+    `SELECT
+       COUNT(*) AS total_items,
+       SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END) AS favorites,
+       SUM(CASE WHEN item_type = 'prompt' THEN 1 ELSE 0 END) AS prompts,
+       COALESCE(SUM(size_bytes), 0) AS total_bytes
+     FROM note_items
+     WHERE user_id = ?`,
+    [userId]
   );
-
-  let items = (rows || []).map(mapItemRow);
-  const q = String(search || '').trim().toLowerCase();
-  if (q) {
-    items = items.filter((item) => {
-      const hay = [
-        item.title,
-        item.content,
-        item.filename || '',
-        item.url || '',
-        item.itemType,
-        ...item.tags,
-      ]
-        .join(' ')
-        .toLowerCase();
-      return hay.includes(q);
-    });
-  }
-
-  return items.slice(0, safeLimit);
+  return {
+    totalItems: Number(row?.total_items) || 0,
+    favorites: Number(row?.favorites) || 0,
+    prompts: Number(row?.prompts) || 0,
+    totalBytes: Number(row?.total_bytes) || 0,
+  };
 }
 
 export async function getNoteItem(userId, itemId, { dbClient = db } = {}) {
@@ -806,71 +884,103 @@ export async function uploadNoteFile(
     resolvedFolderId = defFolder?.id || null;
   }
 
-  const id = `nitem_${crypto.randomUUID()}`;
-  const storageFilename = `${id}${ext}`;
-  const mimeType = EXT_TO_MIME[ext] || file.mimetype || 'application/octet-stream';
-  const sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
-
-  let textContent = String(content || '').trim();
-  if (!textContent && TEXT_EXTRACT_EXTS.has(ext) && file.buffer.length <= MAX_TEXT_PREVIEW_BYTES) {
-    const decoded = file.buffer.toString('utf8');
-    if (!decoded.includes('\0')) {
-      textContent = decoded.slice(0, MAX_NOTE_TEXT_CHARS);
-    }
-  }
-
-  await storeCategoryFile({
-    category: NOTES_STORAGE_CATEGORY,
-    filename: storageFilename,
-    buffer: file.buffer,
-    contentType: mimeType,
-    maxBytes: MAX_NOTE_FILE_BYTES,
-    localDir,
-    ownerUserId: userId,
-    dbClient,
-    env,
-    fetchImpl,
-  });
-
-  const now = new Date().toISOString();
-  try {
-    await dbClient.execute(
-      `INSERT INTO note_items
-        (id, user_id, folder_id, title, item_type, content, url, tags_json, is_favorite,
-         filename, storage_filename, mime_type, file_ext, size_bytes, sha256, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        userId,
-        resolvedFolderId,
-        sanitizeTitle(title, safeFilename),
-        itemType,
-        textContent,
-        JSON.stringify(normalizeTags(tags)),
-        safeFilename,
-        storageFilename,
-        mimeType,
-        ext,
-        file.buffer.length,
-        sha256,
-        now,
-        now,
-      ]
+  return withNotesUserUploadLock(userId, async () => {
+    const usageRow = await dbClient.queryOne(
+      'SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM note_items WHERE user_id = ?',
+      [userId]
     );
-  } catch (dbErr) {
-    await deleteCategoryFile({
+    const currentBytes = Number(usageRow?.total_bytes) || 0;
+    if (currentBytes + file.buffer.length > MAX_NOTES_USER_BYTES) {
+      throw httpError(
+        413,
+        `Notes storage quota exceeded (${Math.round(MAX_NOTES_USER_BYTES / (1024 * 1024))} MB per user). Delete unused files to upload more.`
+      );
+    }
+
+    const id = `nitem_${crypto.randomUUID()}`;
+    const storageFilename = `${id}${ext}`;
+    const mimeType = EXT_TO_MIME[ext] || 'application/octet-stream';
+    const sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
+
+    let textContent = String(content || '').trim();
+    if (!textContent && TEXT_EXTRACT_EXTS.has(ext) && file.buffer.length <= MAX_TEXT_PREVIEW_BYTES) {
+      const decoded = file.buffer.toString('utf8');
+      if (!decoded.includes('\0')) {
+        textContent = decoded.slice(0, MAX_NOTE_TEXT_CHARS);
+      }
+    }
+
+    await storeCategoryFile({
       category: NOTES_STORAGE_CATEGORY,
       filename: storageFilename,
+      buffer: file.buffer,
+      contentType: mimeType,
+      maxBytes: MAX_NOTE_FILE_BYTES,
       localDir,
       ownerUserId: userId,
       dbClient,
       env,
       fetchImpl,
-    }).catch(() => {});
-    throw dbErr;
-  }
+    });
 
-  return getNoteItem(userId, id, { dbClient });
+    const now = new Date().toISOString();
+    try {
+      const runInsert = async (tx) => {
+        const txUsage = await tx.queryOne(
+          'SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM note_items WHERE user_id = ?',
+          [userId]
+        );
+        const txBytes = Number(txUsage?.total_bytes) || 0;
+        if (txBytes + file.buffer.length > MAX_NOTES_USER_BYTES) {
+          throw httpError(
+            413,
+            `Notes storage quota exceeded (${Math.round(MAX_NOTES_USER_BYTES / (1024 * 1024))} MB per user). Delete unused files to upload more.`
+          );
+        }
+        await tx.execute(
+          `INSERT INTO note_items
+            (id, user_id, folder_id, title, item_type, content, url, tags_json, is_favorite,
+             filename, storage_filename, mime_type, file_ext, size_bytes, sha256, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            id,
+            userId,
+            resolvedFolderId,
+            sanitizeTitle(title, safeFilename),
+            itemType,
+            textContent,
+            JSON.stringify(normalizeTags(tags)),
+            safeFilename,
+            storageFilename,
+            mimeType,
+            ext,
+            file.buffer.length,
+            sha256,
+            now,
+            now,
+          ]
+        );
+      };
+      if (typeof dbClient.transaction === 'function') {
+        await dbClient.transaction(runInsert);
+      } else {
+        await runInsert(dbClient);
+      }
+    } catch (dbErr) {
+      await deleteCategoryFile({
+        category: NOTES_STORAGE_CATEGORY,
+        filename: storageFilename,
+        localDir,
+        ownerUserId: userId,
+        dbClient,
+        env,
+        fetchImpl,
+      }).catch(() => {});
+      throw dbErr;
+    }
+
+    return getNoteItem(userId, id, { dbClient });
+  });
 }
 
 export async function readNoteFileBlob(

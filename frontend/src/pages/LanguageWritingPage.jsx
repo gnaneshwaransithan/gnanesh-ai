@@ -34,7 +34,6 @@ const TASKS = [
   { id: 'rewrite', label: 'Rewrite Tone', icon: RefreshCw },
   { id: 'summarize', label: 'Summarize', icon: Scissors },
   { id: 'expand', label: 'Expand & Shorten', icon: Maximize2 },
-  { id: 'custom', label: 'Custom Prompt', icon: Wand2 },
 ];
 
 const TONES = ['professional', 'formal', 'friendly', 'informal', 'concise', 'academic'];
@@ -149,7 +148,7 @@ export default function LanguageWritingPage() {
   const runWriting = async (override = {}) => {
     const rawText = (override.text ?? inputText).trim();
     if (!rawText || loading) return;
-    const activeTask = override.task ?? (task === 'expand' ? expandMode : task === 'custom' ? 'rewrite' : task);
+    const activeTask = override.task ?? (task === 'expand' ? expandMode : task);
     const activeTone = override.tone ?? tone;
     const activeLang = override.targetLanguage ?? targetLanguage;
 
@@ -188,7 +187,7 @@ export default function LanguageWritingPage() {
       for (const altTone of altTones) {
         const data = await api.tools.assistWriting({
           text: inputText,
-          task: task === 'expand' ? expandMode : task === 'custom' ? 'rewrite' : task,
+          task: task === 'expand' ? expandMode : task,
           tone: altTone,
           targetLanguage,
         });

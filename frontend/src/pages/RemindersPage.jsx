@@ -981,7 +981,7 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
                             <span>Edit</span>
                           </button>
                           <a
-                            href={`https://wa.me/${(meta.phone || '').replace(/[^\d]/g, '')}?text=${encodeURIComponent(
+                            href={`https://wa.me/${(r.notify_phone || meta.phone || '').replace(/[^\d]/g, '')}?text=${encodeURIComponent(
                               `Gnanesh AI Reminder: ${r.title} (${new Date(r.due_at).toLocaleString()})`
                             )}`}
                             target="_blank"
@@ -993,7 +993,7 @@ export default function RemindersPage({ dueAlerts = [], onCompleteDueAlert, onRe
                             <MessageCircle size={12} color="#16A34A" />
                           </a>
                           <a
-                            href={`mailto:${encodeURIComponent(meta.email || '')}?subject=${encodeURIComponent(
+                            href={`mailto:${encodeURIComponent(r.notify_email || meta.email || '')}?subject=${encodeURIComponent(
                               `Reminder: ${r.title}`
                             )}&body=${encodeURIComponent(
                               `Reminder: ${r.title}\nScheduled: ${new Date(r.due_at).toLocaleString()}`

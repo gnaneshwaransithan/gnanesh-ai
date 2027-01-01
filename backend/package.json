@@ -7,6 +7,8 @@
   "scripts": {
     "dev": "node --watch server.js",
     "start": "node server.js",
+    "test": "node --test controllers/*.test.js database/*.test.js scripts/*.test.js services/*.test.js",
+    "check:syntax": "node --input-type=module -e \"import fs from 'node:fs'; import path from 'node:path'; import { execFileSync } from 'node:child_process'; const dirs = ['.', 'config', 'controllers', 'database', 'middleware', 'routes', 'scripts', 'services', 'utils']; for (const d of dirs) { if (!fs.existsSync(d)) continue; for (const f of fs.readdirSync(d)) { if (f.endsWith('.js')) execFileSync(process.execPath, ['--check', path.join(d, f)], { stdio: 'inherit' }); } } console.log('ALL_BACKEND_SYNTAX_OK');\"",
     "seed:admin": "node scripts/seedAdmin.js",
     "migrate:pg": "node scripts/migrateSqliteToPg.js"
   },
@@ -30,6 +32,12 @@
     "pdf-parse": "^2.4.5",
     "pg": "^8.23.1",
     "web-push": "^4.0.0"
+  },
+  "overrides": {
+    "unzipper": "0.12.5",
+    "uuid": "11.1.1",
+    "css-what": "8.1.0",
+    "parse5": "8.1.1"
   },
   "allowScripts": {
     "better-sqlite3@12.11.1": true

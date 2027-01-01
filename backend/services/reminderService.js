@@ -13,6 +13,31 @@ const WEEKDAYS = {
 };
 
 const VALID_RECURRENCES = new Set(['once', 'daily', 'weekly']);
+const REMINDER_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const REMINDER_PHONE_RE = /^\+?[0-9][0-9\s\-()]{6,20}$/;
+
+function validateNotifyEmail(raw) {
+  if (raw === null || raw === undefined || String(raw).trim() === '') return null;
+  const clean = String(raw).trim().slice(0, 160);
+  if (!REMINDER_EMAIL_RE.test(clean)) {
+    const err = new Error('Please enter a valid notification email address.');
+    err.status = 400;
+    throw err;
+  }
+  return clean;
+}
+
+function validateNotifyPhone(raw) {
+  if (raw === null || raw === undefined || String(raw).trim() === '') return null;
+  const clean = String(raw).trim().slice(0, 40);
+  const digits = clean.replace(/\D/g, '');
+  if (!REMINDER_PHONE_RE.test(clean) || digits.length < 7 || digits.length > 15) {
+    const err = new Error('Please enter a valid notification phone number.');
+    err.status = 400;
+    throw err;
+  }
+  return clean;
+}
 
 function pad2(n) {
   return String(n).padStart(2, '0');
@@ -156,7 +181,7 @@ function enrichReminderRow(r, nowMs = Date.now()) {
 export async function listReminders(userId, dbClient = db) {
   const uid = String(userId || 'local-dev-guest');
   const rows = await dbClient.query(
-    `SELECT * FROM reminders WHERE user_id = ? ORDER BY due_at ASC`,
+    `SELECT * FROM reminders WHERE user_id = ? ORDER BY due_at ASC LIMIT 500`,
     [uid]
   );
   const nowMs = Date.now();
@@ -189,12 +214,13 @@ export async function createReminder(
     err.status = 400;
     throw err;
   }
+
   const rec = VALID_RECURRENCES.has(recurrence) ? recurrence : 'once';
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
   const uid = String(userId || 'local-dev-guest');
-  const cleanEmail = String(notifyEmail || '').trim().slice(0, 160) || null;
-  const cleanPhone = String(notifyPhone || '').trim().slice(0, 40) || null;
+  const cleanEmail = validateNotifyEmail(notifyEmail);
+  const cleanPhone = validateNotifyPhone(notifyPhone);
   const normChannels = normalizeReminderChannels(channels);
 
   await dbClient.execute(
@@ -252,11 +278,11 @@ export async function updateReminder(id, userId, updates = {}, dbClient = db) {
   const timezone = updates.timezone ? String(updates.timezone).slice(0, 80) : existing.timezone;
   const notifyEmail =
     updates.notifyEmail !== undefined
-      ? String(updates.notifyEmail || '').trim().slice(0, 160) || null
+      ? validateNotifyEmail(updates.notifyEmail)
       : existing.notify_email ?? null;
   const notifyPhone =
     updates.notifyPhone !== undefined
-      ? String(updates.notifyPhone || '').trim().slice(0, 40) || null
+      ? validateNotifyPhone(updates.notifyPhone)
       : existing.notify_phone ?? null;
   const channelsJson =
     updates.channels !== undefined
@@ -304,7 +330,7 @@ export async function completeReminder(id, userId, dbClient = db) {
     }
     await dbClient.execute(
       `UPDATE reminders
-       SET due_at = ?, completed_at = ?, last_notified_at = NULL, updated_at = ?
+       SET due_at = ?, completed_at = ?, last_notified_at = NULL, delivery_status_json = NULL, retry_count = 0, updated_at = ?
        WHERE id = ? AND user_id = ?`,
       [new Date(nextDueMs).toISOString(), now, now, id, uid]
     );
@@ -317,7 +343,8 @@ export async function completeReminder(id, userId, dbClient = db) {
     );
   }
 
-  return dbClient.queryOne(`SELECT * FROM reminders WHERE id = ?`, [id]);
+  const updated = await dbClient.queryOne(`SELECT * FROM reminders WHERE id = ?`, [id]);
+  return enrichReminderRow(updated);
 }
 
 export async function deleteReminder(id, userId, dbClient = db) {

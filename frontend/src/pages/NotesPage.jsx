@@ -307,12 +307,28 @@ export default function NotesPage({ user }) {
   const [moveTargetFolderId, setMoveTargetFolderId] = useState('');
   const [movingItem, setMovingItem] = useState(false);
 
+  const noticeTimerRef = useRef(null);
   const flashNotice = useCallback((msg) => {
     setNotice(msg);
-    setTimeout(() => {
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = setTimeout(() => {
       setNotice((prev) => (prev === msg ? '' : prev));
     }, 3200);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (previewBlobUrl) {
+        URL.revokeObjectURL(previewBlobUrl);
+      }
+    };
+  }, [previewBlobUrl]);
 
   const loadWorkspace = useCallback(async () => {
     setLoading(true);
@@ -331,13 +347,6 @@ export default function NotesPage({ user }) {
   useEffect(() => {
     loadWorkspace();
   }, [loadWorkspace]);
-
-  // Clean up blob URLs on unmount
-  useEffect(() => {
-    return () => {
-      if (previewBlobUrl) URL.revokeObjectURL(previewBlobUrl);
-    };
-  }, [previewBlobUrl]);
 
   useEffect(() => {
     return () => {
@@ -681,15 +690,25 @@ export default function NotesPage({ user }) {
     setEditorModal({ mode: 'create' });
   };
 
-  const openEditItem = (item) => {
-    setEdTitle(item.title || '');
-    setEdType(item.itemType || 'note');
-    setEdContent(item.content || '');
-    setEdUrl(item.url || '');
-    setEdTags((item.tags || []).join(', '));
-    setEdFolderId(item.folderId || '');
-    setEdFavorite(Boolean(item.isFavorite));
-    setEditorModal({ mode: 'edit', item });
+  const openEditItem = async (item) => {
+    let targetItem = item;
+    if (item?.contentTruncated && item?.id) {
+      try {
+        const res = await api.notes.getItem(item.id);
+        if (res?.item) targetItem = res.item;
+      } catch (err) {
+        setError(err?.message || 'Could not load full note content for editing.');
+        return;
+      }
+    }
+    setEdTitle(targetItem.title || '');
+    setEdType(targetItem.itemType || 'note');
+    setEdContent(targetItem.content || '');
+    setEdUrl(targetItem.url || '');
+    setEdTags((targetItem.tags || []).join(', '));
+    setEdFolderId(targetItem.folderId || '');
+    setEdFavorite(Boolean(targetItem.isFavorite));
+    setEditorModal({ mode: 'edit', item: targetItem });
   };
 
   const handleSaveItem = async (e) => {
@@ -779,7 +798,7 @@ export default function NotesPage({ user }) {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       flashNotice('Library exported as JSON.');
     } catch {
       setError('Could not export library.');
@@ -851,10 +870,17 @@ export default function NotesPage({ user }) {
       return;
     }
     setPreviewItem(item);
-    if (item.itemType === 'image' || item.fileExt === '.pdf') {
+    const isPdf = String(item.fileExt || '').toLowerCase() === '.pdf';
+    if (item.itemType === 'image' || isPdf) {
       setPreviewLoading(true);
       try {
         const blob = await api.notes.fetchFileBlob(item.id, { inline: true });
+        const mime = String(blob?.type || '').toLowerCase().split(';')[0].trim();
+        if (isPdf && mime !== 'application/pdf') {
+          setPreviewItem(null);
+          setError('Preview unavailable: server did not return a valid PDF content type. Please download the file.');
+          return;
+        }
         setPreviewBlobUrl(URL.createObjectURL(blob));
       } catch (err) {
         setError(err?.message || 'Could not load file preview.');
@@ -2244,8 +2270,13 @@ export default function NotesPage({ user }) {
                 </div>
               ) : previewItem.itemType === 'image' && previewBlobUrl ? (
                 <img src={previewBlobUrl} alt={previewItem.title} className="notes-preview-img" />
-              ) : previewItem.fileExt === '.pdf' && previewBlobUrl ? (
-                <iframe src={previewBlobUrl} title={previewItem.title} className="notes-preview-pdf" />
+              ) : String(previewItem.fileExt || '').toLowerCase() === '.pdf' && previewBlobUrl ? (
+                <iframe
+                  src={previewBlobUrl}
+                  title={previewItem.title}
+                  className="notes-preview-pdf"
+                  referrerPolicy="no-referrer"
+                />
               ) : previewItem.content ? (
                 <pre className="notes-preview-code">{previewItem.content}</pre>
               ) : (

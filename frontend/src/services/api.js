@@ -1,3 +1,5 @@
+import { DEFAULT_REQUEST_TIMEOUT_MS, fetchWithTimeout } from '../utils/fetchWithTimeout.js';
+
 const API_ORIGIN = (import.meta.env?.VITE_API_URL || '').replace(/\/+$/, '');
 const API_BASE = API_ORIGIN ? `${API_ORIGIN}/api` : '/api';
 
@@ -22,7 +24,7 @@ async function ensureCsrfToken() {
   if (csrfPromise) return csrfPromise;
   csrfPromise = (async () => {
     try {
-      const res = await fetch(`${API_BASE}/auth/csrf`, { credentials: 'include' });
+      const res = await fetchWithTimeout(`${API_BASE}/auth/csrf`, { credentials: 'include' }, 10000);
       const data = await res.json().catch(() => null);
       if (data?.csrfToken) csrfToken = data.csrfToken;
     } catch {
@@ -35,9 +37,7 @@ async function ensureCsrfToken() {
   return csrfPromise;
 }
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
-
-async function request(path, options = {}) {
+async function request(path, options = {}, _csrfRetried = false) {
   const method = (options.method || 'GET').toUpperCase();
   const headers = { ...(options.headers || {}) };
   const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : DEFAULT_REQUEST_TIMEOUT_MS;
@@ -47,44 +47,15 @@ async function request(path, options = {}) {
     if (token) headers['X-CSRF-Token'] = token;
   }
 
-  let timeoutId = null;
-  let internalController = null;
-  let signal = options.signal;
-  if (!signal && typeof AbortController !== 'undefined') {
-    internalController = new AbortController();
-    signal = internalController.signal;
-    timeoutId = setTimeout(() => internalController.abort(), timeoutMs);
-  }
-
-  let res;
-  try {
-    res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetchWithTimeout(
+    `${API_BASE}${path}`,
+    {
       ...options,
       headers,
-      signal,
       credentials: 'include',
-    });
-  } catch (networkErr) {
-    if (timeoutId) clearTimeout(timeoutId);
-    if (networkErr?.name === 'AbortError') {
-      const err = new Error(
-        options.signal?.aborted
-          ? 'Request was cancelled.'
-          : 'Request timed out. Please check your internet connection and try again.'
-      );
-      err.code = 'REQUEST_TIMEOUT';
-      throw err;
-    }
-    const err = new Error(
-      typeof navigator !== 'undefined' && navigator.onLine === false
-        ? 'No internet connection. Please reconnect and try again.'
-        : 'Unable to reach the server. Please check your connection and try again.'
-    );
-    err.code = 'NETWORK_ERROR';
-    throw err;
-  } finally {
-    if (timeoutId) clearTimeout(timeoutId);
-  }
+    },
+    timeoutMs
+  );
   const contentType = res.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
 
@@ -92,11 +63,25 @@ async function request(path, options = {}) {
     csrfToken = data.csrfToken;
   }
 
+  if (
+    res.status === 403 &&
+    !_csrfRetried &&
+    !['GET', 'HEAD', 'OPTIONS'].includes(method) &&
+    data?.code === 'CSRF_INVALID'
+  ) {
+    csrfToken = '';
+    const refreshed = await ensureCsrfToken();
+    if (refreshed) {
+      return request(path, options, true);
+    }
+  }
+
   if (!res.ok) {
     const err = new Error(data?.error || `Request failed (${res.status})`);
     err.status = res.status;
     err.code = data?.code;
     err.guest = data?.guest;
+    err.data = data;
     throw err;
   }
   return data;
@@ -140,14 +125,14 @@ export const api = {
   getHealth: () => request('/health'),
 
   listConversations: () => request('/conversations'),
-  getConversation: (id) => request(`/conversations/${id}`),
+  getConversation: (id) => request(`/conversations/${encodeURIComponent(id)}`),
   renameConversation: (id, title) =>
-    request(`/conversations/${id}`, {
+    request(`/conversations/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title }),
     }),
-  deleteConversation: (id) => request(`/conversations/${id}`, { method: 'DELETE' }),
+  deleteConversation: (id) => request(`/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   uploadFiles: (fileList) => {
     const formData = new FormData();
@@ -169,22 +154,74 @@ export const api = {
     });
   },
 
-  generateImage: ({ prompt, referenceFile = null, signal } = {}) => {
+  getImageUsage: (signal, model = '') =>
+    request(model ? `/images/usage?model=${encodeURIComponent(model)}` : '/images/usage', {
+      signal,
+    }),
+
+  generateImage: ({
+    prompt,
+    negativePrompt = '',
+    seed = '',
+    guidance = 5,
+    numSteps = 20,
+    steps = null,
+    width = 1024,
+    height = 1024,
+    aspectRatio = '1:1',
+    stylePreset = '',
+    model = '@cf/leonardo/phoenix-1.0',
+    referenceFile = null,
+    signal,
+  } = {}) => {
+    const isFlux = model === '@cf/black-forest-labs/flux-1-schnell';
     if (referenceFile) {
-      const formData = new FormData();
-      formData.append('prompt', prompt);
-      formData.append('referenceImage', referenceFile);
-      return request('/images/generate', {
-        method: 'POST',
-        body: formData,
-        signal,
-      });
+      const err = new Error(
+        isFlux
+          ? 'Reference images are not supported by FLUX.1-schnell (@cf/black-forest-labs/flux-1-schnell). Remove the reference image to generate.'
+          : 'Reference images are not supported by Image Studio (@cf/leonardo/phoenix-1.0). Remove the reference image to generate.'
+      );
+      err.status = 400;
+      err.code = isFlux
+        ? 'CLOUDFLARE_REFERENCE_IMAGE_UNSUPPORTED'
+        : 'PHOENIX_REFERENCE_IMAGE_UNSUPPORTED';
+      return Promise.reject(err);
     }
+
+    let payload;
+    if (isFlux) {
+      // Strictly send only FLUX-supported parameters (no negativePrompt, seed, guidance, width/height, aspectRatio)
+      payload = {
+        prompt,
+        steps: Number(steps ?? numSteps),
+        stylePreset,
+        model,
+      };
+    } else {
+      const cleanSeed =
+        seed !== null && seed !== undefined && String(seed).trim() !== ''
+          ? String(seed).trim()
+          : null;
+      payload = {
+        prompt,
+        negativePrompt: String(negativePrompt || ''),
+        ...(cleanSeed !== null ? { seed: Number(cleanSeed) } : {}),
+        guidance: Number(guidance),
+        numSteps: Number(numSteps),
+        width: Number(width),
+        height: Number(height),
+        aspectRatio,
+        stylePreset,
+        model,
+      };
+    }
+
     return request('/images/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt }),
+      body: JSON.stringify(payload),
       signal,
+      timeoutMs: 60000,
     });
   },
 
@@ -196,12 +233,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   updateProject: (id, payload) =>
-    request(`/projects/${id}`, {
+    request(`/projects/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
-  deleteProject: (id) => request(`/projects/${id}`, { method: 'DELETE' }),
+  deleteProject: (id) => request(`/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   getSettings: () => request('/settings'),
   saveSettings: (payload) =>
@@ -227,18 +264,20 @@ export const api = {
       });
     },
     list: () => request('/documents'),
-    get: (id) => request(`/documents/${id}`),
+    get: (id) => request(`/documents/${encodeURIComponent(id)}`),
     fetchFileBlob: async (id) => {
-      const res = await fetch(`${API_BASE}/documents/${encodeURIComponent(id)}/file`, {
-        credentials: 'include',
-      });
+      const res = await fetchWithTimeout(
+        `${API_BASE}/documents/${encodeURIComponent(id)}/file`,
+        { credentials: 'include' },
+        60000
+      );
       if (!res.ok) {
         const errData = await res.json().catch(() => null);
         throw new Error(errData?.error || 'Original document file unavailable.');
       }
       return res.blob();
     },
-    remove: (id) => request(`/documents/${id}`, { method: 'DELETE' }),
+    remove: (id) => request(`/documents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     plan: (payload) =>
       request('/documents/generate/plan', {
         method: 'POST',
@@ -254,10 +293,14 @@ export const api = {
     listGenerated: () => request('/documents/generated'),
     downloadGenerated: async (downloadUrl, fallbackFilename = 'document.pdf') => {
       const targetUrl = resolveApiUrl(downloadUrl);
-      const res = await fetch(targetUrl, {
-        method: 'GET',
-        credentials: 'include',
-      });
+      const res = await fetchWithTimeout(
+        targetUrl,
+        {
+          method: 'GET',
+          credentials: 'include',
+        },
+        60000
+      );
       if (!res.ok) {
         const errData = await res.json().catch(() => null);
         throw new Error(errData?.error || `Download failed (${res.status})`);
@@ -282,7 +325,7 @@ export const api = {
       a.remove();
       setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
     },
-    removeGenerated: (id) => request(`/documents/generated/${id}`, { method: 'DELETE' }),
+    removeGenerated: (id) => request(`/documents/generated/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     advancedGenerate: (payload, callbacks) =>
       streamPost('/documents/advanced/generate', payload, callbacks),
     regenerateSection: (payload) =>
@@ -400,6 +443,35 @@ export const api = {
       }),
   },
 
+  securityAuditor: {
+    runScan: (payload, signal) =>
+      request('/security-auditor/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+        timeoutMs: 90000,
+      }),
+    listScans: (params = {}) => {
+      const qs = new URLSearchParams();
+      Object.entries(params).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+      });
+      return request(`/security-auditor/scans${qs.toString() ? `?${qs.toString()}` : ''}`);
+    },
+    getScan: (id) => request(`/security-auditor/scans/${encodeURIComponent(id)}`),
+    compareScans: (previousId, currentId) =>
+      request(
+        `/security-auditor/scans/compare?previousId=${encodeURIComponent(previousId)}&currentId=${encodeURIComponent(currentId)}`
+      ),
+    deleteScan: (id) =>
+      request(`/security-auditor/scans/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    getReportPdfUrl: (id) =>
+      `${API_BASE}/security-auditor/scans/${encodeURIComponent(id)}/report.pdf`,
+  },
+
   notes: {
     bootstrap: () => request('/notes/bootstrap'),
     listFolders: () => request('/notes/folders'),
@@ -460,9 +532,11 @@ export const api = {
     getFileUrl: (id, { inline = false } = {}) =>
       `${API_BASE}/notes/items/${encodeURIComponent(id)}/file${inline ? '?inline=1' : ''}`,
     downloadFile: async (id, fallbackFilename = 'download') => {
-      const res = await fetch(`${API_BASE}/notes/items/${encodeURIComponent(id)}/file`, {
-        credentials: 'include',
-      });
+      const res = await fetchWithTimeout(
+        `${API_BASE}/notes/items/${encodeURIComponent(id)}/file`,
+        { credentials: 'include' },
+        60000
+      );
       if (!res.ok) {
         const body = await res.json().catch(() => null);
         throw new Error(body?.error || `Download failed (HTTP ${res.status}).`);
@@ -488,9 +562,10 @@ export const api = {
       setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
     },
     fetchFileBlob: async (id, { inline = true } = {}) => {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `${API_BASE}/notes/items/${encodeURIComponent(id)}/file${inline ? '?inline=1' : ''}`,
-        { credentials: 'include' }
+        { credentials: 'include' },
+        60000
       );
       if (!res.ok) {
         const body = await res.json().catch(() => null);
@@ -675,7 +750,8 @@ export const api = {
 export async function streamPost(
   path,
   payload,
-  { onMeta, onToken, onStatus, onProgress, onImageStatus, onImage, onDone, onError, signal }
+  { onMeta, onToken, onStatus, onProgress, onImageStatus, onImage, onDone, onError, signal },
+  _csrfRetried = false
 ) {
   const token = await ensureCsrfToken();
   let res;
@@ -703,6 +779,18 @@ export async function streamPost(
 
   if (!res.ok) {
     const errData = await res.json().catch(() => ({}));
+    if (res.status === 403 && !_csrfRetried && errData?.code === 'CSRF_INVALID') {
+      csrfToken = '';
+      const refreshed = await ensureCsrfToken();
+      if (refreshed) {
+        return streamPost(
+          path,
+          payload,
+          { onMeta, onToken, onStatus, onProgress, onImageStatus, onImage, onDone, onError, signal },
+          true
+        );
+      }
+    }
     const err = new Error(errData.error || `Streaming request failed (${res.status})`);
     err.status = res.status;
     err.code = errData.code;

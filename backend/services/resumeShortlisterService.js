@@ -585,7 +585,7 @@ export async function processSingleResumeUpload({
         ]
       );
     } catch (insErr) {
-      await rollbackNewResumePdf(storagePath, userId, storageRoot, env, fetchImpl);
+      await rollbackNewResumePdf(storagePath, userId, storageRoot, env, fetchImpl, dbClient);
       throw insErr;
     }
     return {
@@ -628,7 +628,7 @@ export async function processSingleResumeUpload({
         ]
       );
     } catch (insErr) {
-      await rollbackNewResumePdf(storagePath, userId, storageRoot, env, fetchImpl);
+      await rollbackNewResumePdf(storagePath, userId, storageRoot, env, fetchImpl, dbClient);
       throw insErr;
     }
     return {
@@ -677,7 +677,7 @@ export async function processSingleResumeUpload({
       ]
     );
   } catch (insErr) {
-    await rollbackNewResumePdf(storagePath, userId, storageRoot, env, fetchImpl);
+    await rollbackNewResumePdf(storagePath, userId, storageRoot, env, fetchImpl, dbClient);
     throw insErr;
   }
   return {

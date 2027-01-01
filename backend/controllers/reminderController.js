@@ -105,12 +105,32 @@ export async function checkDueRemindersHandler(req, res, next) {
     const userId = req.user?.id || 'local-dev-guest';
     const due = await getDueAndMarkNotified(userId);
     const targets =
-      req.body?.targets && typeof req.body.targets === 'object' ? req.body.targets : {};
+      req.body?.targets && typeof req.body.targets === 'object' && !Array.isArray(req.body.targets)
+        ? req.body.targets
+        : {};
     const delivery = [];
     for (const item of due) {
-      const itemTarget = targets[item.id] || {};
+      // Security: never allow arbitrary third-party email/phone relay overrides via request body.
+      // Only honor validated targets matching the stored reminder target or authenticated user's own email.
+      const rawOverride = Object.hasOwn(targets, item.id) && targets[item.id] && typeof targets[item.id] === 'object'
+        ? targets[item.id]
+        : {};
+      const safeOverride = {};
+      if (typeof rawOverride.email === 'string' && rawOverride.email.trim()) {
+        const em = rawOverride.email.trim().toLowerCase();
+        const allowedEmails = new Set(
+          [req.user?.email, item.notify_email].filter(Boolean).map((x) => String(x).trim().toLowerCase())
+        );
+        if (allowedEmails.has(em)) safeOverride.email = em;
+      }
+      if (typeof rawOverride.phone === 'string' && rawOverride.phone.trim()) {
+        const ph = rawOverride.phone.trim();
+        if (item.notify_phone && ph === String(item.notify_phone).trim()) {
+          safeOverride.phone = ph;
+        }
+      }
       const resItem = await dispatchReminderChannels(item, {
-        targetOverride: itemTarget,
+        targetOverride: safeOverride,
         fallbackEmail: req.user?.email || '',
       });
       delivery.push(resItem);

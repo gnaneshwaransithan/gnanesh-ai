@@ -4,6 +4,7 @@ import {
   deleteNoteFolder,
   deleteNoteItem,
   getNoteItem,
+  getNotesSummaryCounts,
   listNoteFolders,
   listNoteItems,
   readNoteFileBlob,
@@ -15,19 +16,26 @@ import {
 export async function bootstrapNotesHandler(req, res, next) {
   try {
     const folders = await listNoteFolders(req.user.id, { ensureDefaults: true });
-    const [recentItems, allItems] = await Promise.all([
-      listNoteItems(req.user.id, { sortBy: 'updated_at', sortDir: 'desc', limit: 8 }),
-      listNoteItems(req.user.id, { sortBy: 'updated_at', sortDir: 'desc', limit: 200 }),
+    const [allItems, counts] = await Promise.all([
+      listNoteItems(req.user.id, {
+        sortBy: 'updated_at',
+        sortDir: 'desc',
+        limit: 200,
+        includeFullContent: false,
+      }),
+      getNotesSummaryCounts(req.user.id),
     ]);
+    const recentItems = allItems.slice(0, 8);
     return res.json({
       folders,
       items: allItems,
       recentItems,
       summary: {
         totalFolders: folders.length,
-        totalItems: allItems.length,
-        favorites: allItems.filter((i) => i.isFavorite).length,
-        prompts: allItems.filter((i) => i.itemType === 'prompt').length,
+        totalItems: counts.totalItems,
+        favorites: counts.favorites,
+        prompts: counts.prompts,
+        totalBytes: counts.totalBytes,
       },
     });
   } catch (err) {
@@ -86,6 +94,8 @@ export async function listNoteItemsHandler(req, res, next) {
       sortBy: req.query.sortBy || 'updated_at',
       sortDir: req.query.sortDir || 'desc',
       limit: req.query.limit,
+      offset: req.query.offset,
+      includeFullContent: req.query.includeContent === 'true',
     });
     return res.json({ items });
   } catch (err) {
@@ -157,11 +167,17 @@ export async function uploadNoteFilesHandler(req, res, next) {
         errors.push({
           filename: file?.originalname || 'file',
           error: err?.message || 'Upload failed.',
+          status: Number(err?.status) >= 400 && Number(err?.status) < 600 ? Number(err.status) : 400,
         });
       }
     }
     if (items.length === 0 && errors.length > 0) {
-      return res.status(400).json({ error: errors[0].error, errors });
+      const allQuota = errors.every((e) => e.status === 413);
+      const httpStatus = allQuota ? 413 : errors[0].status || 400;
+      return res.status(httpStatus).json({
+        error: errors[0].error,
+        errors: errors.map(({ filename, error, status }) => ({ filename, error, status })),
+      });
     }
     return res.status(201).json({ items, errors });
   } catch (err) {
