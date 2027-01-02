@@ -139,6 +139,14 @@ import {
   runSecurityScanHandler,
 } from '../controllers/securityAuditorController.js';
 import {
+  cancelDesignAuditHandler,
+  discoverDesignPagesHandler,
+  downloadDesignReportPdfHandler,
+  generateDesignAiFixHandler,
+  getDesignAuditStatusHandler,
+  startDesignAuditHandler,
+} from '../controllers/designInspectorController.js';
+import {
   aiRateLimiter,
   authRateLimiter,
   oauthStartRateLimiter,
@@ -343,6 +351,14 @@ router.get('/security-auditor/scans/compare', requireAuth, compareSecurityScansH
 router.get('/security-auditor/scans/:id', requireAuth, getSecurityScanHandler);
 router.get('/security-auditor/scans/:id/report.pdf', requireAuth, downloadSecurityReportPdfHandler);
 router.delete('/security-auditor/scans/:id', requireAuth, requireNotViewer, deleteSecurityScanHandler);
+
+// Website Design Inspector routes (SSRF-protected discovery, multi-viewport audit, AI fix)
+router.post('/design-inspector/discover', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), discoverDesignPagesHandler);
+router.post('/design-inspector/jobs', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), startDesignAuditHandler);
+router.get('/design-inspector/jobs/:jobId', requireAuth, getDesignAuditStatusHandler);
+router.post('/design-inspector/jobs/:jobId/cancel', requireAuth, requireNotViewer, cancelDesignAuditHandler);
+router.post('/design-inspector/ai-fix', requireAuth, requireNotViewer, aiRateLimiter, generateDesignAiFixHandler);
+router.post('/design-inspector/report.pdf', requireAuth, largeDocJsonParser, downloadDesignReportPdfHandler);
 router.post('/tools/writing', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), assistWriting);
 router.post('/tools/price-compare', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), compareProducts);
 router.post('/tools/products/track', requireAuth, requireNotViewer, trackProductHandler);

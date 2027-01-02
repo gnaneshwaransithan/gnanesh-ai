@@ -8,6 +8,7 @@ import {
   Home,
   Image as ImageIcon,
   Languages,
+  LayoutGrid,
   Lock,
   LogIn,
   LogOut,
@@ -199,6 +200,18 @@ export default function Sidebar({
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <Globe size={15} />
             <span>Website Auditor</span>
+          </span>
+          {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
+        </button>
+        <button
+          type="button"
+          className={`nav-item ${activePage === 'design-inspector' ? 'active' : ''}`}
+          onClick={() => handleNav('design-inspector')}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <LayoutGrid size={15} />
+            <span>Website Design Inspector</span>
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
