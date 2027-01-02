@@ -12,11 +12,30 @@ import {
   validateAndResolveUrl,
 } from './webFetchService.js';
 import {
-  fetchRobotsRules,
-  fetchSitemapUrls,
-  isDisallowedByRobots,
   normalizeCrawlUrl,
+  parseRobotsTxt,
 } from './websiteAuditorService.js';
+
+function isDisallowedByRobots(urlStr, disallowedRules = []) {
+  if (!Array.isArray(disallowedRules) || disallowedRules.length === 0) return false;
+  try {
+    const { pathname } = new URL(urlStr);
+    return disallowedRules.some((rule) => rule === '/' || pathname.startsWith(rule));
+  } catch {
+    return false;
+  }
+}
+
+async function fetchRobotsRules(origin, signal, fetchHtmlImpl = fetchRawHtmlSecure) {
+  try {
+    const res = await fetchHtmlImpl(`${origin}/robots.txt`, signal, { maxBytes: 256 * 1024 });
+    return { found: true, status: 'Respected', rules: parseRobotsTxt(res.html) };
+  } catch (err) {
+    const msg = String(err?.message || '');
+    const status = msg.includes('403') || msg.includes('429') ? `Blocked (${msg})` : 'None';
+    return { found: false, status, rules: [] };
+  }
+}
 
 export const DESIGN_VIEWPORTS = Object.freeze([
   { id: 'desktop', label: 'Desktop', width: 1440, height: 900, mobile: false },
