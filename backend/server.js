@@ -69,10 +69,11 @@ app.use((req, res, next) => {
 app.use(cookieParser());
 const defaultJsonParser = express.json({ limit: '2mb' });
 app.use((req, res, next) => {
-  // Large document export/regeneration routes parse up to 12 MB AFTER auth/RBAC in routes/api.js
+  // Large document/report export & regeneration routes parse up to 12 MB AFTER auth/RBAC in routes/api.js
   if (
     req.path === '/api/documents/generate/export' ||
-    req.path === '/api/documents/advanced/regenerate-section'
+    req.path === '/api/documents/advanced/regenerate-section' ||
+    req.path === '/api/design-inspector/report.pdf'
   ) {
     return next();
   }

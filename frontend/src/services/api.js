@@ -390,6 +390,98 @@ export const api = {
         body: formData,
       }),
   },
+  designInspector: {
+    discover: (payload, signal) =>
+      request('/design-inspector/discover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+        timeoutMs: 90000,
+      }),
+    startJob: (payload, signal) =>
+      request('/design-inspector/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      }),
+    getJobStatus: (jobId, signal) =>
+      request(`/design-inspector/jobs/${encodeURIComponent(jobId)}`, { signal }),
+    cancelJob: (jobId) =>
+      request(`/design-inspector/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }),
+    listHistory: ({ search = '', limit = 30, offset = 0 } = {}, signal) => {
+      const qs = new URLSearchParams();
+      if (search) qs.set('search', search);
+      if (limit) qs.set('limit', String(limit));
+      if (offset) qs.set('offset', String(offset));
+      return request(`/design-inspector/history?${qs.toString()}`, { signal });
+    },
+    getHistoryItem: (id, signal) =>
+      request(`/design-inspector/history/${encodeURIComponent(id)}`, { signal }),
+    deleteHistoryItem: (id) =>
+      request(`/design-inspector/history/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    resumeJob: (id) =>
+      request(`/design-inspector/history/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
+    retryFailed: (id) =>
+      request(`/design-inspector/history/${encodeURIComponent(id)}/retry-failed`, { method: 'POST' }),
+    getAiFix: (issue, signal) =>
+      request('/design-inspector/ai-fix', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ issue }),
+        signal,
+        timeoutMs: 45000,
+      }),
+    captureScreenshot: (payload, signal) =>
+      request('/design-inspector/screenshot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+        timeoutMs: 35000,
+      }),
+    downloadReportPdf: async (report, aiFixes = {}, _csrfRetried = false) => {
+      const token = await ensureCsrfToken();
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) headers['X-CSRF-Token'] = token;
+      // PDF service embeds at most 6 screenshots; trim excess dataUrls to keep payload fast and well under 12 MB
+      const compactReport = report && Array.isArray(report.screenshots)
+        ? {
+            ...report,
+            screenshots: report.screenshots.filter((s) => s?.dataUrl).slice(0, 6),
+          }
+        : report;
+      const res = await fetchWithTimeout(
+        `${API_BASE}/design-inspector/report.pdf`,
+        {
+          method: 'POST',
+          headers,
+          credentials: 'include',
+          body: JSON.stringify({ report: compactReport, aiFixes }),
+        },
+        60000
+      );
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        if (res.status === 403 && !_csrfRetried && body?.code === 'CSRF_INVALID') {
+          csrfToken = '';
+          const refreshed = await ensureCsrfToken();
+          if (refreshed) {
+            return api.designInspector.downloadReportPdf(report, aiFixes, true);
+          }
+        }
+        throw new Error(body?.error || `Failed to generate PDF report (HTTP ${res.status}).`);
+      }
+      const cd = res.headers.get('content-disposition') || '';
+      const fnMatch = cd.match(/filename="([^"]+)"/i);
+      const filename =
+        fnMatch?.[1] ||
+        `GnaneshAI-Website-Audit-Report-${new Date().toISOString().slice(0, 10)}.pdf`;
+      const blob = await res.blob();
+      return { blob, filename };
+    },
+  },
   reminders: {
     parse: (payload) =>
       request('/reminders/parse', {

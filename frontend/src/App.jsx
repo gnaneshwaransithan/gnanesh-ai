@@ -22,6 +22,7 @@ const SettingsPage = lazy(() => import('./pages/SettingsPage.jsx'));
 const DocumentStudioPage = lazy(() => import('./pages/DocumentStudioPage.jsx'));
 const ImageStudioPage = lazy(() => import('./pages/ImageStudioPage.jsx'));
 const WebsiteAuditorPage = lazy(() => import('./pages/WebsiteAuditorPage.jsx'));
+const DesignInspectorPage = lazy(() => import('./pages/DesignInspectorPage.jsx'));
 const SecurityAuditorPage = lazy(() => import('./pages/SecurityAuditorPage.jsx'));
 const LanguageWritingPage = lazy(() => import('./pages/LanguageWritingPage.jsx'));
 const ProductComparisonPage = lazy(() => import('./pages/ProductComparisonPage.jsx'));
@@ -47,6 +48,7 @@ const PRIVATE_ROBOTS_PAGES = new Set([
   'documents',
   'images',
   'auditor',
+  'design-inspector',
   'writing',
   'prices',
   'voice',
@@ -956,6 +958,8 @@ export default function App() {
           {activePage === 'images' && <ImageStudioPage />}
 
           {activePage === 'auditor' && <WebsiteAuditorPage />}
+
+          {activePage === 'design-inspector' && <DesignInspectorPage user={user} />}
 
           {activePage === 'security' && <SecurityAuditorPage user={user} />}
 
