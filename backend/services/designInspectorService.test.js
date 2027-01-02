@@ -1925,3 +1925,35 @@ test('comparePerformanceReports accurately tracks improved vs worsened metrics, 
   assert.equal(cmp.pageComparisons.length, 1);
   assert.equal(cmp.pageComparisons[0].totalTransferKb.delta, -880);
 });
+
+test('designInspectorService.js imports only stable websiteAuditorService.js exports and respects robots.txt', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const src = fs.readFileSync(path.resolve('services/designInspectorService.js'), 'utf8');
+  const importBlock = src.match(/import\s*\{([^}]+)\}\s*from\s*'\.\/websiteAuditorService\.js'/)?.[1] || '';
+  assert.doesNotMatch(importBlock, /fetchRobotsRules|fetchSitemapUrls|isDisallowedByRobots/);
+  assert.match(importBlock, /normalizeCrawlUrl/);
+  assert.match(importBlock, /parseRobotsTxt/);
+
+  const res = await discoverDesignInspectorPages('https://example.com/', {
+    validateUrlImpl: async (u) => ({ parsed: new URL(u), pinnedIp: { address: '93.184.216.34', family: 4 } }),
+    fetchRawHtmlImpl: async (u) => {
+      if (u.endsWith('/robots.txt')) {
+        return { finalUrl: u, statusCode: 200, headers: {}, html: 'User-agent: *\nDisallow: /private-area/' };
+      }
+      if (u.endsWith('/sitemap.xml')) {
+        throw new Error('HTTP 404');
+      }
+      return {
+        finalUrl: u,
+        statusCode: 200,
+        headers: {},
+        html: '<html><head><title>Home</title></head><body><a href="/about/">About</a><a href="/private-area/secret">Secret</a></body></html>',
+      };
+    },
+  });
+
+  const urls = res.pages.map((p) => p.url);
+  assert.ok(urls.some((u) => u.startsWith('https://example.com/about')));
+  assert.ok(!urls.some((u) => u.includes('/private-area/')));
+});
