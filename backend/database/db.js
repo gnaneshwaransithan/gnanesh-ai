@@ -568,6 +568,7 @@ async function runInitDatabaseSteps() {
   await runMigration017NotesFileManager(db);
   await runMigration018SecurityAuditor(db);
   await runMigration020PhoenixImageQuota(db);
+  await runMigration021DesignAuditorHistory(db);
 
   const now = new Date().toISOString();
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
@@ -1738,6 +1739,252 @@ export async function runMigration020PhoenixImageQuota(executor = db) {
   );
 
   return { applied: true, alreadyApplied: false };
+}
+
+export async function runMigration021DesignAuditorHistory(executor = db) {
+  const existing = await executor.queryOne(
+    'SELECT version FROM schema_migrations WHERE version = ?',
+    ['021_design_auditor_history']
+  );
+  if (existing) {
+    return { applied: false, alreadyApplied: true };
+  }
+
+  await executor.execute(
+    `CREATE TABLE IF NOT EXISTS design_audits (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      target_url TEXT NOT NULL,
+      origin TEXT NOT NULL,
+      domain TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'running',
+      inspection_mode TEXT NOT NULL DEFAULT 'static_fallback',
+      overall_score INTEGER,
+      design_quality_score INTEGER,
+      accessibility_score INTEGER,
+      responsive_score INTEGER,
+      cross_page_score INTEGER,
+      technical_health_score INTEGER,
+      grade TEXT,
+      discovered_count INTEGER NOT NULL DEFAULT 0,
+      selected_count INTEGER NOT NULL DEFAULT 0,
+      analysed_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      coverage_percent INTEGER NOT NULL DEFAULT 0,
+      selected_urls_json TEXT NOT NULL DEFAULT '[]',
+      discovered_urls_json TEXT NOT NULL DEFAULT '[]',
+      failed_urls_json TEXT NOT NULL DEFAULT '[]',
+      report_json TEXT,
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`
+  );
+  await executor.execute(
+    `CREATE INDEX IF NOT EXISTS idx_design_audits_user_created
+     ON design_audits(user_id, created_at DESC)`
+  );
+  await executor.execute(
+    `CREATE INDEX IF NOT EXISTS idx_design_audits_user_domain
+     ON design_audits(user_id, domain, created_at DESC)`
+  );
+
+  await executor.execute(
+    `INSERT INTO schema_migrations (version, applied_at)
+     VALUES (?, ?)
+     ON CONFLICT (version) DO NOTHING`,
+    ['021_design_auditor_history', new Date().toISOString()]
+  );
+
+  return { applied: true, alreadyApplied: false };
+}
+
+function stripLargeReportScreenshots(report) {
+  if (!report || typeof report !== 'object') return null;
+  const slimShots = Array.isArray(report.screenshots)
+    ? report.screenshots.map(({ dataUrl, ...meta }) => ({
+        ...meta,
+        omittedFromHistory: Boolean(dataUrl),
+      }))
+    : [];
+  return { ...report, screenshots: slimShots };
+}
+
+export async function saveDesignAudit(audit, executor = db) {
+  const now = new Date().toISOString();
+  const createdAt = audit.createdAt || now;
+  const updatedAt = audit.updatedAt || now;
+  const reportObj = stripLargeReportScreenshots(audit.report);
+  const reportJson = reportObj ? JSON.stringify(reportObj) : null;
+  const selectedJson = JSON.stringify(Array.isArray(audit.selectedUrls) ? audit.selectedUrls : []);
+  const discoveredJson = JSON.stringify(Array.isArray(audit.discoveredUrls) ? audit.discoveredUrls : []);
+  const failedJson = JSON.stringify(Array.isArray(audit.failedPages) ? audit.failedPages : []);
+
+  const params = [
+    audit.id,
+    String(audit.userId),
+    audit.targetUrl,
+    audit.origin,
+    audit.domain,
+    audit.status || 'completed',
+    audit.inspectionMode || 'static_fallback',
+    audit.overallScore ?? null,
+    audit.designQualityScore ?? null,
+    audit.accessibilityScore ?? null,
+    audit.responsiveScore ?? null,
+    audit.crossPageScore ?? null,
+    audit.technicalHealthScore ?? null,
+    audit.grade || null,
+    Number(audit.discoveredCount || 0),
+    Number(audit.selectedCount || 0),
+    Number(audit.analysedCount || 0),
+    Number(audit.failedCount || 0),
+    Number(audit.coveragePercent || 0),
+    selectedJson,
+    discoveredJson,
+    failedJson,
+    reportJson,
+    audit.errorMessage || null,
+    createdAt,
+    updatedAt,
+  ];
+
+  await executor.execute(
+    `INSERT INTO design_audits (
+      id, user_id, target_url, origin, domain, status, inspection_mode,
+      overall_score, design_quality_score, accessibility_score, responsive_score,
+      cross_page_score, technical_health_score, grade,
+      discovered_count, selected_count, analysed_count, failed_count, coverage_percent,
+      selected_urls_json, discovered_urls_json, failed_urls_json, report_json, error_message,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (id) DO UPDATE SET
+      status = excluded.status,
+      inspection_mode = excluded.inspection_mode,
+      overall_score = excluded.overall_score,
+      design_quality_score = excluded.design_quality_score,
+      accessibility_score = excluded.accessibility_score,
+      responsive_score = excluded.responsive_score,
+      cross_page_score = excluded.cross_page_score,
+      technical_health_score = excluded.technical_health_score,
+      grade = excluded.grade,
+      discovered_count = excluded.discovered_count,
+      selected_count = excluded.selected_count,
+      analysed_count = excluded.analysed_count,
+      failed_count = excluded.failed_count,
+      coverage_percent = excluded.coverage_percent,
+      selected_urls_json = excluded.selected_urls_json,
+      discovered_urls_json = excluded.discovered_urls_json,
+      failed_urls_json = excluded.failed_urls_json,
+      report_json = COALESCE(excluded.report_json, design_audits.report_json),
+      error_message = excluded.error_message,
+      updated_at = excluded.updated_at`,
+    params
+  );
+  return audit.id;
+}
+
+export async function listDesignAudits(userId, { search = '', limit = 30, offset = 0 } = {}, executor = db) {
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 30));
+  const safeOffset = Math.max(0, Number(offset) || 0);
+  const trimmedSearch = String(search || '').trim().toLowerCase();
+
+  const where = trimmedSearch
+    ? 'WHERE user_id = ? AND (LOWER(domain) LIKE ? OR LOWER(target_url) LIKE ?)'
+    : 'WHERE user_id = ?';
+  const params = trimmedSearch
+    ? [String(userId), `%${trimmedSearch}%`, `%${trimmedSearch}%`, safeLimit, safeOffset]
+    : [String(userId), safeLimit, safeOffset];
+
+  const rows = await executor.query(
+    `SELECT id, user_id, target_url, origin, domain, status, inspection_mode,
+            overall_score, design_quality_score, accessibility_score, responsive_score,
+            cross_page_score, technical_health_score, grade,
+            discovered_count, selected_count, analysed_count, failed_count, coverage_percent,
+            error_message, created_at, updated_at
+     FROM design_audits
+     ${where}
+     ORDER BY updated_at DESC
+     LIMIT ? OFFSET ?`,
+    params
+  );
+
+  return rows.map((r) => ({
+    id: r.id,
+    targetUrl: r.target_url,
+    origin: r.origin,
+    domain: r.domain,
+    status: r.status,
+    inspectionMode: r.inspection_mode,
+    overallScore: r.overall_score,
+    designQualityScore: r.design_quality_score,
+    accessibilityScore: r.accessibility_score,
+    responsiveScore: r.responsive_score,
+    crossPageScore: r.cross_page_score,
+    technicalHealthScore: r.technical_health_score,
+    grade: r.grade,
+    discoveredCount: r.discovered_count,
+    selectedCount: r.selected_count,
+    analysedCount: r.analysed_count,
+    failedCount: r.failed_count,
+    coveragePercent: r.coverage_percent,
+    errorMessage: r.error_message,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }));
+}
+
+export async function getDesignAuditById(id, userId, executor = db) {
+  const row = await executor.queryOne(
+    `SELECT * FROM design_audits WHERE id = ? AND user_id = ?`,
+    [id, String(userId)]
+  );
+  if (!row) return null;
+  let report = null;
+  let selectedUrls = [];
+  let discoveredUrls = [];
+  let failedPages = [];
+  try { report = row.report_json ? JSON.parse(row.report_json) : null; } catch { report = null; }
+  try { selectedUrls = row.selected_urls_json ? JSON.parse(row.selected_urls_json) : []; } catch { selectedUrls = []; }
+  try { discoveredUrls = row.discovered_urls_json ? JSON.parse(row.discovered_urls_json) : []; } catch { discoveredUrls = []; }
+  try { failedPages = row.failed_urls_json ? JSON.parse(row.failed_urls_json) : []; } catch { failedPages = []; }
+
+  return {
+    id: row.id,
+    userId: row.user_id,
+    targetUrl: row.target_url,
+    origin: row.origin,
+    domain: row.domain,
+    status: row.status,
+    inspectionMode: row.inspection_mode,
+    overallScore: row.overall_score,
+    designQualityScore: row.design_quality_score,
+    accessibilityScore: row.accessibility_score,
+    responsiveScore: row.responsive_score,
+    crossPageScore: row.cross_page_score,
+    technicalHealthScore: row.technical_health_score,
+    grade: row.grade,
+    discoveredCount: row.discovered_count,
+    selectedCount: row.selected_count,
+    analysedCount: row.analysed_count,
+    failedCount: row.failed_count,
+    coveragePercent: row.coverage_percent,
+    selectedUrls,
+    discoveredUrls,
+    failedPages,
+    report,
+    errorMessage: row.error_message,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function deleteDesignAudit(id, userId, executor = db) {
+  const res = await executor.execute(
+    `DELETE FROM design_audits WHERE id = ? AND user_id = ?`,
+    [id, String(userId)]
+  );
+  return (res?.changes ?? res?.rowCount ?? 0) > 0;
 }
 
 export async function getAllSettings(userId = null) {

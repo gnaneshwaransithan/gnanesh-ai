@@ -140,10 +140,16 @@ import {
 } from '../controllers/securityAuditorController.js';
 import {
   cancelDesignAuditHandler,
+  captureDesignPageScreenshotHandler,
+  deleteDesignHistoryItemHandler,
   discoverDesignPagesHandler,
   downloadDesignReportPdfHandler,
   generateDesignAiFixHandler,
   getDesignAuditStatusHandler,
+  getDesignHistoryItemHandler,
+  listDesignHistoryHandler,
+  resumeDesignAuditHandler,
+  retryFailedDesignPagesHandler,
   startDesignAuditHandler,
 } from '../controllers/designInspectorController.js';
 import {
@@ -352,11 +358,17 @@ router.get('/security-auditor/scans/:id', requireAuth, getSecurityScanHandler);
 router.get('/security-auditor/scans/:id/report.pdf', requireAuth, downloadSecurityReportPdfHandler);
 router.delete('/security-auditor/scans/:id', requireAuth, requireNotViewer, deleteSecurityScanHandler);
 
-// Website Design Inspector routes (SSRF-protected discovery, multi-viewport audit, AI fix)
+// Website Design Inspector routes (SSRF-protected discovery, multi-viewport audit, history, resume/retry, AI fix)
 router.post('/design-inspector/discover', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), discoverDesignPagesHandler);
 router.post('/design-inspector/jobs', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), startDesignAuditHandler);
 router.get('/design-inspector/jobs/:jobId', requireAuth, getDesignAuditStatusHandler);
 router.post('/design-inspector/jobs/:jobId/cancel', requireAuth, requireNotViewer, cancelDesignAuditHandler);
+router.post('/design-inspector/screenshot', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), captureDesignPageScreenshotHandler);
+router.get('/design-inspector/history', requireAuth, listDesignHistoryHandler);
+router.get('/design-inspector/history/:id', requireAuth, getDesignHistoryItemHandler);
+router.delete('/design-inspector/history/:id', requireAuth, requireNotViewer, deleteDesignHistoryItemHandler);
+router.post('/design-inspector/history/:id/resume', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), resumeDesignAuditHandler);
+router.post('/design-inspector/history/:id/retry-failed', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), retryFailedDesignPagesHandler);
 router.post('/design-inspector/ai-fix', requireAuth, requireNotViewer, aiRateLimiter, generateDesignAiFixHandler);
 router.post('/design-inspector/report.pdf', requireAuth, largeDocJsonParser, downloadDesignReportPdfHandler);
 router.post('/tools/writing', requireAuth, requireNotViewer, aiRateLimiter, limitConcurrentAi(2), assistWriting);

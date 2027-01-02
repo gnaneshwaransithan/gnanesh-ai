@@ -1,5 +1,11 @@
 import crypto from 'node:crypto';
-import { getAllSettings } from '../database/db.js';
+import {
+  deleteDesignAudit,
+  getAllSettings,
+  getDesignAuditById,
+  listDesignAudits,
+  saveDesignAudit,
+} from '../database/db.js';
 import {
   completeAIChat,
   getActiveProvider,
@@ -9,16 +15,18 @@ import {
 } from '../services/aiService.js';
 import { completeOllamaChat } from '../services/ollamaService.js';
 import {
+  captureDesignPageScreenshots,
   discoverDesignInspectorPages,
   runDesignInspection,
 } from '../services/designInspectorService.js';
+import { normalizePerformanceSettings } from '../services/performanceService.js';
 import {
   buildDesignPdfFilename,
   generateDesignReportPdfBuffer,
 } from '../services/designReportPdfService.js';
 
-const JOB_TTL_MS = 10 * 60 * 1000;
-const JOB_TIMEOUT_MS = 120 * 1000;
+const JOB_TTL_MS = 30 * 60 * 1000;
+const JOB_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_ACTIVE_PER_USER = 2;
 const MAX_STORED_JOBS = 80;
 const AI_FIX_TIMEOUT_MS = 35000;
@@ -86,12 +94,243 @@ export async function discoverDesignPagesHandler(req, res) {
   }
 }
 
+function buildAuditDbPayload({ id, userId, targetUrl, selectedUrls, discoveredUrls, excludedCount = 0, status, result = null, batchSnapshot = null, errorMessage = null }) {
+  let origin = targetUrl;
+  let domain = targetUrl;
+  try {
+    const u = new URL(targetUrl);
+    origin = u.origin;
+    domain = u.hostname;
+  } catch {
+    // ignore
+  }
+  const s = result?.scores || {};
+  const cov = result?.coverage || {};
+  const analysedCount = cov.analysedCount ?? batchSnapshot?.auditedPages?.length ?? 0;
+  const failedPages = result?.failedPages || batchSnapshot?.failedPages || [];
+  const totalDisc = cov.totalDiscovered ?? Math.max(discoveredUrls.length, selectedUrls.length);
+  const coveragePct = cov.coveragePercent ?? (totalDisc > 0 ? Math.round((analysedCount / totalDisc) * 100) : 0);
+
+  return {
+    id,
+    userId,
+    targetUrl,
+    origin,
+    domain,
+    status,
+    inspectionMode: result?.inspectionMode || (batchSnapshot?.browserInspectionUsed ? 'browser_simulated_viewports' : 'static_fallback'),
+    overallScore: s.overall ?? null,
+    designQualityScore: s.summary?.designQuality ?? s.consistency ?? null,
+    accessibilityScore: s.summary?.accessibility ?? null,
+    responsiveScore: s.summary?.responsiveQuality ?? s.responsive ?? null,
+    crossPageScore: s.summary?.crossPageConsistency ?? null,
+    technicalHealthScore: s.summary?.technicalHealth ?? s.technicalHealth ?? null,
+    grade: s.grade || null,
+    discoveredCount: totalDisc,
+    selectedCount: cov.totalSelected ?? selectedUrls.length,
+    analysedCount,
+    failedCount: failedPages.length,
+    coveragePercent: coveragePct,
+    selectedUrls,
+    discoveredUrls,
+    failedPages,
+    excludedCount,
+    report: result || (batchSnapshot ? {
+      id,
+      targetUrl,
+      origin,
+      auditedAt: new Date().toISOString(),
+      pages: batchSnapshot.auditedPages,
+      failedPages,
+      partialSnapshot: batchSnapshot,
+    } : null),
+    errorMessage,
+  };
+}
+
+function launchDesignAuditJob({ userId, targetUrl, selectedUrls, discoveredUrls, excludedCount = 0, existingAuditId = null, initialState = null, maxAllowedPages = null, auditMode = null, performanceSettings = null }) {
+  const jobId = existingAuditId || `design_${crypto.randomUUID()}`;
+  const controller = new AbortController();
+  const job = {
+    id: jobId,
+    userId,
+    targetUrl,
+    selectedUrls,
+    controller,
+    status: 'running',
+    progress: {
+      phase: 'queued',
+      totalDiscovered: Math.max(discoveredUrls.length, selectedUrls.length),
+      totalSelected: selectedUrls.length,
+      completedPages: initialState?.auditedPages?.length || 0,
+      currentlyProcessing: [],
+      failedCount: 0,
+      remainingPages: Math.max(0, selectedUrls.length - (initialState?.auditedPages?.length || 0)),
+      progressPercent: 0,
+      totalPages: Math.max(1, selectedUrls.length),
+      message: 'Starting Website Design Auditor…',
+    },
+    result: null,
+    error: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  designJobs.set(jobId, job);
+
+  saveDesignAudit(
+    buildAuditDbPayload({ id: jobId, userId, targetUrl, selectedUrls, discoveredUrls, excludedCount, status: 'running' })
+  ).catch(() => {});
+
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    if (job.status === 'running') {
+      timedOut = true;
+      controller.abort();
+    }
+  }, JOB_TIMEOUT_MS);
+  timer.unref?.();
+
+  runDesignInspection(
+    targetUrl,
+    {
+      selectedUrls,
+      discoveredUrls,
+      excludedCount,
+      initialState,
+      maxAllowedPages,
+      auditMode,
+      performanceSettings,
+      onProgress: (p) => {
+        job.progress = p;
+        job.updatedAt = Date.now();
+      },
+      onBatchComplete: async (snapshot) => {
+        await saveDesignAudit(
+          buildAuditDbPayload({
+            id: jobId,
+            userId,
+            targetUrl,
+            selectedUrls,
+            discoveredUrls,
+            excludedCount,
+            status: job.status === 'cancelled' ? 'cancelled' : 'running',
+            batchSnapshot: snapshot,
+          })
+        ).catch(() => {});
+      },
+    },
+    controller.signal
+  )
+    .then(async (result) => {
+      const hasPending = (result.coverage?.pendingSelectedCount || 0) > 0;
+      const finalStatus =
+        job.status === 'cancelled'
+          ? 'cancelled'
+          : timedOut || hasPending || (result.failedPages?.length || 0) > 0 || result.coverage?.completeCoverage === false
+            ? 'partial'
+            : 'completed';
+      if (job.status !== 'cancelled') {
+        job.status = timedOut || hasPending ? 'partial' : 'completed';
+      }
+      job.result = { ...result, timedOut };
+      job.progress = {
+        phase: job.status === 'cancelled' ? 'cancelled' : job.status === 'partial' ? 'partial' : 'completed',
+        totalDiscovered: result.coverage?.totalDiscovered ?? discoveredUrls.length,
+        totalSelected: result.coverage?.totalSelected ?? selectedUrls.length,
+        completedPages: result.pages?.length || 0,
+        currentlyProcessing: [],
+        failedCount: result.failedPages?.length || 0,
+        remainingPages: result.coverage?.pendingSelectedCount ?? result.coverage?.notYetAnalysedCount ?? 0,
+        progressPercent:
+          job.status === 'cancelled' || job.status === 'partial'
+            ? Math.min(99, Math.round(((result.pages?.length || 0) / Math.max(1, selectedUrls.length)) * 100))
+            : 100,
+        totalPages: result.coverage?.totalSelected ?? (result.pages?.length || 0),
+        message:
+          job.status === 'cancelled'
+            ? 'Design audit paused — partial results saved.'
+            : job.status === 'partial'
+              ? `Audit paused (${result.pages?.length || 0}/${selectedUrls.length} pages analysed) — click Resume Audit to finish remaining pages.`
+              : 'Design audit completed.',
+      };
+      job.updatedAt = Date.now();
+      await saveDesignAudit(
+        buildAuditDbPayload({
+          id: jobId,
+          userId,
+          targetUrl,
+          selectedUrls,
+          discoveredUrls,
+          excludedCount,
+          status: finalStatus,
+          result,
+        })
+      ).catch(() => {});
+    })
+    .catch(async (err) => {
+      if (job.status === 'cancelled') return;
+      job.status = 'failed';
+      job.error = controller.signal.aborted
+        ? 'Design inspection timed out or was cancelled.'
+        : err?.message || 'Design inspection failed.';
+      job.progress = { ...job.progress, phase: 'failed', message: job.error };
+      job.updatedAt = Date.now();
+      await saveDesignAudit(
+        buildAuditDbPayload({
+          id: jobId,
+          userId,
+          targetUrl,
+          selectedUrls,
+          discoveredUrls,
+          excludedCount,
+          status: 'failed',
+          errorMessage: job.error,
+        })
+      ).catch(() => {});
+    })
+    .finally(() => {
+      clearTimeout(timer);
+      pruneJobs();
+    });
+
+  return job;
+}
+
 export async function startDesignAuditHandler(req, res) {
   pruneJobs();
   const check = validatePublicHttpUrl(req.body?.url);
   if (!check.ok) return res.status(400).json({ error: check.error });
 
   const userId = String(req.user?.id || '');
+  const rawSelectedUrls = Array.isArray(req.body?.selectedUrls) ? req.body.selectedUrls : [];
+  const discoveredUrls = Array.isArray(req.body?.discoveredUrls) ? req.body.discoveredUrls : [];
+  const excludedCount = Number(req.body?.excludedCount || 0);
+  const auditMode = typeof req.body?.auditMode === 'string' ? req.body.auditMode : null;
+  const performanceSettings = normalizePerformanceSettings(req.body?.performanceSettings);
+  const requestedLimit = Number(req.body?.selectedPageLimit);
+  const maxAllowedPages =
+    Number.isFinite(requestedLimit) && requestedLimit >= 1
+      ? Math.min(1000, Math.floor(requestedLimit))
+      : null;
+  const selectedUrls = maxAllowedPages ? rawSelectedUrls.slice(0, maxAllowedPages) : rawSelectedUrls;
+
+  // Prevent duplicate concurrent audit job for same URL & selection
+  for (const existingJob of designJobs.values()) {
+    if (
+      existingJob.status === 'running' &&
+      existingJob.userId === userId &&
+      existingJob.targetUrl === check.normalizedUrl &&
+      existingJob.selectedUrls.length === selectedUrls.length
+    ) {
+      return res.status(202).json({
+        jobId: existingJob.id,
+        status: existingJob.status,
+        progress: existingJob.progress,
+        deduplicated: true,
+      });
+    }
+  }
+
   let activeForUser = 0;
   for (const job of designJobs.values()) {
     if (job.status === 'running' && job.userId === userId) activeForUser += 1;
@@ -102,72 +341,107 @@ export async function startDesignAuditHandler(req, res) {
     });
   }
 
-  const selectedUrls = Array.isArray(req.body?.selectedUrls) ? req.body.selectedUrls : [];
-  const discoveredUrls = Array.isArray(req.body?.discoveredUrls) ? req.body.discoveredUrls : [];
-  const jobId = `design_${crypto.randomUUID()}`;
-  const controller = new AbortController();
-  const job = {
-    id: jobId,
+  const job = launchDesignAuditJob({
     userId,
-    controller,
-    status: 'running',
-    progress: {
-      phase: 'queued',
-      completedPages: 0,
-      totalPages: Math.max(1, selectedUrls.length || 1),
-      message: 'Starting Website Design Inspector…',
-    },
-    result: null,
-    error: null,
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-  };
-  designJobs.set(jobId, job);
-
-  const timer = setTimeout(() => {
-    if (job.status === 'running') controller.abort();
-  }, JOB_TIMEOUT_MS);
-  timer.unref?.();
-
-  runDesignInspection(
-    check.normalizedUrl,
-    {
-      selectedUrls,
-      discoveredUrls,
-      onProgress: (p) => {
-        job.progress = p;
-        job.updatedAt = Date.now();
-      },
-    },
-    controller.signal
-  )
-    .then((result) => {
-      if (job.status === 'cancelled') return;
-      job.status = 'completed';
-      job.result = result;
-      job.progress = {
-        phase: 'completed',
-        completedPages: result.pages?.length || 0,
-        totalPages: result.pages?.length || 0,
-        message: 'Design inspection completed.',
-      };
-      job.updatedAt = Date.now();
-    })
-    .catch((err) => {
-      if (job.status === 'cancelled') return;
-      job.status = 'failed';
-      job.error = controller.signal.aborted
-        ? 'Design inspection timed out or was cancelled.'
-        : err?.message || 'Design inspection failed.';
-      job.progress = { ...job.progress, phase: 'failed', message: job.error };
-      job.updatedAt = Date.now();
-    })
-    .finally(() => {
-      clearTimeout(timer);
-      pruneJobs();
-    });
+    targetUrl: check.normalizedUrl,
+    selectedUrls,
+    discoveredUrls,
+    excludedCount,
+    maxAllowedPages,
+    auditMode,
+    performanceSettings,
+  });
 
   return res.status(202).json({ jobId: job.id, status: job.status, progress: job.progress });
+}
+
+export async function listDesignHistoryHandler(req, res) {
+  const userId = String(req.user?.id || '');
+  const search = String(req.query?.search || '').trim();
+  const limit = Number(req.query?.limit) || 30;
+  const offset = Number(req.query?.offset) || 0;
+  const audits = await listDesignAudits(userId, { search, limit, offset });
+  return res.json({ audits });
+}
+
+export async function getDesignHistoryItemHandler(req, res) {
+  const userId = String(req.user?.id || '');
+  const id = String(req.params?.id || '').trim();
+  const audit = await getDesignAuditById(id, userId);
+  if (!audit) return res.status(404).json({ error: 'Audit history record not found.' });
+  return res.json({ audit });
+}
+
+export async function deleteDesignHistoryItemHandler(req, res) {
+  const userId = String(req.user?.id || '');
+  const id = String(req.params?.id || '').trim();
+  const deleted = await deleteDesignAudit(id, userId);
+  if (!deleted) return res.status(404).json({ error: 'Audit history record not found.' });
+  return res.json({ deleted: true, id });
+}
+
+export async function resumeDesignAuditHandler(req, res) {
+  pruneJobs();
+  const userId = String(req.user?.id || '');
+  const id = String(req.params?.id || '').trim();
+  const audit = await getDesignAuditById(id, userId);
+  if (!audit) return res.status(404).json({ error: 'Audit history record not found.' });
+
+  const existingRunning = designJobs.get(id);
+  if (existingRunning && existingRunning.status === 'running') {
+    return res.status(202).json({ jobId: existingRunning.id, status: existingRunning.status, progress: existingRunning.progress });
+  }
+
+  const initialState = audit.report?.partialSnapshot || (audit.report ? {
+    auditedPages: audit.report.pages || [],
+    rawIssues: audit.report.issues || [],
+    pageProfiles: audit.report.pageProfiles || [],
+    browserInspectionUsed: audit.report.inspectionMode === 'browser_simulated_viewports',
+  } : null);
+
+  const selectedUrls = audit.selectedUrls?.length > 0 ? audit.selectedUrls : [audit.targetUrl];
+  const job = launchDesignAuditJob({
+    userId,
+    targetUrl: audit.targetUrl,
+    selectedUrls,
+    discoveredUrls: audit.discoveredUrls || selectedUrls,
+    existingAuditId: id,
+    initialState,
+  });
+
+  return res.status(202).json({ jobId: job.id, status: job.status, progress: job.progress, resumed: true });
+}
+
+export async function retryFailedDesignPagesHandler(req, res) {
+  pruneJobs();
+  const userId = String(req.user?.id || '');
+  const id = String(req.params?.id || '').trim();
+  const audit = await getDesignAuditById(id, userId);
+  if (!audit) return res.status(404).json({ error: 'Audit history record not found.' });
+
+  const failedUrls = (audit.failedPages || []).map((f) => f.url).filter(Boolean);
+  if (failedUrls.length === 0) {
+    return res.status(400).json({ error: 'No failed pages to retry for this audit.' });
+  }
+
+  const initialState = audit.report?.partialSnapshot || (audit.report ? {
+    auditedPages: audit.report.pages || [],
+    rawIssues: audit.report.issues || [],
+    pageProfiles: audit.report.pageProfiles || [],
+    browserInspectionUsed: audit.report.inspectionMode === 'browser_simulated_viewports',
+  } : null);
+
+  const allUrls = Array.from(new Set([...(audit.selectedUrls || []), ...failedUrls]));
+  const job = launchDesignAuditJob({
+    userId,
+    targetUrl: audit.targetUrl,
+    selectedUrls: allUrls,
+    discoveredUrls: audit.discoveredUrls || allUrls,
+    existingAuditId: id,
+    initialState,
+  });
+
+  return res.status(202).json({ jobId: job.id, status: job.status, progress: job.progress, retryingFailed: failedUrls.length });
 }
 
 export async function getDesignAuditStatusHandler(req, res) {
@@ -396,5 +670,24 @@ export async function downloadDesignReportPdfHandler(req, res, next) {
     return res.send(pdfBuffer);
   } catch (err) {
     return next(err);
+  }
+}
+
+export async function captureDesignPageScreenshotHandler(req, res) {
+  const check = validatePublicHttpUrl(req.body?.url);
+  if (!check.ok) return res.status(400).json({ error: check.error });
+
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.on('close', onClose);
+  try {
+    const result = await captureDesignPageScreenshots(check.normalizedUrl, controller.signal);
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err?.message || 'Unable to capture page screenshots.' });
+  } finally {
+    res.off('close', onClose);
   }
 }

@@ -1,17 +1,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { PDFParse } from 'pdf-parse';
+import {
+  deleteDesignAudit,
+  getDesignAuditById,
+  initDatabase,
+  listDesignAudits,
+  runMigration021DesignAuditorHistory,
+  saveDesignAudit,
+} from '../database/db.js';
 import {
   AUDIT_CATEGORY_WEIGHTS,
   DESIGN_SCORING_WEIGHTS,
   DESIGN_VIEWPORTS,
+  captureDesignPageScreenshots,
+  computeAccessibleHexPair,
   computeDesignCategoryScores,
+  detectWebsiteTechStack,
   discoverDesignInspectorPages,
   getScoreGrade,
   groupDesignIssues,
   isSensitiveOrAuthPath,
+  isValidCssDeclarationBlock,
+  normalizeInspectorPageUrl,
   runDesignInspection,
 } from './designInspectorService.js';
+import {
+  analyzePageResources,
+  buildWebsitePerformanceReport,
+  comparePerformanceReports,
+  computeNonOverlappingImpactEstimate,
+  evaluateMetricStatus,
+  normalizePerformanceSettings,
+} from './performanceService.js';
 import {
   buildDeterministicDesignFix,
   cancelDesignAuditHandler,
@@ -388,7 +410,7 @@ test('runDesignInspection marks net::ERR_ABORTED as unverified and bg-image cont
 
   const contrastIssue = report.issues.find((i) => /contrast/i.test(i.title));
   assert.ok(contrastIssue, 'Expected contrast issue');
-  assert.equal(contrastIssue.verificationStatus, 'likely');
+  assert.equal(contrastIssue.verificationStatus, 'unverified');
   assert.equal(report.counts.uniqueIssues, report.issues.length);
   assert.ok(report.scores?.methodology);
 });
@@ -753,10 +775,9 @@ test('Scoring accuracy: clean site scores >= 90 while flawed sites drop in exact
   assert.ok(flawedReport.scores.categories.responsiveDesign.score < 100);
   assert.ok(flawedReport.scores.categories.headerFooterConsistency.score < 100);
 
-  const eightSum = Math.round(
-    Object.values(flawedReport.scores.categories).reduce((s, c) => s + (c.weightedPoints || 0), 0)
-  );
-  assert.equal(flawedReport.scores.overall, eightSum);
+  const eightSum = Object.values(flawedReport.scores.categories).reduce((s, c) => s + (c.weightedPoints || 0), 0);
+  const expectedOverall = Math.round(eightSum * 0.8 + flawedReport.scores.summary.technicalHealth * 0.2);
+  assert.equal(flawedReport.scores.overall, expectedOverall);
 });
 
 test('Phase 4: technical issues (favicon 404) reduce technicalHealth without penalizing designQuality, and <=4px H1 variation is allowed', async () => {
@@ -822,8 +843,1085 @@ test('Phase 4: technical issues (favicon 404) reduce technicalHealth without pen
   });
 
   assert.equal(report.scores.summary.designQuality, 100);
-  assert.equal(report.scores.overall, 100);
+  assert.equal(report.scores.overall, Math.round(100 * 0.8 + report.scores.summary.technicalHealth * 0.2));
   assert.ok(report.scores.summary.technicalHealth < 100);
   assert.equal(report.counts.technical, 1);
   assert.equal(report.issues.some((i) => /H1 font size is inconsistent/i.test(i.title)), false);
+});
+
+test('Full website discovery handles sitemap index + 110 pages without 20-page cap, excludes private routes, and deduplicates', async () => {
+  const sm1Urls = Array.from({ length: 60 }, (_, i) => `<url><loc>https://big.example.com/products/item-${i + 1}</loc></url>`).join('');
+  const sm2Urls = Array.from({ length: 50 }, (_, i) => `<url><loc>https://big.example.com/blog/post-${i + 1}</loc></url>`).join('');
+
+  const mockFetch = async (u) => {
+    if (u.endsWith('/robots.txt')) {
+      return { finalUrl: u, statusCode: 200, headers: {}, html: 'User-agent: *\nAllow: /\nSitemap: https://big.example.com/sitemap_index.xml\n' };
+    }
+    if (u.endsWith('/sitemap_index.xml') || u.endsWith('/sitemap.xml')) {
+      return {
+        finalUrl: u,
+        statusCode: 200,
+        headers: {},
+        html: '<sitemapindex><sitemap><loc>https://big.example.com/sm1.xml</loc></sitemap><sitemap><loc>https://big.example.com/sm2.xml</loc></sitemap></sitemapindex>',
+      };
+    }
+    if (u.endsWith('/sm1.xml')) {
+      return { finalUrl: u, statusCode: 200, headers: {}, html: `<urlset>${sm1Urls}</urlset>` };
+    }
+    if (u.endsWith('/sm2.xml')) {
+      return { finalUrl: u, statusCode: 200, headers: {}, html: `<urlset>${sm2Urls}<url><loc>https://big.example.com/login</loc></url></urlset>` };
+    }
+    return {
+      finalUrl: u,
+      statusCode: 200,
+      headers: {},
+      html: `<html><head><title>Page</title></head><body><a href="/products/item-1?utm_source=test">Dup</a><a href="/nested/guide">Nested</a></body></html>`,
+    };
+  };
+
+  const discovery = await discoverDesignInspectorPages('https://big.example.com/', {
+    maxPages: 500,
+    validateUrlImpl: async (u) => ({ parsed: new URL(u), pinnedIp: { address: '93.184.216.34', family: 4 } }),
+    fetchRawHtmlImpl: mockFetch,
+  });
+
+  assert.ok(discovery.pages.length >= 110, `Expected >= 110 discovered pages, got ${discovery.pages.length}`);
+  assert.equal(discovery.excludedCount, 1); // /login excluded
+  assert.equal(discovery.pages.some((p) => p.url.includes('/login')), false);
+});
+
+test('Batch processing inspects 105+ selected pages without 16-page cap and supports interrupted + resumed audits', async () => {
+  const urls = Array.from({ length: 105 }, (_, i) => `https://batch.example.com/p/${i + 1}`);
+  const inspectedLog = [];
+
+  const mockFetch = async (u) => {
+    if (u.endsWith('/p/50')) return { finalUrl: u, statusCode: 500, headers: {}, html: 'Error' };
+    return { finalUrl: u, statusCode: 200, headers: {}, html: '<html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>P</title></head><body><h1>H</h1></body></html>' };
+  };
+
+  const progressEvents = [];
+  const report = await runDesignInspection('https://batch.example.com/', {
+    selectedUrls: urls,
+    discoveredUrls: urls,
+    batchSize: 10,
+    validateUrlImpl: async (u) => ({ parsed: new URL(u), pinnedIp: { address: '93.184.216.34', family: 4 } }),
+    fetchRawHtmlImpl: mockFetch,
+    checkLinkStatusImpl: async (u) => ({ url: u, ok: true, statusCode: 200 }),
+    inspectWithBrowserImpl: async (u) => {
+      inspectedLog.push(u);
+      return { available: false, simulated: true, viewports: [], reason: 'Mocked static batch' };
+    },
+    onProgress: (p) => progressEvents.push(p),
+  });
+
+  assert.equal(report.coverage.totalSelected, 105);
+  assert.equal(report.coverage.analysedCount, 104);
+  assert.equal(report.coverage.failedCount, 1);
+  assert.equal(report.coverage.coveragePercent, 99);
+  assert.equal(report.coverage.completeCoverage, false);
+  assert.ok(progressEvents.some((p) => p.progressPercent > 0 && p.progressPercent < 100));
+
+  // Resume test: seed first 60 pages and verify only remaining pages are inspected
+  let batchSnap = null;
+  const ac = new AbortController();
+  const partialReport = await runDesignInspection('https://batch.example.com/', {
+    selectedUrls: urls.slice(0, 20),
+    discoveredUrls: urls.slice(0, 20),
+    batchSize: 5,
+    validateUrlImpl: async (u) => ({ parsed: new URL(u), pinnedIp: { address: '93.184.216.34', family: 4 } }),
+    fetchRawHtmlImpl: mockFetch,
+    checkLinkStatusImpl: async (u) => ({ url: u, ok: true, statusCode: 200 }),
+    inspectWithBrowserImpl: async () => ({ available: false, simulated: true, viewports: [], reason: 'Mock' }),
+    onBatchComplete: async (snap) => {
+      batchSnap = snap;
+      if (snap.auditedPages.length >= 10) ac.abort();
+    },
+  }, ac.signal);
+
+  assert.equal(partialReport.pages.length, 10);
+  const resumedCalls = [];
+  const resumedReport = await runDesignInspection('https://batch.example.com/', {
+    selectedUrls: urls.slice(0, 20),
+    discoveredUrls: urls.slice(0, 20),
+    batchSize: 5,
+    initialState: batchSnap,
+    validateUrlImpl: async (u) => ({ parsed: new URL(u), pinnedIp: { address: '93.184.216.34', family: 4 } }),
+    fetchRawHtmlImpl: async (u) => {
+      resumedCalls.push(u);
+      return mockFetch(u);
+    },
+    checkLinkStatusImpl: async (u) => ({ url: u, ok: true, statusCode: 200 }),
+    inspectWithBrowserImpl: async () => ({ available: false, simulated: true, viewports: [], reason: 'Mock' }),
+  });
+
+  assert.equal(resumedCalls.length, 10, 'Resume must skip already-analysed 10 pages');
+  assert.equal(resumedReport.pages.length, 20);
+});
+
+test('Migration 021 persists Design Audit History with strict user isolation and strips screenshot base64', async () => {
+  await initDatabase();
+  const migAgain = await runMigration021DesignAuditorHistory();
+  assert.equal(migAgain.alreadyApplied, true);
+
+  const idA = `dsn_hist_${Date.now()}_a`;
+  await saveDesignAudit({
+    id: idA,
+    userId: 'user_hist_a',
+    targetUrl: 'https://hist.example.com/',
+    origin: 'https://hist.example.com',
+    domain: 'hist.example.com',
+    status: 'completed',
+    overallScore: 88,
+    designQualityScore: 90,
+    accessibilityScore: 85,
+    responsiveScore: 92,
+    crossPageScore: 84,
+    technicalHealthScore: 96,
+    grade: 'Very Good',
+    discoveredCount: 12,
+    selectedCount: 12,
+    analysedCount: 12,
+    failedCount: 0,
+    coveragePercent: 100,
+    selectedUrls: ['https://hist.example.com/'],
+    discoveredUrls: ['https://hist.example.com/'],
+    failedPages: [],
+    report: {
+      id: idA,
+      targetUrl: 'https://hist.example.com/',
+      scores: { overall: 88 },
+      screenshots: [{ viewportId: 'desktop', dataUrl: 'data:image/jpeg;base64,SECRET_HUGE' }],
+      issues: [],
+    },
+  });
+
+  const listA = await listDesignAudits('user_hist_a', { search: 'hist.example' });
+  assert.ok(listA.some((x) => x.id === idA && x.coveragePercent === 100));
+
+  const listB = await listDesignAudits('user_hist_b', { search: 'hist.example' });
+  assert.equal(listB.some((x) => x.id === idA), false);
+
+  const loadedA = await getDesignAuditById(idA, 'user_hist_a');
+  assert.equal(loadedA.report.screenshots[0].dataUrl, undefined);
+  assert.equal(loadedA.report.screenshots[0].omittedFromHistory, true);
+
+  const loadedB = await getDesignAuditById(idA, 'user_hist_b');
+  assert.equal(loadedB, null);
+
+  assert.equal(await deleteDesignAudit(idA, 'user_hist_b'), false);
+  assert.equal(await deleteDesignAudit(idA, 'user_hist_a'), true);
+});
+
+test('Universal WCAG colour engine & CMS tech stack detection work across any brand/technology', () => {
+  const fix = computeAccessibleHexPair('#F69320', '#FFFFFF', 4.5);
+  assert.equal(fix.currentFgHex, '#F69320');
+  assert.equal(fix.currentBgHex, '#FFFFFF');
+  assert.ok(fix.currentRatio < 4.5);
+  assert.ok(fix.newRatio >= 4.5, `Expected newRatio >= 4.5, got ${fix.newRatio}`);
+  assert.match(fix.recommendedFgHex, /^#[0-9A-F]{6}$/);
+
+  const wp = detectWebsiteTechStack('<link rel="stylesheet" href="/wp-content/plugins/elementor/css/main.css">');
+  assert.equal(wp.primaryCms, 'WordPress');
+  assert.ok(wp.frameworks.includes('Elementor'));
+  assert.match(wp.implementationGuide, /Elementor|Additional CSS/i);
+
+  const next = detectWebsiteTechStack('<div id="__next"><div class="flex items-center px-4"></div></div>');
+  assert.equal(next.primaryCms, 'Next.js / React');
+  assert.ok(next.frameworks.includes('Tailwind CSS'));
+});
+
+test('Controlled local HTTP websites with 20, 50, and 120 pages discover and audit all eligible pages without truncation', async () => {
+  for (const totalPages of [20, 50, 120]) {
+    const server = http.createServer((req, res) => {
+      const urlPath = (req.url || '/').split('?')[0];
+      const port = server.address().port;
+      if (urlPath === '/robots.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        return res.end(`User-agent: *\nAllow: /\nSitemap: http://127.0.0.1:${port}/sitemap_index.xml\n`);
+      }
+      if (urlPath === '/sitemap_index.xml' || urlPath === '/sitemap.xml') {
+        res.writeHead(200, { 'Content-Type': 'application/xml' });
+        return res.end(
+          `<sitemapindex><sitemap><loc>http://127.0.0.1:${port}/sm-a.xml</loc></sitemap><sitemap><loc>http://127.0.0.1:${port}/sm-b.xml</loc></sitemap></sitemapindex>`
+        );
+      }
+      if (urlPath === '/sm-a.xml' || urlPath === '/sm-b.xml') {
+        const half = Math.floor(totalPages / 2);
+        const start = urlPath === '/sm-a.xml' ? 1 : half + 1;
+        const end = urlPath === '/sm-a.xml' ? half : totalPages;
+        const locs = [];
+        for (let i = start; i <= end; i += 1) {
+          locs.push(`<url><loc>http://127.0.0.1:${port}/page-${i}</loc></url>`);
+        }
+        if (urlPath === '/sm-b.xml') locs.push(`<url><loc>http://127.0.0.1:${port}/login</loc></url>`);
+        res.writeHead(200, { 'Content-Type': 'application/xml' });
+        return res.end(`<urlset>${locs.join('')}</urlset>`);
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Page ${urlPath}</title></head><body><h1>Page ${urlPath}</h1></body></html>`);
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const baseUrl = `http://127.0.0.1:${port}/`;
+    const localValidate = async (u) => ({ parsed: new URL(u), pinnedIp: { address: '127.0.0.1', family: 4 } });
+    const localFetch = async (u) => {
+      const r = await fetch(u);
+      const html = await r.text();
+      return { finalUrl: r.url, statusCode: r.status, headers: {}, html, responseTimeMs: 2, byteLength: html.length };
+    };
+
+    try {
+      const disc = await discoverDesignInspectorPages(baseUrl, {
+        maxPages: 500,
+        validateUrlImpl: localValidate,
+        fetchRawHtmlImpl: localFetch,
+      });
+      // Entry "/" + totalPages (/page-1 .. /page-N), /login excluded
+      assert.equal(disc.excludedCount, 1);
+      assert.equal(disc.pages.length, totalPages + 1);
+
+      const selectedUrls = disc.pages.map((p) => p.url);
+      const report = await runDesignInspection(baseUrl, {
+        selectedUrls,
+        discoveredUrls: selectedUrls,
+        batchSize: 10,
+        validateUrlImpl: localValidate,
+        fetchRawHtmlImpl: localFetch,
+        checkLinkStatusImpl: async (u) => ({ url: u, ok: true, statusCode: 200 }),
+        inspectWithBrowserImpl: async () => ({ available: false, simulated: true, viewports: [], reason: 'Mocked for speed' }),
+      });
+      assert.equal(report.coverage.totalSelected, totalPages + 1);
+      assert.equal(report.coverage.analysedCount, totalPages + 1);
+      assert.equal(report.coverage.coveragePercent, 100);
+      assert.equal(report.coverage.completeCoverage, true);
+    } finally {
+      server.close();
+    }
+  }
+});
+
+test('captureDesignPageScreenshots captures Desktop (1440x900), Tablet (768x1024), Mobile (390x844) keyed to exact page URL', async () => {
+  const res = await captureDesignPageScreenshots('https://example.com/about/', null, {
+    validateUrlImpl: async (u) => ({ parsed: new URL(u), address: '93.184.216.34' }),
+    inspectWithBrowserImpl: async (url, viewports, _sig, opts) => {
+      assert.equal(opts.captureOnly, true);
+      assert.deepEqual(
+        viewports.map((v) => `${v.id}:${v.width}x${v.height}`),
+        ['desktop:1440x900', 'tablet:768x1024', 'mobile:390x844']
+      );
+      return {
+        available: true,
+        simulated: true,
+        finalUrl: url,
+        viewports: viewports.map((vp) => ({
+          viewport: vp,
+          metrics: null,
+          screenshotDataUrl: `data:image/jpeg;base64,ABOUT_${vp.id.toUpperCase()}`,
+          simulated: true,
+        })),
+      };
+    },
+  });
+
+  assert.equal(res.available, true);
+  assert.equal(res.normalizedUrl, normalizeInspectorPageUrl('https://example.com/about/'));
+  assert.equal(res.screenshots.length, 3);
+  assert.equal(res.screenshots[0].viewportId, 'desktop');
+  assert.equal(res.screenshots[0].dataUrl, 'data:image/jpeg;base64,ABOUT_DESKTOP');
+  assert.equal(res.screenshots[1].viewportId, 'tablet');
+  assert.equal(res.screenshots[2].viewportId, 'mobile');
+});
+
+test('captureDesignPageScreenshots returns unavailable cleanly when browser rendering is disabled/fails', async () => {
+  const res = await captureDesignPageScreenshots('https://example.com/contact/', null, {
+    validateUrlImpl: async (u) => ({ parsed: new URL(u), address: '93.184.216.34' }),
+    inspectWithBrowserImpl: async () => ({
+      available: false,
+      simulated: true,
+      viewports: [],
+      reason: 'Headless Chrome binary not available on this host.',
+    }),
+  });
+
+  assert.equal(res.available, false);
+  assert.equal(res.screenshots.length, 0);
+  assert.match(res.reason, /Headless Chrome/i);
+});
+
+test('Controlled local HTTP websites with 150 and 200 pages reconcile full discovery, batch interrupt/resume, DB persistence, and PDF output', async () => {
+  await initDatabase();
+  await runMigration021DesignAuditorHistory();
+
+  for (const totalPages of [150, 200]) {
+    const server = http.createServer((req, res) => {
+      const urlPath = (req.url || '/').split('?')[0];
+      const port = server.address().port;
+      if (urlPath === '/robots.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        return res.end(`User-agent: *\nAllow: /\nDisallow: /private-area\nSitemap: http://127.0.0.1:${port}/sitemap_index.xml\n`);
+      }
+      if (urlPath === '/sitemap_index.xml' || urlPath === '/sitemap.xml') {
+        res.writeHead(200, { 'Content-Type': 'application/xml' });
+        return res.end(
+          `<sitemapindex><sitemap><loc>http://127.0.0.1:${port}/sm-1.xml</loc></sitemap><sitemap><loc>http://127.0.0.1:${port}/sm-2.xml</loc></sitemap><sitemap><loc>http://127.0.0.1:${port}/sm-3.xml</loc></sitemap></sitemapindex>`
+        );
+      }
+      if (urlPath === '/sm-1.xml' || urlPath === '/sm-2.xml' || urlPath === '/sm-3.xml') {
+        const third = Math.floor(totalPages / 3);
+        const start = urlPath === '/sm-1.xml' ? 1 : urlPath === '/sm-2.xml' ? third + 1 : third * 2 + 1;
+        const end = urlPath === '/sm-1.xml' ? third : urlPath === '/sm-2.xml' ? third * 2 : totalPages;
+        const locs = [];
+        for (let i = start; i <= end; i += 1) {
+          locs.push(`<url><loc>http://127.0.0.1:${port}/packages/tour-${i}/</loc></url>`);
+        }
+        if (urlPath === '/sm-3.xml') {
+          locs.push(`<url><loc>http://127.0.0.1:${port}/login</loc></url>`);
+          locs.push(`<url><loc>http://127.0.0.1:${port}/private-area/panel</loc></url>`);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/xml' });
+        return res.end(`<urlset>${locs.join('')}</urlset>`);
+      }
+      if (urlPath === '/packages/tour-5/') {
+        res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end('<h1>Server Error</h1>');
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tour ${urlPath}</title></head><body><h1>${urlPath}</h1></body></html>`);
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const baseUrl = `http://127.0.0.1:${port}/`;
+    const localValidate = async (u) => ({ parsed: new URL(u), pinnedIp: { address: '127.0.0.1', family: 4 } });
+    const localFetch = async (u) => {
+      const r = await fetch(u);
+      const html = await r.text();
+      return { finalUrl: r.url, statusCode: r.status, headers: {}, html, responseTimeMs: 1, byteLength: html.length };
+    };
+
+    try {
+      // 1. Even with a tight 250ms HTML-prefetch deadline, all eligible sitemap URLs must be flushed (never dropped at ~90)
+      const disc = await discoverDesignInspectorPages(baseUrl, {
+        maxPages: 500,
+        deadlineMs: totalPages === 150 ? 250 : 10000,
+        validateUrlImpl: localValidate,
+        fetchRawHtmlImpl: localFetch,
+      });
+      assert.equal(disc.excludedCount >= 2, true);
+      assert.equal(disc.exclusionSummary.sensitive_or_auth_path >= 1, true);
+      assert.equal(disc.exclusionSummary.robots_disallowed >= 1, true);
+      assert.equal(disc.pages.length >= totalPages, true);
+
+      const selectedUrls = disc.pages.map((p) => p.url);
+
+      // 2. Simulate an interrupted batch on 150-page run, then resume to completion
+      const ac = new AbortController();
+      let interruptedSnapshot = null;
+      const partialReport = await runDesignInspection(
+        baseUrl,
+        {
+          selectedUrls,
+          discoveredUrls: selectedUrls,
+          excludedCount: disc.excludedCount,
+          batchSize: 10,
+          validateUrlImpl: localValidate,
+          fetchRawHtmlImpl: localFetch,
+          checkLinkStatusImpl: async (u) => ({ url: u, ok: true, statusCode: 200 }),
+          inspectWithBrowserImpl: async () => ({ available: false, simulated: true, viewports: [], reason: 'Mocked' }),
+          onBatchComplete: async (snap) => {
+            interruptedSnapshot = snap;
+            if (snap.auditedPages.length >= 40) ac.abort();
+          },
+        },
+        ac.signal
+      );
+
+      assert.equal(partialReport.reconciliation.reconciled, true);
+      assert.equal(partialReport.reconciliation.pendingCount > 0, true);
+      assert.equal(
+        partialReport.reconciliation.analysedCount +
+          partialReport.reconciliation.failedCount +
+          partialReport.reconciliation.pendingCount,
+        partialReport.reconciliation.acceptedSelectedCount
+      );
+      assert.equal(partialReport.coverage.completeCoverage, false);
+
+      // 3. Resume remaining pages using interruptedSnapshot
+      const resumedReport = await runDesignInspection(baseUrl, {
+        selectedUrls,
+        discoveredUrls: selectedUrls,
+        excludedCount: disc.excludedCount,
+        initialState: interruptedSnapshot,
+        batchSize: 10,
+        validateUrlImpl: localValidate,
+        fetchRawHtmlImpl: localFetch,
+        checkLinkStatusImpl: async (u) => ({ url: u, ok: true, statusCode: 200 }),
+        inspectWithBrowserImpl: async () => ({ available: false, simulated: true, viewports: [], reason: 'Mocked' }),
+      });
+
+      assert.equal(resumedReport.reconciliation.reconciled, true);
+      assert.equal(resumedReport.reconciliation.pendingCount, 0);
+      assert.equal(
+        resumedReport.reconciliation.analysedCount + resumedReport.reconciliation.failedCount,
+        selectedUrls.length
+      );
+      assert.equal(resumedReport.pages.length >= totalPages - 1, true);
+
+      // 4. Verify DB persistence preserves full page list & reconciliation
+      const auditId = `design_reconcile_${totalPages}_${Date.now()}`;
+      await saveDesignAudit({
+        id: auditId,
+        userId: 'user-reconcile-test',
+        targetUrl: baseUrl,
+        origin: `http://127.0.0.1:${port}`,
+        domain: '127.0.0.1',
+        status: 'partial',
+        inspectionMode: resumedReport.inspectionMode,
+        overallScore: resumedReport.scores?.overall ?? null,
+        grade: resumedReport.scores?.grade ?? null,
+        discoveredCount: resumedReport.coverage.totalDiscovered,
+        selectedCount: resumedReport.coverage.totalSelected,
+        analysedCount: resumedReport.coverage.analysedCount,
+        failedCount: resumedReport.coverage.failedCount,
+        coveragePercent: resumedReport.coverage.coveragePercent,
+        selectedUrls,
+        discoveredUrls: selectedUrls,
+        failedPages: resumedReport.failedPages,
+        excludedCount: disc.excludedCount,
+        report: resumedReport,
+      });
+      const loaded = await getDesignAuditById(auditId, 'user-reconcile-test');
+      assert.equal(loaded.selectedCount, selectedUrls.length);
+      assert.equal(loaded.report.pages.length, resumedReport.pages.length);
+
+      // 5. Verify PDF generation includes pages beyond 100 (e.g., tour-150 / tour-200)
+      const pdfBuf = await generateDesignReportPdfBuffer(resumedReport, {});
+      assert.equal(Buffer.isBuffer(pdfBuf), true);
+      const parsedPdf = await new PDFParse({ data: pdfBuf }).getText();
+      assert.match(parsedPdf.text, /Page Pipeline Reconciliation/);
+      assert.match(parsedPdf.text, new RegExp(`tour-${totalPages}`));
+    } finally {
+      server.close();
+    }
+  }
+});
+
+test('runDesignInspection deduplicates shared link checks across pages and supports Single Page mode', async () => {
+  const linkCallCounts = new Map();
+  const sharedHtml = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Test</title></head><body>
+    <nav><a href="/about/">About</a><a href="/services/">Services</a><a href="/contact/">Contact</a></nav>
+    <h1>Hello</h1>
+  </body></html>`;
+
+  const validateUrlImpl = async (u) => ({ parsed: new URL(u), pinnedIp: { address: '93.184.216.34', family: 4 } });
+  const fetchRawHtmlImpl = async (u) => ({
+    finalUrl: u,
+    statusCode: 200,
+    headers: {},
+    html: sharedHtml,
+    responseTimeMs: 5,
+    byteLength: sharedHtml.length,
+  });
+  const checkLinkStatusImpl = async (u) => {
+    linkCallCounts.set(u, (linkCallCounts.get(u) || 0) + 1);
+    return { url: u, ok: true, statusCode: 200 };
+  };
+  const inspectWithBrowserImpl = async () => ({ available: false, simulated: true, viewports: [], reason: 'Mocked' });
+
+  // Single Page Audit: inspects only 1 URL
+  const singleReport = await runDesignInspection('https://example.com/', {
+    selectedUrls: ['https://example.com/'],
+    validateUrlImpl,
+    fetchRawHtmlImpl,
+    checkLinkStatusImpl,
+    inspectWithBrowserImpl,
+  });
+  assert.equal(singleReport.coverage.totalSelected, 1);
+  assert.equal(singleReport.coverage.analysedCount, 1);
+
+  // Multi-page audit: shared nav links (/about/, /services/, /contact/) across 8 pages are each checked only ONCE
+  linkCallCounts.clear();
+  const eightPages = Array.from({ length: 8 }, (_, i) => `https://example.com/p-${i + 1}/`);
+  const multiReport = await runDesignInspection('https://example.com/', {
+    selectedUrls: eightPages,
+    discoveredUrls: eightPages,
+    validateUrlImpl,
+    fetchRawHtmlImpl,
+    checkLinkStatusImpl,
+    inspectWithBrowserImpl,
+  });
+  assert.equal(multiReport.coverage.analysedCount, 8);
+  assert.equal(linkCallCounts.get('https://example.com/about'), 1);
+  assert.equal(linkCallCounts.get('https://example.com/services'), 1);
+  assert.equal(linkCallCounts.get('https://example.com/contact'), 1);
+
+  // Quick Main Pages Audit: verify 1, 2, 3, 4, and 5 exact selected & analysed counts
+  const quickPool = [
+    'https://example.com/',
+    'https://example.com/about/',
+    'https://example.com/services/',
+    'https://example.com/contact/',
+    'https://example.com/pricing/',
+    'https://example.com/blog/',
+  ];
+  for (const count of [1, 2, 3, 4, 5]) {
+    const selected = quickPool.slice(0, count);
+    const qReport = await runDesignInspection('https://example.com/', {
+      auditMode: 'quick',
+      maxAllowedPages: count,
+      selectedUrls: selected,
+      discoveredUrls: selected,
+      validateUrlImpl,
+      fetchRawHtmlImpl,
+      checkLinkStatusImpl,
+      inspectWithBrowserImpl,
+    });
+    assert.equal(qReport.auditMode, 'quick');
+    assert.equal(qReport.coverage.totalSelected, count);
+    assert.equal(qReport.coverage.analysedCount, count);
+    assert.equal(qReport.pages.length, count);
+    assert.equal(qReport.pageScores.length, count);
+    assert.equal(qReport.coverage.completeCoverage, true);
+  }
+});
+
+test('Performance & Speed module measures CWV thresholds, Desktop vs Mobile, resource bottlenecks, and never fabricates INP', async () => {
+  assert.deepEqual(normalizePerformanceSettings({ device: 'mobile', loadType: 'both', testRuns: 3, networkProfile: 'slow4g' }), {
+    device: 'mobile',
+    loadType: 'both',
+    testRuns: 3,
+    networkProfile: 'slow4g',
+  });
+  assert.equal(evaluateMetricStatus('lcpMs', 2100), 'good');
+  assert.equal(evaluateMetricStatus('lcpMs', 3200), 'needs_improvement');
+  assert.equal(evaluateMetricStatus('lcpMs', 4500), 'poor');
+  assert.equal(evaluateMetricStatus('inpMs', null), 'not_measured');
+
+  const resAnalysis = analyzePageResources('https://example.com/', {
+    ttfbMs: 950,
+    domAssets: { imagesMissingDimensions: 3 },
+    resources: [
+      { name: 'https://example.com/hero.jpg', initiatorType: 'img', transferSize: 420 * 1024, duration: 600 },
+      { name: 'https://example.com/app.js', initiatorType: 'script', transferSize: 220 * 1024, duration: 400, cacheControlObserved: true, hasLongCache: false },
+      { name: 'https://example.com/style.css', initiatorType: 'link', transferSize: 40 * 1024, duration: 300, renderBlockingStatus: 'blocking' },
+    ],
+  });
+  assert.ok(resAnalysis.bottlenecks.some((b) => b.type === 'large_image'));
+  assert.ok(resAnalysis.bottlenecks.some((b) => b.type === 'large_js_bundle'));
+  assert.ok(resAnalysis.bottlenecks.some((b) => b.type === 'render_blocking_css'));
+  assert.ok(resAnalysis.bottlenecks.some((b) => b.type === 'images_missing_dimensions'));
+  assert.ok(resAnalysis.bottlenecks.some((b) => b.type === 'slow_server_response'));
+  assert.ok(resAnalysis.bottlenecks.some((b) => b.type === 'missing_caching'));
+
+  const perfReport = buildWebsitePerformanceReport([
+    {
+      url: 'https://example.com/',
+      pageName: 'Home',
+      measured: true,
+      failed: false,
+      desktop: { loadTimeMs: 1400, lcpMs: 1800, fcpMs: 900, ttfbMs: 250, domContentLoadedMs: 800, cls: 0.04, inpMs: null },
+      mobile: { loadTimeMs: 2800, lcpMs: 3100, fcpMs: 1500, ttfbMs: 300, domContentLoadedMs: 1400, cls: 0.08, inpMs: null },
+      repeatLoad: { loadTimeMs: 650, lcpMs: 900, fcpMs: 450, ttfbMs: 120, domContentLoadedMs: 400, cls: 0.02, inpMs: null },
+      resourceAnalysis: resAnalysis,
+    },
+    {
+      url: 'https://example.com/broken/',
+      pageName: 'Broken',
+      measured: false,
+      failed: true,
+      error: 'HTTP 500 error loading page.',
+    },
+    {
+      url: 'https://example.com/static/',
+      pageName: 'Static',
+      measured: false,
+      failed: false,
+      reason: 'Headless Chrome unavailable',
+    },
+  ]);
+
+  assert.equal(perfReport.available, true);
+  assert.equal(perfReport.summary.pagesMeasured, 1);
+  assert.equal(perfReport.summary.pagesFailed, 1);
+  assert.equal(perfReport.summary.pagesNotMeasured, 1);
+  assert.equal(perfReport.summary.avgInpMs, null);
+  assert.equal(perfReport.summary.statuses.inp, 'not_measured');
+  assert.equal(perfReport.desktopVsMobile.loadTimeDiffMs, 1400);
+
+  // Full runDesignInspection integration + PDF export
+  const report = await runDesignInspection('https://example.com/', {
+    selectedUrls: ['https://example.com/'],
+    performanceSettings: { device: 'both', loadType: 'both', testRuns: 3, networkProfile: 'slow4g' },
+    validateUrlImpl: async (u) => ({ parsed: new URL(u), pinnedIp: { address: '93.184.216.34', family: 4 } }),
+    fetchRawHtmlImpl: async (u) => ({
+      finalUrl: u,
+      statusCode: 200,
+      headers: {},
+      html: '<html><head><title>Home</title></head><body><h1>Hi</h1></body></html>',
+      responseTimeMs: 10,
+      byteLength: 70,
+    }),
+    checkLinkStatusImpl: async (u) => ({ url: u, ok: true, statusCode: 200 }),
+    inspectWithBrowserImpl: async (_url, viewports) => ({
+      available: true,
+      simulated: true,
+      viewports: viewports.map((vp) => ({
+        viewport: vp,
+        metrics: { title: 'Home', bodyFont: 'Inter', bodySize: '16px', h1Size: '36px' },
+        screenshotDataUrl: null,
+      })),
+      consoleErrors: [],
+      jsExceptions: [],
+      failedRequests: [],
+      performance: {
+        desktop: { loadTimeMs: 1500, lcpMs: 1900, fcpMs: 950, ttfbMs: 220, domContentLoadedMs: 850, cls: 0.03, inpMs: null, resources: [], domAssets: { imagesMissingDimensions: 0 } },
+        mobile: { loadTimeMs: 2600, lcpMs: 2900, fcpMs: 1400, ttfbMs: 260, domContentLoadedMs: 1300, cls: 0.05, inpMs: null, resources: [], domAssets: { imagesMissingDimensions: 0 } },
+        repeatLoad: { loadTimeMs: 700, lcpMs: 1000, fcpMs: 500, ttfbMs: 110, domContentLoadedMs: 420, cls: 0.01, inpMs: null },
+      },
+    }),
+  });
+
+  assert.equal(report.performance.available, true);
+  assert.equal(report.performance.settings.testRuns, 3);
+  assert.equal(report.performance.settings.networkProfile, 'slow4g');
+  assert.equal(report.pageScores[0].performance.loadTimeMs, 1500);
+
+  const pdfBuf = await generateDesignReportPdfBuffer(report, {});
+  const parsedPdf = await new PDFParse({ data: pdfBuf }).getText();
+  assert.match(parsedPdf.text, /Performance & Speed Analysis/);
+
+  // Accuracy Audit: Grouped Render-Blocking CSS, Exact Image Dimensions, and Desktop vs Mobile Comparability
+  const groupedRes = analyzePageResources('https://example.com/about/', {
+    ttfbMs: 200,
+    domAssets: {
+      imagesMissingDimensions: 2,
+      missingDimensionImages: [
+        { src: 'https://example.com/wp-content/uploads/team.jpg', naturalWidth: 800, naturalHeight: 533, renderedWidth: 400, renderedHeight: 266 },
+        { src: 'https://example.com/wp-content/uploads/badge.png', naturalWidth: 200, naturalHeight: 200, renderedWidth: 100, renderedHeight: 100 },
+      ],
+    },
+    resources: [
+      { name: 'https://example.com/wp-content/plugins/elementor/assets/css/frontend.min.css', initiatorType: 'link', transferSize: 45 * 1024, duration: 220, renderBlockingStatus: 'blocking' },
+      { name: 'https://example.com/wp-content/plugins/elementor/assets/css/widget-nav.min.css', initiatorType: 'link', transferSize: 18 * 1024, duration: 190, renderBlockingStatus: 'blocking' },
+      { name: 'https://example.com/wp-content/plugins/elementor/assets/css/widget-icon.min.css', initiatorType: 'link', transferSize: 12 * 1024, duration: 160, renderBlockingStatus: 'blocking' },
+      { name: 'https://example.com/wp-content/themes/hello/non-blocking.css', initiatorType: 'link', transferSize: 10 * 1024, duration: 90, renderBlockingStatus: 'non-blocking' },
+    ],
+  });
+  const cssBottlenecks = groupedRes.bottlenecks.filter((b) => b.type === 'render_blocking_css');
+  assert.equal(cssBottlenecks.length, 1); // 3 Elementor CSS files grouped into 1 finding; non-blocking excluded
+  assert.equal(cssBottlenecks[0].resourceCount, 3);
+  assert.equal(cssBottlenecks[0].totalTransferKb, 75);
+  assert.equal(cssBottlenecks[0].affectedResources.length, 3);
+
+  const imgDimRec = groupedRes.recommendations.find((r) => r.category === 'images_missing_dimensions');
+  assert.match(imgDimRec.solution, /team\.jpg/);
+  assert.match(imgDimRec.codeExample, /width="800" height="533"/);
+
+  // Incompatible cache/network conditions must NOT show misleading Desktop vs Mobile diff
+  const mismatchedPerf = buildWebsitePerformanceReport([
+    {
+      url: 'https://example.com/',
+      pageName: 'Home',
+      measured: true,
+      failed: false,
+      desktop: { loadTimeMs: 1310, lcpMs: 1020, fcpMs: 600, ttfbMs: 200, domContentLoadedMs: 700, cls: 0.02, inpMs: null, measurementMeta: { cacheState: 'cold_uncached', networkProfile: 'normal' } },
+      mobile: { loadTimeMs: 610, lcpMs: 556, fcpMs: 320, ttfbMs: 110, domContentLoadedMs: 400, cls: 0.01, inpMs: null, measurementMeta: { cacheState: 'repeat_cached', networkProfile: 'normal' } },
+    },
+  ]);
+  assert.equal(mismatchedPerf.desktopVsMobile.comparable, false);
+  assert.equal(mismatchedPerf.desktopVsMobile.loadTimeDiffMs, null);
+  assert.match(mismatchedPerf.desktopVsMobile.comparabilityNote, /Not directly comparable/i);
+});
+
+test('Audit accuracy refinement: valid CSS snippets, desktop nav match, unverified gradient contrast, and domain count reconciliation', async () => {
+  assert.equal(isValidCssDeclarationBlock('display: flex; flex-wrap: wrap; (or collapsible mobile drawer)'), false);
+  assert.equal(isValidCssDeclarationBlock('Consolidate onto primary tokens'), false);
+  assert.equal(isValidCssDeclarationBlock('max-width: 100%; box-sizing: border-box; flex-wrap: wrap;'), true);
+
+  // Empty resource URLs ignored; unknown size stored as null instead of 0
+  const resWithUnknownSize = analyzePageResources('https://example.com/', {
+    ttfbMs: 120,
+    resources: [
+      { name: '', initiatorType: 'link', transferSize: 0, duration: 0, renderBlockingStatus: 'blocking' },
+      { name: 'https://cdn.example.net/ext.css', initiatorType: 'link', transferSize: 0, duration: 0, renderBlockingStatus: 'blocking' },
+    ],
+  });
+  const extCss = resWithUnknownSize.bottlenecks.find((b) => b.type === 'render_blocking_css');
+  assert.equal(extCss.affectedResources.length, 1);
+  assert.equal(extCss.affectedResources[0].url, 'https://cdn.example.net/ext.css');
+  assert.equal(extCss.affectedResources[0].transferKb, null);
+
+  // Desktop nav overflow & unresolvable 1:1 gradient contrast
+  const report = await runDesignInspection('https://example.com/', {
+    selectedUrls: ['https://example.com/'],
+    validateUrlImpl: async (u) => ({ parsed: new URL(u), pinnedIp: { address: '93.184.216.34', family: 4 } }),
+    fetchRawHtmlImpl: async (u) => ({
+      finalUrl: u,
+      statusCode: 200,
+      headers: {},
+      html: '<html><head><title>Home</title></head><body><h1>Hi</h1></body></html>',
+      responseTimeMs: 10,
+      byteLength: 70,
+    }),
+    checkLinkStatusImpl: async (u) => ({ url: u, ok: true, statusCode: 200 }),
+    inspectWithBrowserImpl: async (_url, viewports) => ({
+      available: true,
+      simulated: true,
+      viewports: viewports.map((vp) => ({
+        viewport: vp,
+        metrics: {
+          title: 'Home',
+          bodyFont: 'Inter',
+          bodySize: '16px',
+          h1Size: '36px',
+          interactiveControls: { navOverflows: vp.id === 'desktop', unlabelledButtons: [] },
+          contrastIssues:
+            vp.id === 'desktop'
+              ? [{ selector: '.hero-title', ratio: 1, minRequired: 4.5, color: 'rgb(255, 255, 255)', backgroundColor: 'rgb(255, 255, 255)', hasBgImage: true, bgResolved: false }]
+              : [],
+        },
+        screenshotDataUrl: null,
+      })),
+      consoleErrors: [],
+      jsExceptions: [],
+      failedRequests: [],
+    }),
+  });
+
+  const navIssue = report.issues.find((i) => i.causeKey === 'nav_overflow_desktop');
+  assert.ok(navIssue);
+  assert.doesNotMatch(navIssue.cssSnippet, /\(or collapsible mobile drawer\)/i);
+  assert.doesNotMatch(navIssue.cssSnippet, /@media \(max-width: 767px\)/);
+
+  const contrastIssue = report.issues.find((i) => /contrast/i.test(i.title));
+  assert.ok(contrastIssue);
+  assert.equal(contrastIssue.verificationStatus, 'unverified');
+  assert.equal(contrastIssue.cssSnippet, null);
+
+  assert.equal(report.counts.reconciledDomains, true);
+  assert.equal(
+    report.counts.byDomain.design +
+      report.counts.byDomain.accessibility +
+      report.counts.byDomain.responsive +
+      report.counts.byDomain.technical,
+    report.counts.total
+  );
+  assert.match(report.pageScores[0].scoreFormula, /Per-Page Issue-Impact Score/);
+});
+
+test('Performance data integrity: Grandtour vs Astra, third-party cache suppression, partial measurement status, and independent FCP/LCP', () => {
+  const analysis = analyzePageResources('https://ocean6holidays.com/', {
+    ttfbMs: 220,
+    resources: [
+      {
+        name: 'https://ocean6holidays.com/wp-content/themes/grandtour/style.css',
+        initiatorType: 'link',
+        transferSize: 42 * 1024,
+        duration: 180,
+        renderBlockingStatus: 'blocking',
+        cacheControlObserved: true,
+        hasLongCache: false,
+      },
+      {
+        name: 'https://www.google.com/recaptcha/api.js',
+        initiatorType: 'script',
+        transferSize: 0,
+        duration: 120,
+        cacheControlObserved: true,
+        cacheControl: 'private, max-age=300',
+        hasLongCache: false,
+      },
+    ],
+  });
+
+  const themeRec = analysis.recommendations.find((r) => r.rootCauseKey === 'WordPress Theme Stylesheets');
+  assert.ok(themeRec);
+  assert.match(themeRec.solution, /Grandtour WordPress theme/i);
+  assert.doesNotMatch(themeRec.solution, /Astra/i);
+
+  // Third-party reCAPTCHA MUST NOT get immutable server Cache-Control recommendation
+  const firstPartyCache = analysis.bottlenecks.filter((b) => b.type === 'missing_caching');
+  assert.equal(firstPartyCache.length, 1);
+  assert.equal(firstPartyCache[0].resourceUrl, 'https://ocean6holidays.com/wp-content/themes/grandtour/style.css');
+
+  const thirdPartyCache = analysis.bottlenecks.filter((b) => b.type === 'third_party_caching');
+  assert.equal(thirdPartyCache.length, 1);
+  assert.equal(thirdPartyCache[0].resourceUrl, 'https://www.google.com/recaptcha/api.js');
+  assert.doesNotMatch(thirdPartyCache[0].recommendation, /Cache-Control: public, max-age=31536000, immutable/);
+
+  // Partial measurement status when loadTimeMs is null while FCP/LCP are independent
+  const partialReport = buildWebsitePerformanceReport([
+    {
+      url: 'https://ocean6holidays.com/',
+      pageName: 'Home',
+      measured: true,
+      failed: false,
+      desktop: { loadTimeMs: null, lcpMs: 3200, fcpMs: 1450, ttfbMs: 220, domContentLoadedMs: 1800, cls: 0.04, inpMs: null },
+      mobile: null,
+      resourceAnalysis: analysis,
+    },
+  ]);
+
+  assert.equal(partialReport.summary.pagesMeasured, 0);
+  assert.equal(partialReport.summary.pagesPartial, 1);
+  assert.equal(partialReport.pages[0].measurementStatus, 'partial');
+  assert.equal(partialReport.summary.avgFcpMs, 1450);
+  assert.equal(partialReport.summary.avgLcpMs, 3200);
+
+  // Reproduce exact Ocean6 float sum (2.4 + 2.8 => 5.2 KB, not 5.199999999999999 KB)
+  // and partial aggregation where Mobile LCP/FCP are present while Desktop LCP/FCP are null
+  const floatAnalysis = analyzePageResources('https://ocean6holidays.com/', {
+    ttfbMs: 67,
+    resources: [
+      { name: 'https://ocean6holidays.com/wp-content/uploads/font-awesome/v6.7.2/css/svg-with-js.css', initiatorType: 'link', transferSize: 2458, duration: 124, renderBlockingStatus: 'blocking' },
+      { name: 'https://ocean6holidays.com/wp-includes/js/mediaelement/mediaelementplayer-legacy.min.css', initiatorType: 'link', transferSize: 2867, duration: 182, renderBlockingStatus: 'blocking' },
+    ],
+  });
+  const appCssGroup = floatAnalysis.bottlenecks.find((b) => b.type === 'render_blocking_css');
+  assert.equal(appCssGroup.totalTransferKb, 5.2);
+  assert.doesNotMatch(appCssGroup.measured, /5\.199999/);
+
+  const mobileOnlyLcpReport = buildWebsitePerformanceReport([
+    {
+      url: 'https://ocean6holidays.com/',
+      pageName: 'Home',
+      measured: true,
+      failed: false,
+      desktop: { loadTimeMs: null, lcpMs: null, fcpMs: null, ttfbMs: 67, domContentLoadedMs: null, cls: 0, inpMs: null },
+      mobile: { loadTimeMs: null, lcpMs: 3260, fcpMs: 3120, ttfbMs: 64, domContentLoadedMs: null, cls: 0, inpMs: null },
+      resourceAnalysis: floatAnalysis,
+    },
+  ]);
+  assert.equal(mobileOnlyLcpReport.pages[0].measurementStatus, 'partial');
+  assert.equal(mobileOnlyLcpReport.desktopSummary.lcpMs, null);
+  assert.equal(mobileOnlyLcpReport.mobileSummary.lcpMs, 3260);
+  assert.equal(mobileOnlyLcpReport.summary.avgLcpMs, 3260);
+  assert.equal(mobileOnlyLcpReport.summary.avgFcpMs, 3120);
+  assert.deepEqual(mobileOnlyLcpReport.summary.sampleCounts.lcpMs, { count: 1, sources: ['Mobile'] });
+  assert.deepEqual(mobileOnlyLcpReport.summary.sampleCounts.fcpMs, { count: 1, sources: ['Mobile'] });
+});
+
+test('Overall score includes Technical Health weight, JS errors map to Technical Health, and third-party JS is classified separately', async () => {
+  // 1. Third-party reCAPTCHA (359 KB) vs first-party JS + total JS reconciliation (848 KB)
+  const jsAnalysis = analyzePageResources('https://ocean6holidays.com/', {
+    ttfbMs: 80,
+    resources: [
+      {
+        name: 'https://www.gstatic.com/recaptcha/releases/HzvUlBBhftrPtgXS-eyBM8Au/recaptcha__en.js',
+        initiatorType: 'script',
+        transferSize: 359 * 1024,
+        duration: 210,
+      },
+      {
+        name: 'https://ocean6holidays.com/wp-content/themes/grandtour/js/custom.js',
+        initiatorType: 'script',
+        transferSize: 240 * 1024,
+        duration: 140,
+      },
+      {
+        name: 'https://ocean6holidays.com/wp-includes/js/jquery/jquery.min.js',
+        initiatorType: 'script',
+        transferSize: 249 * 1024,
+        duration: 110,
+      },
+    ],
+  });
+
+  const tpJs = jsAnalysis.bottlenecks.find((b) => b.type === 'large_third_party_js');
+  assert.ok(tpJs);
+  assert.doesNotMatch(tpJs.recommendation, /route\/feature chunks|code splitting/i);
+  assert.match(tpJs.recommendation, /external third-party script/i);
+
+  const fpJs = jsAnalysis.bottlenecks.find((b) => b.type === 'large_js_bundle');
+  assert.ok(fpJs);
+  assert.match(fpJs.recommendation, /route\/feature chunks/i);
+
+  const totalJs = jsAnalysis.bottlenecks.find((b) => b.type === 'excessive_javascript');
+  assert.ok(totalJs);
+  assert.match(totalJs.measured, /848 KB total JS/);
+  assert.match(totalJs.measured, /489 KB first-party \+ 359 KB third-party/);
+  assert.match(totalJs.measured, /largest single script: 359 KB/);
+
+  // 2. JS TypeError maps to Technical Health (never Visual Design Quality +5 points) & affects Overall Score
+  const report = await runDesignInspection('https://ocean6holidays.com/', {
+    selectedUrls: ['https://ocean6holidays.com/'],
+    validateUrlImpl: async (u) => ({ parsed: new URL(u), pinnedIp: { address: '93.184.216.34', family: 4 } }),
+    fetchRawHtmlImpl: async (u) => ({
+      finalUrl: u,
+      statusCode: 200,
+      headers: {},
+      html: '<html><head><title>Home</title></head><body><h1>Hi</h1></body></html>',
+      responseTimeMs: 10,
+      byteLength: 70,
+    }),
+    checkLinkStatusImpl: async (u) => ({ url: u, ok: true, statusCode: 200 }),
+    inspectWithBrowserImpl: async (_url, viewports) => ({
+      available: true,
+      simulated: true,
+      viewports: viewports.map((vp) => ({
+        viewport: vp,
+        metrics: { title: 'Home', bodyFont: 'Inter', bodySize: '16px', h1Size: '36px' },
+        screenshotDataUrl: null,
+      })),
+      consoleErrors: [],
+      jsExceptions: [
+        {
+          message: "TypeError: Cannot read properties of null (reading 'value')",
+          lineNumber: 42,
+          url: 'https://ocean6holidays.com/wp-content/themes/grandtour/js/custom.js',
+          functionName: 'calculateSum',
+        },
+      ],
+      failedRequests: [
+        { url: 'https://ocean6holidays.com/missing.jpg', status: 404, resourceType: 'Image' },
+        { url: 'https://ocean6holidays.com/broken.js', status: 500, resourceType: 'Script' },
+      ],
+    }),
+  });
+
+  const jsIssue = report.issues.find((i) => /Uncaught JavaScript/i.test(i.title));
+  assert.ok(jsIssue);
+  assert.equal(jsIssue.issueDomain, 'technical');
+  assert.match(jsIssue.expectedScoreImpact, /Technical Health/);
+  assert.doesNotMatch(jsIssue.expectedScoreImpact, /Visual Design Quality|\+5 points/);
+  assert.match(jsIssue.observedBehavior, /calculateSum\(\)/);
+
+  // Technical Health dropped due to critical JS error + failed requests -> Overall Score must reflect it (< 98)
+  assert.equal(report.scores.summary.technicalHealth < 80, true);
+  assert.equal(report.scores.overall < 98, true);
+  assert.match(report.scores.methodology.formula, /20% Technical Health/);
+});
+
+test('Page-wise Speed Optimization Action Plan detects WordPress/Elementor, conditional scripts, LCP preload, duplicates, and non-overlapping impact', () => {
+  const wpAnalysis = analyzePageResources('https://example.com/services/', {
+    lcpMs: 3600,
+    ttfbMs: 1100,
+    resources: [
+      {
+        name: 'https://example.com/wp-content/plugins/elementor/assets/css/frontend.min.css',
+        initiatorType: 'link',
+        transferSize: 95 * 1024,
+        duration: 210,
+        renderBlockingStatus: 'blocking',
+      },
+      {
+        name: 'https://example.com/wp-content/themes/astra/assets/css/minified/main.min.css',
+        initiatorType: 'link',
+        transferSize: 45 * 1024,
+        duration: 140,
+        renderBlockingStatus: 'blocking',
+      },
+      {
+        name: 'https://www.gstatic.com/recaptcha/releases/abc/recaptcha__en.js',
+        initiatorType: 'script',
+        transferSize: 320 * 1024,
+        duration: 180,
+      },
+      {
+        name: 'https://example.com/wp-content/uploads/hero.jpg',
+        initiatorType: 'img',
+        transferSize: 620 * 1024,
+        duration: 380,
+      },
+      {
+        name: 'https://example.com/wp-content/uploads/icon.png?v=1',
+        initiatorType: 'img',
+        transferSize: 12 * 1024,
+        duration: 40,
+      },
+      {
+        name: 'https://example.com/wp-content/uploads/icon.png?v=2',
+        initiatorType: 'img',
+        transferSize: 12 * 1024,
+        duration: 40,
+      },
+    ],
+    domAssets: {
+      hasForm: false,
+      detectedStack: ['wordpress', 'elementor', 'astra'],
+      lcpImage: {
+        url: 'https://example.com/wp-content/uploads/hero.jpg',
+        tag: 'img',
+        loading: 'lazy',
+        fetchPriority: null,
+        isPreloaded: false,
+      },
+      belowFoldUnlazyImages: [
+        { src: 'https://example.com/wp-content/uploads/b1.jpg' },
+        { src: 'https://example.com/wp-content/uploads/b2.jpg' },
+        { src: 'https://example.com/wp-content/uploads/b3.jpg' },
+      ],
+      imagesMissingDimensions: 1,
+      missingDimensionImages: [{ src: 'https://example.com/wp-content/uploads/hero.jpg', naturalWidth: 1600, naturalHeight: 900 }],
+    },
+  });
+
+  assert.deepEqual(wpAnalysis.detectedStack.sort(), ['astra', 'elementor', 'wordpress']);
+  assert.equal(wpAnalysis.cssTransferKb, 140);
+  assert.equal(wpAnalysis.duplicateResources.length, 1);
+  assert.equal(wpAnalysis.largestImages[0].url, 'https://example.com/wp-content/uploads/hero.jpg');
+  assert.ok(wpAnalysis.bottlenecks.some((b) => b.type === 'conditional_plugin_script'));
+  assert.ok(wpAnalysis.bottlenecks.some((b) => b.type === 'lcp_image_lazy_loaded'));
+  assert.ok(wpAnalysis.bottlenecks.some((b) => b.type === 'below_fold_lazy_load'));
+  assert.ok(wpAnalysis.bottlenecks.some((b) => b.type === 'duplicate_resource'));
+
+  const elementorCss = wpAnalysis.recommendations.find((r) => r.rootCauseKey === 'Elementor Stylesheets');
+  assert.ok(elementorCss?.platformInstructions);
+  assert.match(elementorCss.platformInstructions, /Elementor/i);
+  assert.equal(elementorCss.estimatedImpact?.isEstimate, true);
+
+  // Non-overlapping impact estimation must not sum overlapping lcp_image items
+  const impact = computeNonOverlappingImpactEstimate(wpAnalysis.recommendations, { loadTimeMs: 4200, lcpMs: 3600 });
+  assert.equal(impact.isEstimate, true);
+  assert.ok(impact.estimatedSavings.loadTimeRangeMs[1] <= Math.round(4200 * 0.55));
+  assert.ok(impact.expectedOptimizedRange.loadTimeMs[0] < 4200);
+
+  const report = buildWebsitePerformanceReport([
+    {
+      url: 'https://example.com/services/',
+      pageName: 'Services',
+      measured: true,
+      failed: false,
+      desktop: { loadTimeMs: 4200, lcpMs: 3600, fcpMs: 2100, ttfbMs: 1100, domContentLoadedMs: 1800, cls: 0.21, inpMs: null },
+      mobile: null,
+      repeatLoad: null,
+      resourceAnalysis: wpAnalysis,
+    },
+  ]);
+
+  assert.ok(report.actionPlan);
+  assert.ok(report.pages[0].actionPlan);
+  assert.ok(report.actionPlan.totalActions >= 5);
+});
+
+test('comparePerformanceReports accurately tracks improved vs worsened metrics, CLS verification, and payload deltas', () => {
+  const before = buildWebsitePerformanceReport([
+    {
+      url: 'https://example.com/',
+      pageName: 'Home',
+      measured: true,
+      desktop: { loadTimeMs: 4900, lcpMs: 4200, fcpMs: 3100, ttfbMs: 1200, domContentLoadedMs: 2500, cls: 0.45 },
+      resourceAnalysis: { totalTransferKb: 1800, jsTransferKb: 850, cssTransferKb: 220, resourceCount: 68, recommendations: [] },
+    },
+  ]);
+  const after = buildWebsitePerformanceReport([
+    {
+      url: 'https://example.com/',
+      pageName: 'Home',
+      measured: true,
+      desktop: { loadTimeMs: 2400, lcpMs: 2100, fcpMs: 1300, ttfbMs: 1400, domContentLoadedMs: 1200, cls: 0.04 },
+      resourceAnalysis: { totalTransferKb: 920, jsTransferKb: 410, cssTransferKb: 110, resourceCount: 42, recommendations: [] },
+    },
+  ]);
+
+  const cmp = comparePerformanceReports(before, after);
+  assert.equal(cmp.comparable, true);
+  assert.equal(cmp.clsVerification.status, 'improved');
+  assert.equal(cmp.clsVerification.delta, -0.41);
+  assert.ok(cmp.improvedMetrics.includes('avgLoadTimeMs'));
+  assert.ok(cmp.improvedMetrics.includes('avgLcpMs'));
+  assert.ok(cmp.worsenedMetrics.includes('avgTtfbMs'));
+  assert.equal(cmp.pageComparisons.length, 1);
+  assert.equal(cmp.pageComparisons[0].totalTransferKb.delta, -880);
 });

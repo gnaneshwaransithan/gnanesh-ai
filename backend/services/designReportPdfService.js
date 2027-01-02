@@ -318,13 +318,56 @@ export async function generateDesignReportPdfBuffer(report, aiFixes = {}) {
     y -= 6;
   }
 
+  if (report.coverage || report.reconciliation) {
+    const cov = report.coverage || {};
+    const rec = report.reconciliation || {};
+    drawSectionHeading('Page Pipeline Reconciliation', C.indigo);
+    drawWrappedText(
+      `Discovered: ${rec.discoveredCount ?? cov.totalDiscovered ?? 0}  |  Selected: ${rec.acceptedSelectedCount ?? cov.totalSelected ?? 0}  |  Analysed: ${rec.analysedCount ?? cov.analysedCount ?? 0}  |  Failed: ${rec.failedCount ?? cov.failedCount ?? 0}  |  Pending: ${rec.pendingCount ?? cov.pendingSelectedCount ?? 0}  |  Excluded: ${cov.excludedCount ?? 0}`,
+      { font: fontBold, size: 8.8 }
+    );
+    y -= 6;
+  }
+
+  if (report.performance) {
+    const perf = report.performance;
+    const ps = perf.summary || {};
+    const fmt = (v, unit = 'ms') => (typeof v === 'number' ? `${v}${unit}` : 'Not Measured');
+    drawSectionHeading('Performance & Speed Analysis (Lab Simulated)', C.purple);
+    if (!perf.available) {
+      drawWrappedText('Performance metrics were not measured (browser rendering unavailable or historical audit).', { size: 8.8, color: C.muted });
+    } else {
+      drawWrappedText(
+        `Pages Measured: ${ps.pagesMeasured ?? 0}  |  Avg Load: ${fmt(ps.avgLoadTimeMs)}  |  Avg LCP: ${fmt(ps.avgLcpMs)}  |  Avg FCP: ${fmt(ps.avgFcpMs)}  |  Avg TTFB: ${fmt(ps.avgTtfbMs)}  |  Avg CLS: ${fmt(ps.avgCls, '')}  |  Avg INP: ${fmt(ps.avgInpMs)}`,
+        { font: fontBold, size: 8.6 }
+      );
+      if (perf.desktopSummary && perf.mobileSummary) {
+        drawWrappedText(
+          `Desktop vs Mobile — Desktop Load: ${fmt(perf.desktopSummary.loadTimeMs)} (LCP ${fmt(perf.desktopSummary.lcpMs)}) | Mobile Load: ${fmt(perf.mobileSummary.loadTimeMs)} (LCP ${fmt(perf.mobileSummary.lcpMs)})`,
+          { size: 8.5 }
+        );
+      }
+      if (Array.isArray(perf.bottlenecks) && perf.bottlenecks.length > 0) {
+        drawWrappedText(`Top Resource Bottlenecks (${perf.bottlenecks.length}):`, { font: fontBold, size: 8.6 });
+        for (const b of perf.bottlenecks.slice(0, 8)) {
+          drawWrappedText(`• [${String(b.priority || 'medium').toUpperCase()}] ${b.title} (${b.measured}) — ${b.resourceUrl}`, { size: 8.3 });
+        }
+      }
+    }
+    y -= 6;
+  }
+
   if (Array.isArray(report.pageScores) && report.pageScores.length > 0) {
     drawSectionHeading(`Page-Wise Design Scores (${report.pageScores.length} Pages)`, C.purple);
-    for (const ps of report.pageScores.slice(0, 20)) {
+    const maxPageScores = 500;
+    for (const ps of report.pageScores.slice(0, maxPageScores)) {
       drawWrappedText(
         `• ${ps.pageName || ps.url}${ps.isHomeReference ? ' [Primary Reference]' : ''} — ${ps.score}/100 (${ps.grade}) | Issues: ${ps.issueCount} (Critical: ${ps.criticalCount}, High: ${ps.highCount}) | Sections: ${ps.sectionsCount}`,
         { size: 8.8 }
       );
+    }
+    if (report.pageScores.length > maxPageScores) {
+      drawWrappedText(`(Showing ${maxPageScores} of ${report.pageScores.length} analysed pages in PDF summary.)`, { size: 8.4, color: C.muted });
     }
     y -= 6;
   }
@@ -335,7 +378,8 @@ export async function generateDesignReportPdfBuffer(report, aiFixes = {}) {
       `Primary Brand Reference: ${report.crossPageComparison.referencePageName || report.crossPageComparison.referencePageUrl}  |  Cross-Page Consistency Score: ${report.crossPageComparison.crossPageScore ?? 'N/A'}/100`,
       { font: fontBold, size: 9 }
     );
-    for (const comp of report.crossPageComparison.comparisons.slice(0, 15)) {
+    const maxComps = 500;
+    for (const comp of report.crossPageComparison.comparisons.slice(0, maxComps)) {
       const diffText = comp.isHomeReference
         ? 'Primary Brand Reference'
         : comp.differences?.length
@@ -343,6 +387,17 @@ export async function generateDesignReportPdfBuffer(report, aiFixes = {}) {
           : 'Aligned with Home Page design system';
       drawWrappedText(`• ${comp.pageName} (${comp.similarityScore}/100): ${diffText}`, { size: 8.6 });
     }
+    if (report.crossPageComparison.comparisons.length > maxComps) {
+      drawWrappedText(`(Showing ${maxComps} of ${report.crossPageComparison.comparisons.length} page comparisons.)`, { size: 8.4, color: C.muted });
+    }
+    y -= 6;
+  }
+
+  if (report.techStack?.primaryCms) {
+    drawSectionHeading('Detected Technology & CMS Implementation Guide', C.indigo);
+    const fw = report.techStack.frameworks?.length ? ` (${report.techStack.frameworks.join(', ')})` : '';
+    drawWrappedText(`Stack: ${report.techStack.primaryCms}${fw}`, { font: fontBold, size: 9 });
+    drawWrappedText(report.techStack.implementationGuide || '', { size: 8.8 });
     y -= 6;
   }
 
@@ -369,11 +424,14 @@ export async function generateDesignReportPdfBuffer(report, aiFixes = {}) {
   const vpText = (report.viewports || []).map((v) => `${v.label} (${v.width}×${v.height})`).join(', ');
   if (vpText) drawWrappedText(`Viewports: ${vpText}`);
   y -= 4;
-  for (const p of (report.pages || []).slice(0, 15)) {
+  for (const p of (report.pages || []).slice(0, 500)) {
     drawWrappedText(
       `• ${p.url} — Mode: ${p.mode}, Viewports checked: ${p.viewportsChecked ?? 0}, Console errors: ${p.consoleErrorsCount ?? 0}, JS exceptions: ${p.jsExceptionsCount ?? 0}`,
       { size: 8.8 }
     );
+  }
+  if ((report.pages || []).length > 500) {
+    drawWrappedText(`(Showing 500 of ${report.pages.length} inspected pages.)`, { size: 8.4, color: C.muted });
   }
   if (report.inferredBaseline?.primaryFonts?.length) {
     y -= 6;
@@ -394,7 +452,7 @@ export async function generateDesignReportPdfBuffer(report, aiFixes = {}) {
   if (issues.length > 0) {
     newPage(true);
     drawSectionHeading(`Detailed Grouped Issues (${issues.length})`, C.indigo);
-    for (const issue of issues.slice(0, 40)) {
+    for (const issue of issues.slice(0, 120)) {
       ensureSpace(95);
       const sev = sevStyle(issue.severity);
       const pillW = drawPill(page, sev.label, MARGIN_X, y - 15, fontBold, 7.5, sev.fg, sev.bg);
@@ -421,13 +479,23 @@ export async function generateDesignReportPdfBuffer(report, aiFixes = {}) {
         drawWrappedText(`Expected: ${issue.expectedBehavior}`, { size: 8.8 });
       }
       drawWrappedText(`Observed: ${issue.observedBehavior}`, { size: 8.8 });
+      if (issue.colorFix?.recommendedFgHex) {
+        drawWrappedText(
+          `Colour Fix: ${issue.colorFix.currentFgHex} -> ${issue.colorFix.recommendedFgHex} on ${issue.colorFix.currentBgHex} (${issue.colorFix.currentRatio}:1 -> ${issue.colorFix.newRatio}:1 WCAG AA)`,
+          { font: fontBold, size: 8.5, color: C.purple }
+        );
+      }
       drawWrappedText(`Explanation: ${issue.explanation}`, { size: 8.8 });
       drawWrappedText(`Recommended Fix: ${issue.recommendation}`, { font: fontBold, size: 8.8, color: C.navy });
+      if (issue.expectedScoreImpact) {
+        drawWrappedText(`Expected Improvement: ${issue.expectedScoreImpact}`, { size: 8.4, color: C.pass });
+      }
 
       const aiFix = aiFixes?.[issue.id];
-      if (aiFix?.recommendedCode || aiFix?.afterCode) {
-        drawWrappedText('Suggested Code Example:', { font: fontBold, size: 8.5, color: C.purple });
-        drawWrappedText(aiFix.recommendedCode || aiFix.afterCode, { font: fontMono, size: 8, color: C.ink });
+      const codeBlock = aiFix?.recommendedCode || aiFix?.afterCode || issue.cssSnippet;
+      if (codeBlock) {
+        drawWrappedText('Suggested Scoped CSS Fix (Proposed):', { font: fontBold, size: 8.5, color: C.purple });
+        drawWrappedText(codeBlock, { font: fontMono, size: 8, color: C.ink });
       }
 
       y -= 6;

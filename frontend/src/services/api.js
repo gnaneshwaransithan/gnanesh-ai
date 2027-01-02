@@ -397,7 +397,7 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
         signal,
-        timeoutMs: 45000,
+        timeoutMs: 90000,
       }),
     startJob: (payload, signal) =>
       request('/design-inspector/jobs', {
@@ -410,6 +410,21 @@ export const api = {
       request(`/design-inspector/jobs/${encodeURIComponent(jobId)}`, { signal }),
     cancelJob: (jobId) =>
       request(`/design-inspector/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }),
+    listHistory: ({ search = '', limit = 30, offset = 0 } = {}, signal) => {
+      const qs = new URLSearchParams();
+      if (search) qs.set('search', search);
+      if (limit) qs.set('limit', String(limit));
+      if (offset) qs.set('offset', String(offset));
+      return request(`/design-inspector/history?${qs.toString()}`, { signal });
+    },
+    getHistoryItem: (id, signal) =>
+      request(`/design-inspector/history/${encodeURIComponent(id)}`, { signal }),
+    deleteHistoryItem: (id) =>
+      request(`/design-inspector/history/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    resumeJob: (id) =>
+      request(`/design-inspector/history/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
+    retryFailed: (id) =>
+      request(`/design-inspector/history/${encodeURIComponent(id)}/retry-failed`, { method: 'POST' }),
     getAiFix: (issue, signal) =>
       request('/design-inspector/ai-fix', {
         method: 'POST',
@@ -417,6 +432,14 @@ export const api = {
         body: JSON.stringify({ issue }),
         signal,
         timeoutMs: 45000,
+      }),
+    captureScreenshot: (payload, signal) =>
+      request('/design-inspector/screenshot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+        timeoutMs: 35000,
       }),
     downloadReportPdf: async (report, aiFixes = {}, _csrfRetried = false) => {
       const token = await ensureCsrfToken();

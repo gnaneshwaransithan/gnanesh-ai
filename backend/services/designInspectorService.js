@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import * as cheerio from 'cheerio';
-import { inspectPageWithBrowser } from './browserRenderService.js';
+import { inspectPageWithBrowser, isBrowserRenderEnabled, resolveMaxConcurrentBrowsers } from './browserRenderService.js';
+import {
+  analyzePageResources,
+  buildWebsitePerformanceReport,
+  normalizePerformanceSettings,
+} from './performanceService.js';
 import {
   checkLinkStatusSecure,
   fetchRawHtmlSecure,
@@ -20,6 +25,25 @@ export const DESIGN_VIEWPORTS = Object.freeze([
   { id: 'mobile', label: 'Mobile', width: 390, height: 844, mobile: true },
   { id: 'small_mobile', label: 'Small Mobile', width: 360, height: 800, mobile: true },
 ]);
+
+export function normalizeInspectorPageUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    u.hash = '';
+    if ((u.protocol === 'http:' && u.port === '80') || (u.protocol === 'https:' && u.port === '443')) {
+      u.port = '';
+    }
+    u.hostname = u.hostname.toLowerCase();
+    if (u.pathname.length > 1) {
+      u.pathname = u.pathname.replace(/\/+$/, '') || '/';
+    }
+    return u.toString();
+  } catch {
+    return s.replace(/#.*$/, '').replace(/\/+$/, '') || s;
+  }
+}
 
 const SENSITIVE_PATH_PATTERNS = [
   /^\/(login|signin|sign-in|signup|sign-up|register|logout|auth|oauth|sso)(?:\/|$)/i,
@@ -47,6 +71,8 @@ function cleanText(val = '') {
 function extractInternalLinksFromHtml(html, pageUrl, origin) {
   const $ = cheerio.load(html || '');
   const title = cleanText($('head title').first().text()) || null;
+  const canonicalRaw = cleanText($('link[rel="canonical"]').attr('href'));
+  const canonicalUrl = canonicalRaw ? normalizeCrawlUrl(canonicalRaw, origin) : null;
   const links = [];
   const seen = new Set();
   $('a[href]').each((_, el) => {
@@ -66,17 +92,111 @@ function extractInternalLinksFromHtml(html, pageUrl, origin) {
       links.push(norm);
     }
   });
-  return { title, links };
+  return { title, canonicalUrl, links };
+}
+
+function extractSitemapLocs(xml = '') {
+  const locs = [];
+  const regex = /<loc>\s*([^<\s]+)\s*<\/loc>/gi;
+  let m;
+  while ((m = regex.exec(xml)) !== null) {
+    locs.push(m[1].trim());
+  }
+  return locs;
+}
+
+async function extractRobotsSitemapHints(origin, signal, fetchHtmlImpl) {
+  try {
+    const res = await fetchHtmlImpl(`${origin}/robots.txt`, signal, { maxBytes: 256 * 1024 });
+    const lines = String(res.html || '').split(/\r?\n/);
+    const hints = [];
+    for (const line of lines) {
+      const m = line.match(/^\s*Sitemap:\s*(\S+)/i);
+      if (m?.[1]) hints.push(m[1].trim());
+    }
+    return hints.slice(0, 10);
+  } catch {
+    return [];
+  }
+}
+
+async function discoverAllSitemaps(origin, robotsHints = [], signal, fetchHtmlImpl, maxUrls = 1000) {
+  const candidateSitemaps = [
+    ...robotsHints,
+    `${origin}/sitemap.xml`,
+    `${origin}/sitemap_index.xml`,
+  ];
+  const seenSitemaps = new Set();
+  const discovered = [];
+  const seenUrls = new Set();
+  let sitemapFound = false;
+  let sitemapStatus = 'None';
+
+  const queue = [];
+  for (const sm of candidateSitemaps) {
+    try {
+      const u = new URL(sm, origin);
+      if (u.origin === origin && !seenSitemaps.has(u.href)) {
+        seenSitemaps.add(u.href);
+        queue.push(u.href);
+      }
+    } catch {
+      // ignore invalid sitemap url
+    }
+  }
+
+  let fetchedSitemaps = 0;
+  while (queue.length > 0 && fetchedSitemaps < 100 && discovered.length < maxUrls) {
+    if (signal?.aborted) break;
+    const smUrl = queue.shift();
+    fetchedSitemaps += 1;
+    try {
+      const res = await fetchHtmlImpl(smUrl, signal, { allowXml: true, maxBytes: 2 * 1024 * 1024 });
+      const xml = res.html || '';
+      if (!xml.includes('<loc')) continue;
+      sitemapFound = true;
+      sitemapStatus = xml.includes('<sitemapindex') ? 'Found (Sitemap Index)' : 'Found';
+      const locs = extractSitemapLocs(xml);
+      if (xml.includes('<sitemapindex')) {
+        for (const child of locs) {
+          try {
+            const cu = new URL(child, origin);
+            if (cu.origin === origin && !seenSitemaps.has(cu.href)) {
+              seenSitemaps.add(cu.href);
+              queue.push(cu.href);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        for (const loc of locs) {
+          if (!seenUrls.has(loc)) {
+            seenUrls.add(loc);
+            discovered.push(loc);
+            if (discovered.length >= maxUrls) break;
+          }
+        }
+      }
+    } catch (err) {
+      const msg = String(err?.message || '');
+      if (!sitemapFound && (msg.includes('403') || msg.includes('429'))) {
+        sitemapStatus = `Blocked (${msg})`;
+      }
+    }
+  }
+
+  return { sitemapFound, sitemapStatus, urls: discovered };
 }
 
 /**
- * Discover public same-origin pages using sitemap.xml and internal links while respecting robots.txt
- * and excluding private/authenticated paths.
+ * Discover all eligible public same-origin pages using robots.txt sitemap hints,
+ * sitemap.xml / sitemap_index.xml, and internal links while excluding private/authenticated paths.
  */
 export async function discoverDesignInspectorPages(rawUrl, options = {}, signal) {
-  const maxPages = Math.max(1, Math.min(30, Number(options.maxPages) || 15));
-  const maxDepth = Math.max(0, Math.min(3, Number(options.maxDepth) ?? 2));
-  const deadlineMs = Number(options.deadlineMs) > 0 ? Math.min(60000, Number(options.deadlineMs)) : 30000;
+  const maxPages = Math.max(1, Math.min(1000, Number(options.maxPages) || 500));
+  const maxDepth = Math.max(0, Math.min(5, Number(options.maxDepth) ?? 4));
+  const deadlineMs = Number(options.deadlineMs) > 0 ? Math.min(180000, Number(options.deadlineMs)) : 120000;
   const deadlineAt = Date.now() + deadlineMs;
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
   const validateUrlImpl = options.validateUrlImpl || validateAndResolveUrl;
@@ -90,10 +210,11 @@ export async function discoverDesignInspectorPages(rawUrl, options = {}, signal)
   const startNorm = normalizeCrawlUrl(initialFetch.finalUrl, canonicalOrigin) || initialFetch.finalUrl;
   const initialParsed = extractInternalLinksFromHtml(initialFetch.html, initialFetch.finalUrl, canonicalOrigin);
 
-  const [robots, sitemap] = await Promise.all([
+  const [robots, robotsHints] = await Promise.all([
     fetchRobotsRules(canonicalOrigin, signal, fetchHtmlImpl),
-    fetchSitemapUrls(canonicalOrigin, signal, fetchHtmlImpl),
+    extractRobotsSitemapHints(canonicalOrigin, signal, fetchHtmlImpl),
   ]);
+  const sitemap = await discoverAllSitemaps(canonicalOrigin, robotsHints, signal, fetchHtmlImpl, maxPages * 2);
 
   const pages = [
     {
@@ -104,17 +225,36 @@ export async function discoverDesignInspectorPages(rawUrl, options = {}, signal)
       selectedByDefault: true,
     },
   ];
+  const addedUrlSet = new Set([startNorm]);
   const visited = new Set([startNorm]);
   const queue = [];
+  const excludedUrls = [];
+  const exclusionSummary = {};
   let excludedCount = 0;
+
+  const recordExclusion = (url, reason) => {
+    excludedCount += 1;
+    exclusionSummary[reason] = (exclusionSummary[reason] || 0) + 1;
+    if (excludedUrls.length < 500) {
+      excludedUrls.push({ url, reason });
+    }
+  };
 
   const tryEnqueue = (candidateUrl, source, depth) => {
     if (depth > maxDepth) return;
     const norm = normalizeCrawlUrl(candidateUrl, canonicalOrigin);
-    if (!norm || visited.has(norm)) return;
-    if (isSensitiveOrAuthPath(norm) || isDisallowedByRobots(norm, robots.rules)) {
+    if (!norm) {
+      return;
+    }
+    if (visited.has(norm)) return;
+    if (isSensitiveOrAuthPath(norm)) {
       visited.add(norm);
-      excludedCount += 1;
+      recordExclusion(norm, 'sensitive_or_auth_path');
+      return;
+    }
+    if (isDisallowedByRobots(norm, robots.rules)) {
+      visited.add(norm);
+      recordExclusion(norm, 'robots_disallowed');
       return;
     }
     visited.add(norm);
@@ -126,10 +266,10 @@ export async function discoverDesignInspectorPages(rawUrl, options = {}, signal)
 
   while (queue.length > 0 && pages.length < maxPages) {
     if (signal?.aborted || Date.now() >= deadlineAt) break;
-    const batch = queue.splice(0, Math.min(3, maxPages - pages.length));
+    const batch = queue.splice(0, Math.min(12, maxPages - pages.length));
     onProgress({
       phase: 'discovering',
-      message: `Discovering public pages (${pages.length}/${maxPages})…`,
+      message: `Discovering public pages (${pages.length} found, ${queue.length} queued)…`,
       discoveredCount: pages.length,
     });
 
@@ -138,19 +278,29 @@ export async function discoverDesignInspectorPages(rawUrl, options = {}, signal)
         if (signal?.aborted || Date.now() >= deadlineAt) return;
         try {
           const res = await fetchHtmlImpl(item.url, signal, { maxBytes: 1024 * 1024 });
-          const finalNorm = normalizeCrawlUrl(res.finalUrl, canonicalOrigin);
-          if (!finalNorm || isSensitiveOrAuthPath(finalNorm)) {
-            excludedCount += 1;
+          if (Number(res?.statusCode) >= 400) {
+            recordExclusion(item.url, `http_${res.statusCode}`);
             return;
           }
-          if (finalNorm !== item.url && pages.some((p) => p.url === finalNorm)) return;
+          const finalNorm = normalizeCrawlUrl(res.finalUrl, canonicalOrigin);
+          if (!finalNorm || isSensitiveOrAuthPath(finalNorm)) {
+            recordExclusion(finalNorm || item.url, 'sensitive_or_auth_path');
+            return;
+          }
           const parsed = extractInternalLinksFromHtml(res.html, finalNorm, canonicalOrigin);
+          const effectiveUrl =
+            parsed.canonicalUrl && !isSensitiveOrAuthPath(parsed.canonicalUrl) ? parsed.canonicalUrl : finalNorm;
+          if (addedUrlSet.has(effectiveUrl) || addedUrlSet.has(finalNorm)) {
+            recordExclusion(finalNorm, 'duplicate_or_canonical_alias');
+            return;
+          }
+          addedUrlSet.add(finalNorm);
           pages.push({
             url: finalNorm,
             title: parsed.title,
             source: item.source,
             depth: item.depth,
-            selectedByDefault: pages.length < 5,
+            selectedByDefault: true,
           });
           if (item.depth < maxDepth) {
             for (const nextLink of parsed.links) {
@@ -158,10 +308,29 @@ export async function discoverDesignInspectorPages(rawUrl, options = {}, signal)
             }
           }
         } catch {
-          // skip unreachable candidate during discovery
+          recordExclusion(item.url, 'unreachable_during_discovery');
         }
       })
     );
+  }
+
+  // If discovery deadline was reached while eligible sitemap/internal-link URLs are still queued,
+  // include them up to maxPages instead of silently discarding valid discovered URLs.
+  let queuedFlushedCount = 0;
+  if (!signal?.aborted && queue.length > 0 && pages.length < maxPages) {
+    while (queue.length > 0 && pages.length < maxPages) {
+      const item = queue.shift();
+      if (!item?.url || addedUrlSet.has(item.url)) continue;
+      addedUrlSet.add(item.url);
+      queuedFlushedCount += 1;
+      pages.push({
+        url: item.url,
+        title: '',
+        source: `${item.source}_queued`,
+        depth: item.depth,
+        selectedByDefault: true,
+      });
+    }
   }
 
   return {
@@ -170,6 +339,19 @@ export async function discoverDesignInspectorPages(rawUrl, options = {}, signal)
     robotsStatus: robots.status,
     sitemapStatus: sitemap.sitemapStatus,
     excludedCount,
+    excludedUrls,
+    exclusionSummary,
+    maxPagesLimit: maxPages,
+    limitReached: queue.length > 0,
+    unvisitedQueueCount: queue.length,
+    reconciliation: {
+      sitemapUrlsFound: sitemap.urls.length,
+      totalVisitedCandidates: visited.size,
+      eligibleCount: Math.min(pages.length, maxPages),
+      excludedCount,
+      queuedFlushedCount,
+      remainingUnvisitedCount: queue.length,
+    },
     pages: pages.slice(0, maxPages),
   };
 }
@@ -213,9 +395,198 @@ const ASPECT_LABELS = {
   headerFooterConsistency: 'Header & Footer Consistency',
 };
 
-function expectedImpactText(aspect, severity) {
-  const pts = severity === 'critical' ? 5 : severity === 'high' ? 3 : severity === 'medium' ? 2 : 1;
-  return `${ASPECT_LABELS[aspect] || 'Design Quality'} +${pts} point${pts > 1 ? 's' : ''}`;
+function expectedImpactText(aspect, domain, severity) {
+  if (domain === 'technical') {
+    return `Affects Technical Health (${severity} runtime/network penalty)`;
+  }
+  if (domain === 'accessibility') {
+    return `Affects Accessibility (${severity} WCAG impact)`;
+  }
+  if (domain === 'responsive') {
+    return `Affects Responsive Design (${severity} layout impact)`;
+  }
+  return `Affects ${ASPECT_LABELS[aspect] || 'Design Quality'} (${severity} impact)`;
+}
+
+export function parseColorToRgb(str = '') {
+  const s = String(str || '').trim();
+  const hexMatch = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hexMatch) {
+    let h = hexMatch[1];
+    if (h.length === 3) h = h.split('').map((c) => c + c).join('');
+    return {
+      r: parseInt(h.slice(0, 2), 16),
+      g: parseInt(h.slice(2, 4), 16),
+      b: parseInt(h.slice(4, 6), 16),
+    };
+  }
+  const rgbMatch = s.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (rgbMatch) {
+    return { r: Number(rgbMatch[1]), g: Number(rgbMatch[2]), b: Number(rgbMatch[3]) };
+  }
+  return null;
+}
+
+export function rgbToHex({ r, g, b }) {
+  const toHex = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`.toUpperCase();
+}
+
+export function wcagRelativeLuminance({ r, g, b }) {
+  const lin = (c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+export function wcagContrastRatio(c1, c2) {
+  const l1 = wcagRelativeLuminance(c1);
+  const l2 = wcagRelativeLuminance(c2);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return Math.round(((lighter + 0.05) / (darker + 0.05)) * 100) / 100;
+}
+
+export function computeAccessibleHexPair(fgColorStr, bgColorStr, minRequired = 4.5) {
+  const fg = parseColorToRgb(fgColorStr) || { r: 100, g: 116, b: 139 };
+  const bg = parseColorToRgb(bgColorStr) || { r: 255, g: 255, b: 255 };
+  const currentFgHex = rgbToHex(fg);
+  const currentBgHex = rgbToHex(bg);
+  const currentRatio = wcagContrastRatio(fg, bg);
+  if (currentRatio >= minRequired) {
+    return {
+      currentFgHex,
+      currentBgHex,
+      currentRatio,
+      requiredRatio: minRequired,
+      recommendedFgHex: currentFgHex,
+      recommendedBgHex: currentBgHex,
+      newRatio: currentRatio,
+      cssProperty: 'color',
+    };
+  }
+  const bgLum = wcagRelativeLuminance(bg);
+  const darken = bgLum > 0.179; // light background -> darken fg; dark background -> lighten fg
+  let best = fg;
+  let bestRatio = currentRatio;
+  for (let step = 1; step <= 40; step += 1) {
+    const t = step / 40;
+    const candidate = darken
+      ? { r: fg.r * (1 - t), g: fg.g * (1 - t), b: fg.b * (1 - t) }
+      : { r: fg.r + (255 - fg.r) * t, g: fg.g + (255 - fg.g) * t, b: fg.b + (255 - fg.b) * t };
+    const ratio = wcagContrastRatio(candidate, bg);
+    if (ratio >= minRequired) {
+      best = candidate;
+      bestRatio = ratio;
+      break;
+    }
+    if (ratio > bestRatio) {
+      best = candidate;
+      bestRatio = ratio;
+    }
+  }
+  return {
+    currentFgHex,
+    currentBgHex,
+    currentRatio,
+    requiredRatio: minRequired,
+    recommendedFgHex: rgbToHex(best),
+    recommendedBgHex: currentBgHex,
+    newRatio: bestRatio,
+    cssProperty: 'color',
+  };
+}
+
+export function detectWebsiteTechStack(html = '', headers = {}) {
+  const lower = String(html || '').toLowerCase();
+  const h = Object.fromEntries(Object.entries(headers || {}).map(([k, v]) => [k.toLowerCase(), String(v || '')]));
+  const frameworks = [];
+  let primaryCms = 'Custom HTML/CSS/JS';
+
+  if (lower.includes('wp-content/') || lower.includes('wp-includes/') || /content="wordpress/i.test(html)) {
+    primaryCms = 'WordPress';
+  }
+  if (lower.includes('elementor')) frameworks.push('Elementor');
+  if (lower.includes('wp-block-')) frameworks.push('Gutenberg');
+  if (lower.includes('woocommerce')) frameworks.push('WooCommerce');
+  if (lower.includes('cdn.shopify.com') || h['x-shopid']) primaryCms = 'Shopify';
+  if (lower.includes('__next_data__') || lower.includes('/_next/static/') || lower.includes('id="__next"')) {
+    frameworks.push('Next.js');
+    if (primaryCms === 'Custom HTML/CSS/JS') primaryCms = 'Next.js / React';
+  } else if (lower.includes('data-reactroot') || lower.includes('__react')) {
+    frameworks.push('React');
+    if (primaryCms === 'Custom HTML/CSS/JS') primaryCms = 'React';
+  }
+  if (lower.includes('__nuxt') || lower.includes('data-v-')) frameworks.push('Vue / Nuxt');
+  if (lower.includes('ng-version=')) frameworks.push('Angular');
+  if (lower.includes('bootstrap')) frameworks.push('Bootstrap');
+  if (/class="[^"]*(?:tw-|sm:|md:|lg:|px-\d|py-\d|flex\s+items-center)/i.test(html)) frameworks.push('Tailwind CSS');
+
+  const uniqueFrameworks = [...new Set(frameworks)];
+  let implementationGuide = 'Apply the recommended scoped CSS rules in your main stylesheet or component CSS.';
+  if (primaryCms === 'WordPress') {
+    implementationGuide = uniqueFrameworks.includes('Elementor')
+      ? 'Apply colour/typography tokens in Elementor Site Settings -> Global Colors/Typography, or paste scoped CSS under Appearance -> Customize -> Additional CSS.'
+      : 'Apply fixes in Appearance -> Customize -> Additional CSS or your child theme stylesheet (style.css).';
+  } else if (primaryCms === 'Shopify') {
+    implementationGuide = 'Apply colour/font tokens in Online Store -> Themes -> Customize -> Theme Settings, or add scoped CSS to assets/base.css.';
+  } else if (uniqueFrameworks.includes('Tailwind CSS')) {
+    implementationGuide = 'Update tailwind.config.js theme tokens and replace conflicting utility classes in the affected components.';
+  } else if (primaryCms.includes('React') || primaryCms.includes('Next.js')) {
+    implementationGuide = 'Define :root CSS custom properties in globals.css and apply scoped styles in the affected component CSS module.';
+  }
+
+  return {
+    primaryCms,
+    frameworks: uniqueFrameworks,
+    confidence: uniqueFrameworks.length > 0 || primaryCms !== 'Custom HTML/CSS/JS' ? 'detected' : 'inferred',
+    implementationGuide,
+  };
+}
+
+function inferElementName(selector = '', title = '') {
+  const s = `${selector} ${title}`.toLowerCase();
+  if (/h1|h2|h3|h4|heading/.test(s)) return 'Heading';
+  if (/button|\.btn|cta/.test(s)) return 'Button / CTA';
+  if (/nav|menu|header/.test(s)) return 'Navigation / Header';
+  if (/footer/.test(s)) return 'Footer';
+  if (/img|image/.test(s)) return 'Image';
+  if (/card|article/.test(s)) return 'Card';
+  if (/form|input/.test(s)) return 'Form';
+  return 'Layout Element';
+}
+
+export function isValidCssDeclarationBlock(rawText) {
+  const s = String(rawText || '').trim();
+  if (!s || s.startsWith('<')) return false;
+  // Reject prose notes, parenthetical explanations like "(or ...)", or sentences without colons
+  if (/\(or\s+/i.test(s) || !s.includes(':')) return false;
+  const decls = s
+    .split(';')
+    .map((d) => d.trim())
+    .filter(Boolean);
+  if (decls.length === 0) return false;
+  return decls.every((d) => /^[a-z-]+\s*:\s*[^;{}]+$/i.test(d));
+}
+
+function buildScopedCssSnippet({ selector, category, designAspect, recommendedStyle, viewport, colorFix }) {
+  const sel = (selector && selector.split(',')[0].trim()) || '.target-element';
+  if (colorFix?.recommendedFgHex) {
+    return `${sel} {\n  color: ${colorFix.recommendedFgHex}; /* WCAG ${colorFix.newRatio}:1 on ${colorFix.currentBgHex} */\n}`;
+  }
+  if (!isValidCssDeclarationBlock(recommendedStyle)) {
+    return null;
+  }
+  const body = recommendedStyle.replace(/;\s*$/, '') + ';';
+  if (category === 'responsive' || designAspect === 'responsiveDesign') {
+    if (viewport === 'desktop' || viewport === 'laptop') {
+      return `${sel} {\n  ${body}\n}`;
+    }
+    const bp = viewport === 'tablet' ? '1023px' : '767px';
+    return `@media (max-width: ${bp}) {\n  ${sel} {\n    ${body}\n  }\n}`;
+  }
+  return `${sel} {\n  ${body}\n}`;
 }
 
 export function getScoreGrade(score) {
@@ -250,6 +621,7 @@ function makeIssue({
   pageUrl,
   pageName = null,
   sectionName = null,
+  elementName = null,
   viewport,
   selector = '',
   causeKey = null,
@@ -263,12 +635,24 @@ function makeIssue({
   recommendation,
   suggestedHexValues = [],
   suggestedFontSizes = [],
+  colorFix = null,
+  spacingValues = null,
+  responsiveValues = null,
   expectedScoreImpact = '',
   evidence = '',
   verificationStatus = 'verified', // 'verified' | 'likely' | 'unverified'
 }) {
   const resolvedAspect = designAspect || inferDesignAspect(category, title, selector);
   const resolvedDomain = issueDomain || inferIssueDomain(category, resolvedAspect, title, selector, evidence);
+  const resolvedElement = elementName || inferElementName(selector, title);
+  const cssSnippet = buildScopedCssSnippet({
+    selector,
+    category,
+    designAspect: resolvedAspect,
+    recommendedStyle,
+    viewport,
+    colorFix,
+  });
   return {
     id: `dsn_${crypto.randomUUID().slice(0, 8)}`,
     category, // 'responsive' | 'consistency' | 'functionality'
@@ -278,6 +662,7 @@ function makeIssue({
     pageUrl,
     pageName: pageName || inferPageName(pageUrl),
     sectionName: sectionName || (selector ? selector.split(',')[0].trim() : 'General Layout'),
+    elementName: resolvedElement,
     viewport,
     selector,
     causeKey: causeKey || `${category}:${title}`,
@@ -291,7 +676,16 @@ function makeIssue({
     recommendation,
     suggestedHexValues: Array.isArray(suggestedHexValues) ? suggestedHexValues : [],
     suggestedFontSizes: Array.isArray(suggestedFontSizes) ? suggestedFontSizes : [],
-    expectedScoreImpact: expectedScoreImpact || expectedImpactText(resolvedAspect, severity),
+    colorFix: colorFix || null,
+    spacingValues: spacingValues || null,
+    responsiveValues: responsiveValues || (category === 'responsive' ? {
+      desktop: 'Full container layout',
+      tablet: 'Wrap / max-width: 100%',
+      mobile: recommendedStyle || 'max-width: 100%; overflow-x: clip;',
+      smallMobile: recommendedStyle || 'max-width: 100%; font-size: clamp(14px, 4vw, 16px);',
+    } : null),
+    cssSnippet,
+    expectedScoreImpact: expectedScoreImpact || expectedImpactText(resolvedAspect, resolvedDomain, severity),
     evidence,
     verificationStatus,
   };
@@ -436,6 +830,7 @@ function evaluateBrowserPageFindings(pageUrl, browserRes, linkChecks) {
     if (vpRes.screenshotDataUrl) {
       screenshots.push({
         pageUrl,
+        normalizedUrl: normalizeInspectorPageUrl(pageUrl),
         viewportId: vp.id,
         viewportLabel: `${vp.label} (${vp.width}×${vp.height})`,
         width: vp.width,
@@ -508,6 +903,7 @@ function evaluateBrowserPageFindings(pageUrl, browserRes, linkChecks) {
     }
 
     if (m.interactiveControls?.navOverflows) {
+      const isDesktopOrLaptop = vp.width >= 1024;
       issues.push(
         makeIssue({
           category: 'responsive',
@@ -515,13 +911,21 @@ function evaluateBrowserPageFindings(pageUrl, browserRes, linkChecks) {
           pageUrl,
           viewport: vp.id,
           selector: 'nav, header nav',
-          causeKey: 'nav_overflow',
-          title: 'Navigation menu overflows container or viewport',
+          causeKey: isDesktopOrLaptop ? 'nav_overflow_desktop' : 'nav_overflow_mobile',
+          title: isDesktopOrLaptop
+            ? `Desktop navigation overflows container (${vp.width}px)`
+            : 'Navigation menu overflows container or viewport',
           observedBehavior: `Navigation bar exceeds its container or viewport width (${vp.width}px).`,
-          currentStyle: 'Single-row nav overflowing viewport',
-          recommendedStyle: 'display: flex; flex-wrap: wrap; (or collapsible mobile drawer)',
-          explanation: 'Visitors cannot reach clipped navigation links on smaller screens.',
-          recommendation: 'Wrap nav items or switch to a mobile toggle menu below 768px.',
+          currentStyle: 'Single-row nav overflowing container width',
+          recommendedStyle: isDesktopOrLaptop
+            ? 'max-width: 100%; box-sizing: border-box; flex-wrap: wrap; gap: 12px;'
+            : 'display: flex; flex-wrap: wrap; max-width: 100%;',
+          explanation: isDesktopOrLaptop
+            ? 'Desktop navigation items exceed the available header width, causing horizontal clipping.'
+            : 'Visitors cannot reach clipped navigation links on smaller screens.',
+          recommendation: isDesktopOrLaptop
+            ? 'Inspect the desktop header container width, menu item spacing/gap, and flex rules; reduce padding/gap or allow controlled wrapping without breaking header alignment.'
+            : 'Wrap nav items cleanly or switch to a collapsible mobile drawer menu below 768px.',
         })
       );
     }
@@ -547,21 +951,36 @@ function evaluateBrowserPageFindings(pageUrl, browserRes, linkChecks) {
     }
 
     for (const c of (m.contrastIssues || []).slice(0, 3)) {
+      const bgUncertain = Boolean(c.hasBgImage || c.bgResolved === false);
+      const colorFix = computeAccessibleHexPair(c.color, c.backgroundColor, c.minRequired || 4.5);
       issues.push(
         makeIssue({
           category: 'consistency',
-          severity: c.ratio < 3 ? 'high' : 'medium',
+          designAspect: 'accessibility',
+          severity: bgUncertain ? 'low' : (c.ratio < 3 ? 'high' : 'medium'),
           pageUrl,
           viewport: vp.id,
           selector: c.selector,
-          causeKey: `contrast:${c.color}:${c.backgroundColor}:${c.minRequired}`,
-          title: `Low text/background contrast (${c.ratio}:1 vs ${c.minRequired}:1 WCAG AA)`,
-          observedBehavior: `Text ${c.color} on ${c.backgroundColor} has contrast ratio ${c.ratio}:1${c.hasBgImage ? ' (over background image — verify visually)' : ''}.`,
-          currentStyle: `color: ${c.color}; background: ${c.backgroundColor}`,
-          recommendedStyle: 'Adjust text or surface color tokens to reach >= 4.5:1 (3.0:1 large text)',
-          explanation: 'Low contrast reduces legibility for all users and fails WCAG AA accessibility.',
-          recommendation: 'Test accessible foreground/background combinations (darken text or lighten/tint surface) while preserving brand palette.',
-          verificationStatus: c.hasBgImage ? 'likely' : 'verified',
+          causeKey: `contrast:${c.color}:${c.backgroundColor}:${c.minRequired}:${bgUncertain ? 'unverified' : 'verified'}`,
+          title: bgUncertain
+            ? `Potential low contrast (${c.ratio}:1 vs ${c.minRequired}:1 — background image/gradient unverified)`
+            : `Low text/background contrast (${c.ratio}:1 vs ${c.minRequired}:1 WCAG AA)`,
+          observedBehavior: bgUncertain
+            ? `Text ${colorFix.currentFgHex} over sampled fallback ${colorFix.currentBgHex} (computed ratio ${c.ratio}:1), but element sits over a background image/gradient or unresolvable transparent layer. Manual visual verification required.`
+            : `Text ${colorFix.currentFgHex} on resolved background ${colorFix.currentBgHex} has contrast ratio ${c.ratio}:1.`,
+          currentStyle: `color: ${colorFix.currentFgHex}; background-color: ${colorFix.currentBgHex}`,
+          recommendedStyle: bgUncertain
+            ? ''
+            : `color: ${colorFix.recommendedFgHex}; background-color: ${colorFix.recommendedBgHex}`,
+          explanation: bgUncertain
+            ? 'Computed backgroundColor alone cannot reliably measure contrast over gradients or background images.'
+            : 'Low contrast reduces legibility for all users and fails WCAG AA accessibility.',
+          recommendation: bgUncertain
+            ? 'Visually inspect this text over its actual rendered background image or gradient and ensure >= 4.5:1 contrast (3.0:1 for large text).'
+            : `Change foreground text colour from ${colorFix.currentFgHex} to ${colorFix.recommendedFgHex} on ${colorFix.currentBgHex} to achieve ${colorFix.newRatio}:1 (WCAG AA >= ${colorFix.requiredRatio}:1).`,
+          suggestedHexValues: bgUncertain ? [] : [colorFix.recommendedFgHex, colorFix.currentBgHex],
+          colorFix: bgUncertain ? null : colorFix,
+          verificationStatus: bgUncertain ? 'unverified' : 'verified',
         })
       );
     }
@@ -792,19 +1211,30 @@ function evaluateBrowserPageFindings(pageUrl, browserRes, linkChecks) {
   }
 
   for (const jsErr of browserRes.jsExceptions || []) {
+    const isNullRead = /Cannot read properties of (null|undefined)|null is not an object/i.test(String(jsErr.message || ''));
+    const locText = [
+      jsErr.url ? `in ${jsErr.url}` : '',
+      jsErr.lineNumber !== null && jsErr.lineNumber !== undefined ? `line ${jsErr.lineNumber}` : '',
+      jsErr.functionName ? `function ${jsErr.functionName}()` : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
     issues.push(
       makeIssue({
         category: 'functionality',
+        issueDomain: 'technical',
         severity: 'critical',
         pageUrl,
         viewport: 'desktop',
         selector: 'window',
         title: 'Uncaught JavaScript runtime exception',
         expectedBehavior: 'Page should load and execute without uncaught runtime errors.',
-        observedBehavior: jsErr.message,
-        explanation: 'Uncaught exceptions can break interactive UI controls, menus, and rendering.',
-        recommendation: 'Inspect the browser stack trace and fix the failing script or null guard.',
-        evidence: jsErr.lineNumber !== null ? `Line ${jsErr.lineNumber}: ${jsErr.message}` : jsErr.message,
+        observedBehavior: `Confirmed runtime error${locText ? ` (${locText})` : ''}: ${jsErr.message}${isNullRead ? ' — a DOM lookup or variable returned null/undefined before accessing a property.' : ''}`,
+        explanation: 'Uncaught exceptions can break interactive UI controls, forms, calculators, and rendering.',
+        recommendation: isNullRead
+          ? 'Inspect the script at the reported source/line to identify which DOM element or variable is null on this page. Add an explicit null check before accessing properties and ensure the script only runs when the target DOM element exists.'
+          : 'Inspect the browser stack trace at the reported source/line and guard the failing call against unexpected state.',
+        evidence: locText ? `${locText}: ${jsErr.message}` : jsErr.message,
       })
     );
   }
@@ -1364,12 +1794,18 @@ function computePageWiseScores(auditedPages = [], groupedIssues = [], pageProfil
       isHomeReference: Boolean(profile?.isHomeReference),
       mode: pg.mode,
       score,
+      scoreFormula: 'Per-Page Issue-Impact Score (100 minus verified design/a11y/responsive severity deductions)',
       technicalScore: clampScore(100 - techPenalty),
       grade: getScoreGrade(score),
       issueCount: designOnlyIssues.length,
       technicalIssueCount: pageIssues.length - designOnlyIssues.length,
       criticalCount: designOnlyIssues.filter((i) => i.severity === 'critical').length,
       highCount: designOnlyIssues.filter((i) => i.severity === 'high').length,
+      mediumCount: designOnlyIssues.filter((i) => i.severity === 'medium').length,
+      lowCount: designOnlyIssues.filter((i) => i.severity === 'low').length,
+      estimatedEffort: designOnlyIssues.length >= 6 ? 'High (2–4 hrs)' : designOnlyIssues.length >= 2 ? 'Medium (30–90 mins)' : 'Low (< 30 mins)',
+      expectedScoreGain: Math.min(100 - score, designOnlyIssues.length * 4),
+      affectedViewports: [...new Set(pageIssues.flatMap((i) => i.affectedViewports || [i.viewport]).filter(Boolean))],
       sectionsCount: profile?.layout?.sectionCount || 0,
       categories: computeEightCategoryBreakdown(pageIssues, browserAvailable),
     };
@@ -1401,9 +1837,16 @@ function generateUnifiedDesignSystem(pageProfiles = [], inferredBaseline = {}) {
       h3: home?.typography?.h3FontSize || '24px',
       h4: home?.typography?.h4FontSize || '20px',
       body: home?.typography?.bodyFontSize || inferredBaseline.bodySizes?.[0] || '16px',
+      small: '13px',
       lineHeight: home?.typography?.bodyLineHeight || '1.6',
       nav: home?.typography?.navFontSize || '15px',
       button: home?.typography?.buttonFontSize || '15px',
+      responsiveScale: {
+        h1: { desktop: home?.typography?.h1FontSize || '48px', tablet: '38px', mobile: '30px' },
+        h2: { desktop: home?.typography?.h2FontSize || '32px', tablet: '28px', mobile: '24px' },
+        h3: { desktop: home?.typography?.h3FontSize || '24px', tablet: '21px', mobile: '19px' },
+        body: { desktop: home?.typography?.bodyFontSize || '16px', tablet: '16px', mobile: '15px' },
+      },
     },
     components: {
       buttonBorderRadius: home?.buttonStyle?.borderRadius || inferredBaseline.buttonRadii?.[0] || '8px',
@@ -1505,7 +1948,9 @@ export function computeDesignCategoryScores(groupedIssues = [], browserAvailable
     (sum, cat) => sum + (typeof cat.weightedPoints === 'number' ? cat.weightedPoints : 0),
     0
   );
-  let overall = clampScore(weightedEightSum);
+  // Blend 80% 8-Category Design/Accessibility Weighted Sum + 20% Technical Health
+  // so technical/runtime failures are reflected accurately in the overall score.
+  let overall = clampScore(weightedEightSum * 0.8 + technicalHealth * 0.2);
   const notes = [];
   if (partialPagesCount > 0) {
     overall = Math.min(95, overall);
@@ -1526,7 +1971,7 @@ export function computeDesignCategoryScores(groupedIssues = [], browserAvailable
       weights: DESIGN_SCORING_WEIGHTS,
       auditWeights: AUDIT_CATEGORY_WEIGHTS,
       formula:
-        'Overall = Weighted 8-Category Sum (Visual 20, Colour 15, Typography 15, Layout 15, Cross-Page 15, Responsive 10, Accessibility 5, Header/Footer 5) using unique confirmed issues only.',
+        'Overall = 80% 8-Category Design/Accessibility Weighted Sum (Visual 20, Colour 15, Typography 15, Layout 15, Cross-Page 15, Responsive 10, Accessibility 5, Header/Footer 5) + 20% Technical Health using unique confirmed issues only; missing categories are never treated as 100.',
       partialCapApplied: partialPagesCount > 0,
       notes,
     },
@@ -1542,6 +1987,8 @@ export async function runDesignInspection(rawUrl, options = {}, signal) {
   const linkCheckImpl = options.checkLinkStatusImpl || checkLinkStatusSecure;
   const inspectBrowserImpl = options.inspectWithBrowserImpl || inspectPageWithBrowser;
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+  const onBatchComplete = typeof options.onBatchComplete === 'function' ? options.onBatchComplete : null;
+  const maxAllowedPages = Math.max(1, Math.min(1000, Number(options.maxAllowedPages) || 1000));
 
   onProgress({ phase: 'validating', message: 'Validating target URL & SSRF rules…', completedPages: 0, totalPages: 1 });
   const { parsed } = await validateUrlImpl(rawUrl);
@@ -1553,13 +2000,29 @@ export async function runDesignInspection(rawUrl, options = {}, signal) {
 
   const targetUrls = [];
   const seen = new Set();
+  const selectionExcluded = [];
+  let selectionLimitReached = false;
   for (const u of requestedUrls) {
     const norm = normalizeCrawlUrl(u, canonicalOrigin);
-    if (norm && !seen.has(norm) && !isSensitiveOrAuthPath(norm)) {
-      seen.add(norm);
-      targetUrls.push(norm);
+    if (!norm) {
+      selectionExcluded.push({ url: String(u || ''), reason: 'external_or_invalid_url' });
+      continue;
     }
-    if (targetUrls.length >= 15) break; // Bounded multi-page browser inspection limit
+    if (seen.has(norm)) {
+      selectionExcluded.push({ url: norm, reason: 'duplicate_selection' });
+      continue;
+    }
+    if (isSensitiveOrAuthPath(norm)) {
+      selectionExcluded.push({ url: norm, reason: 'sensitive_or_auth_path' });
+      continue;
+    }
+    if (targetUrls.length >= maxAllowedPages) {
+      selectionLimitReached = true;
+      selectionExcluded.push({ url: norm, reason: 'max_allowed_pages_limit' });
+      continue;
+    }
+    seen.add(norm);
+    targetUrls.push(norm);
   }
   if (targetUrls.length === 0) {
     const err = new Error('No valid public same-origin URLs selected for inspection.');
@@ -1567,86 +2030,232 @@ export async function runDesignInspection(rawUrl, options = {}, signal) {
     throw err;
   }
 
-  const allIssues = [];
+  // Resume / Retry support: seed prior completed results and skip already-analysed URLs
+  const initialState = options.initialState || null;
+  const allIssues = [...(initialState?.rawIssues || [])];
   const allScreenshots = [];
-  const typographySamples = [];
-  const buttonSamples = [];
-  const pageProfiles = [];
-  const unverifiedNotes = [];
-  const auditedPages = [];
+  const typographySamples = [...(initialState?.typographySamples || [])];
+  const buttonSamples = [...(initialState?.buttonSamples || [])];
+  const pageProfiles = [...(initialState?.pageProfiles || [])];
+  const unverifiedNotes = [...(initialState?.unverifiedNotes || [])];
+  const auditedPages = [...(initialState?.auditedPages || [])];
+  const alreadyAnalysedSet = new Set();
+  for (const p of auditedPages) {
+    if (p?.url) alreadyAnalysedSet.add(p.url);
+    if (p?.requestedUrl) alreadyAnalysedSet.add(p.requestedUrl);
+    const normP = p?.url ? normalizeCrawlUrl(p.url, canonicalOrigin) : null;
+    if (normP) alreadyAnalysedSet.add(normP);
+  }
   const failedPages = [];
-  let browserInspectionUsed = false;
+  const batchResults = [];
+  const pagePerfRecords = [...(initialState?.pagePerfRecords || [])];
+  const perfSettings = normalizePerformanceSettings(options.performanceSettings);
+  let browserInspectionUsed = Boolean(initialState?.browserInspectionUsed);
   let browserUnavailableReason = null;
+  let detectedTechStack = initialState?.techStack || null;
 
-  for (let idx = 0; idx < targetUrls.length; idx += 1) {
+  const pendingUrls = targetUrls.filter((u) => !alreadyAnalysedSet.has(u));
+  const useRealChrome = isBrowserRenderEnabled(options.env || process.env) && !options.inspectWithBrowserImpl;
+  const defaultBatchSize = Number(options.batchSize) > 0
+    ? Math.min(10, Number(options.batchSize))
+    : (useRealChrome ? resolveMaxConcurrentBrowsers(options.env || process.env) : 8);
+  const discoveredList = Array.isArray(options.discoveredUrls) && options.discoveredUrls.length > 0
+    ? options.discoveredUrls
+    : targetUrls;
+
+  // Per-audit link check cache: avoids re-checking identical header/footer links across N pages
+  const linkCheckCache = new Map();
+  const checkLinkCached = (u) => {
+    const key = String(u || '').trim();
+    if (!key) return Promise.resolve({ url: u, ok: false, statusCode: 0, error: 'Empty URL' });
+    if (linkCheckCache.has(key)) return linkCheckCache.get(key);
+    const p = Promise.resolve()
+      .then(() => linkCheckImpl(key, signal))
+      .catch((err) => ({ url: key, ok: false, statusCode: 0, error: err?.message || 'Unreachable' }));
+    linkCheckCache.set(key, p);
+    return p;
+  };
+
+  const inspectSinglePage = async (pageUrl) => {
+    const fetched = await fetchHtmlImpl(pageUrl, signal);
+    if (Number(fetched?.statusCode) >= 400) {
+      throw new Error(`HTTP ${fetched.statusCode} error loading page.`);
+    }
+    if (!detectedTechStack) {
+      detectedTechStack = detectWebsiteTechStack(fetched.html, fetched.headers);
+    }
+    const parsedLinks = extractInternalLinksFromHtml(fetched.html, fetched.finalUrl, canonicalOrigin);
+    const sampleLinks = parsedLinks.links.slice(0, 6);
+    const linkChecks = await Promise.all(sampleLinks.map((u) => checkLinkCached(u)));
+
+    // Capture screenshots for up to 12 pages (36 shots) during the audit; additional pages can be captured on demand
+    const MAX_INITIAL_SCREENSHOTS = 36;
+    const captureScreenshots = allScreenshots.length < MAX_INITIAL_SCREENSHOTS;
+    const browserRes = await inspectBrowserImpl(fetched.finalUrl, DESIGN_VIEWPORTS, signal, {
+      env: options.env,
+      validateUrlImpl,
+      screenshotViewportIds: captureScreenshots ? ['desktop', 'tablet', 'mobile'] : [],
+      performanceSettings: perfSettings,
+      timeoutMs: perfSettings.device === 'both' || perfSettings.testRuns > 1 ? 42000 : 28000,
+    });
+
+    if (browserRes?.available && (browserRes.viewports || []).length > 0) {
+      browserInspectionUsed = true;
+      const pageEval = evaluateBrowserPageFindings(fetched.finalUrl, browserRes, linkChecks);
+      allIssues.push(...pageEval.issues);
+      if (allScreenshots.length < MAX_INITIAL_SCREENSHOTS) {
+        allScreenshots.push(...pageEval.screenshots.slice(0, MAX_INITIAL_SCREENSHOTS - allScreenshots.length));
+      }
+      typographySamples.push(...pageEval.typographySamples);
+      buttonSamples.push(...pageEval.buttonSamples);
+      unverifiedNotes.push(...pageEval.unverifiedNotes);
+      const profile = extractPageDesignProfile(fetched.finalUrl, parsedLinks.title, browserRes);
+      pageProfiles.push(profile);
+
+      const bp = browserRes.performance || null;
+      const primaryPerf = bp?.desktop || bp?.mobile || null;
+      const resourceAnalysis = primaryPerf
+        ? analyzePageResources(fetched.finalUrl, primaryPerf, fetched.headers)
+        : null;
+      const stripResources = (snap) => {
+        if (!snap) return null;
+        const { resources, domAssets, ...metricsOnly } = snap;
+        return metricsOnly;
+      };
+      const pagePerfEntry = {
+        url: fetched.finalUrl,
+        pageName: profile.pageName,
+        measured: Boolean(primaryPerf),
+        failed: false,
+        desktop: stripResources(bp?.desktop),
+        mobile: stripResources(bp?.mobile),
+        repeatLoad: stripResources(bp?.repeatLoad),
+        resourceAnalysis,
+      };
+      pagePerfRecords.push(pagePerfEntry);
+
+      auditedPages.push({
+        url: fetched.finalUrl,
+        requestedUrl: pageUrl,
+        pageName: profile.pageName,
+        title: parsedLinks.title,
+        mode: 'browser_cdp',
+        viewportsChecked: browserRes.viewports.length,
+        consoleErrorsCount: browserRes.consoleErrors?.length || 0,
+        jsExceptionsCount: browserRes.jsExceptions?.length || 0,
+        failedRequestsCount: browserRes.failedRequests?.length || 0,
+      });
+    } else {
+      browserUnavailableReason = browserRes?.reason || 'Headless Chrome browser unavailable.';
+      const staticIssues = analyzeStaticFallbackPage(fetched, fetched.finalUrl, linkChecks);
+      allIssues.push(...staticIssues);
+      const pageName = inferPageName(fetched.finalUrl, parsedLinks.title);
+      pagePerfRecords.push({
+        url: fetched.finalUrl,
+        pageName,
+        measured: false,
+        failed: false,
+        reason: browserUnavailableReason,
+        desktop: null,
+        mobile: null,
+        repeatLoad: null,
+        resourceAnalysis: null,
+      });
+      auditedPages.push({
+        url: fetched.finalUrl,
+        requestedUrl: pageUrl,
+        pageName,
+        title: parsedLinks.title,
+        mode: 'static_only',
+        viewportsChecked: 0,
+        note: browserUnavailableReason,
+      });
+    }
+  };
+
+  for (let idx = 0; idx < pendingUrls.length; idx += defaultBatchSize) {
     if (signal?.aborted) break;
-    const pageUrl = targetUrls[idx];
+    const batchStartMs = Date.now();
+    const batchNumber = Math.floor(idx / defaultBatchSize) + 1;
+    const batch = pendingUrls.slice(idx, idx + defaultBatchSize);
+    const processedBefore = auditedPages.length + failedPages.length;
+    const remainingBefore = Math.max(0, targetUrls.length - processedBefore);
+    const pct = Math.min(99, Math.round((processedBefore / targetUrls.length) * 100));
+
     onProgress({
       phase: 'inspecting',
-      message: `Inspecting ${pageUrl} (${idx + 1}/${targetUrls.length}) across 5 viewports…`,
-      completedPages: idx,
+      message: `Batch ${batchNumber}: inspecting ${batch.length} page(s) (${auditedPages.length}/${targetUrls.length} done)…`,
+      totalDiscovered: discoveredList.length,
+      totalSelected: targetUrls.length,
+      completedPages: auditedPages.length,
+      currentlyProcessing: batch,
+      failedCount: failedPages.length,
+      remainingPages: remainingBefore,
+      progressPercent: pct,
       totalPages: targetUrls.length,
     });
 
-    try {
-      const fetched = await fetchHtmlImpl(pageUrl, signal);
-      if (Number(fetched?.statusCode) >= 400) {
-        throw new Error(`HTTP ${fetched.statusCode} error loading page.`);
-      }
-      const parsedLinks = extractInternalLinksFromHtml(fetched.html, fetched.finalUrl, canonicalOrigin);
-      const sampleLinks = parsedLinks.links.slice(0, 6);
-      const linkChecks = await Promise.all(
-        sampleLinks.map(async (u) => {
-          try {
-            return await linkCheckImpl(u, signal);
-          } catch (err) {
-            return { url: u, ok: false, statusCode: 0, error: err?.message || 'Unreachable' };
-          }
-        })
-      );
+    const auditedBeforeBatch = auditedPages.length;
+    const failedBeforeBatch = failedPages.length;
+    await Promise.all(
+      batch.map(async (pageUrl) => {
+        if (signal?.aborted) return;
+        try {
+          await inspectSinglePage(pageUrl);
+        } catch (err) {
+          const reason = err?.message || 'Failed to inspect page.';
+          failedPages.push({ url: pageUrl, reason });
+          pagePerfRecords.push({
+            url: pageUrl,
+            pageName: inferPageName(pageUrl),
+            measured: false,
+            failed: true,
+            error: reason,
+            desktop: null,
+            mobile: null,
+            repeatLoad: null,
+            resourceAnalysis: null,
+          });
+        }
+      })
+    );
 
-      const browserRes = await inspectBrowserImpl(fetched.finalUrl, DESIGN_VIEWPORTS, signal, {
-        env: options.env,
-        validateUrlImpl,
-        screenshotViewportIds: ['desktop', 'tablet', 'mobile'],
+    batchResults.push({
+      batchNumber,
+      batchSize: batch.length,
+      completedInBatch: auditedPages.length - auditedBeforeBatch,
+      failedInBatch: failedPages.length - failedBeforeBatch,
+      durationMs: Date.now() - batchStartMs,
+    });
+
+    if (onBatchComplete) {
+      await onBatchComplete({
+        auditedPages: [...auditedPages],
+        failedPages: [...failedPages],
+        rawIssues: [...allIssues],
+        typographySamples: [...typographySamples],
+        buttonSamples: [...buttonSamples],
+        pageProfiles: [...pageProfiles],
+        unverifiedNotes: [...unverifiedNotes],
+        pagePerfRecords: [...pagePerfRecords],
+        browserInspectionUsed,
       });
-
-      if (browserRes?.available && (browserRes.viewports || []).length > 0) {
-        browserInspectionUsed = true;
-        const pageEval = evaluateBrowserPageFindings(fetched.finalUrl, browserRes, linkChecks);
-        allIssues.push(...pageEval.issues);
-        allScreenshots.push(...pageEval.screenshots);
-        typographySamples.push(...pageEval.typographySamples);
-        buttonSamples.push(...pageEval.buttonSamples);
-        unverifiedNotes.push(...pageEval.unverifiedNotes);
-        const profile = extractPageDesignProfile(fetched.finalUrl, parsedLinks.title, browserRes);
-        pageProfiles.push(profile);
-        auditedPages.push({
-          url: fetched.finalUrl,
-          pageName: profile.pageName,
-          title: parsedLinks.title,
-          mode: 'browser_cdp',
-          viewportsChecked: browserRes.viewports.length,
-          consoleErrorsCount: browserRes.consoleErrors?.length || 0,
-          jsExceptionsCount: browserRes.jsExceptions?.length || 0,
-          failedRequestsCount: browserRes.failedRequests?.length || 0,
-        });
-      } else {
-        browserUnavailableReason = browserRes?.reason || 'Headless Chrome browser unavailable.';
-        const staticIssues = analyzeStaticFallbackPage(fetched, fetched.finalUrl, linkChecks);
-        allIssues.push(...staticIssues);
-        auditedPages.push({
-          url: fetched.finalUrl,
-          title: parsedLinks.title,
-          mode: 'static_only',
-          viewportsChecked: 0,
-          note: browserUnavailableReason,
-        });
-      }
-    } catch (err) {
-      failedPages.push({ url: pageUrl, reason: err?.message || 'Failed to inspect page.' });
     }
   }
+
+  const processedTotal = auditedPages.length + failedPages.length;
+  onProgress({
+    phase: signal?.aborted ? 'cancelled' : 'finalizing',
+    message: signal?.aborted ? 'Audit paused — completed pages preserved.' : 'Finalizing cross-page analysis & scores…',
+    totalDiscovered: discoveredList.length,
+    totalSelected: targetUrls.length,
+    completedPages: auditedPages.length,
+    currentlyProcessing: [],
+    failedCount: failedPages.length,
+    remainingPages: Math.max(0, targetUrls.length - processedTotal),
+    progressPercent: signal?.aborted ? Math.min(99, Math.round((processedTotal / targetUrls.length) * 100)) : 100,
+    totalPages: targetUrls.length,
+  });
 
   const consistencySummary = browserInspectionUsed
     ? evaluateCrossPageConsistency(typographySamples, buttonSamples)
@@ -1669,25 +2278,91 @@ export async function runDesignInspection(rawUrl, options = {}, signal) {
 
   const groupedIssues = groupDesignIssues(allIssues);
   const scores = computeDesignCategoryScores(groupedIssues, browserInspectionUsed, failedPages.length);
-  const pageScores = computePageWiseScores(auditedPages, groupedIssues, pageProfiles, browserInspectionUsed);
+  const rawPageScores = computePageWiseScores(auditedPages, groupedIssues, pageProfiles, browserInspectionUsed);
+  const perfByUrl = new Map(pagePerfRecords.map((pr) => [pr.url, pr]));
+  const pageScores = rawPageScores.map((ps) => {
+    const pr = perfByUrl.get(ps.url);
+    const m = pr?.desktop || pr?.mobile || null;
+    return {
+      ...ps,
+      performance: pr
+        ? {
+            measured: pr.measured,
+            loadTimeMs: m?.loadTimeMs ?? null,
+            lcpMs: m?.lcpMs ?? null,
+            fcpMs: m?.fcpMs ?? null,
+            ttfbMs: m?.ttfbMs ?? null,
+            cls: m?.cls ?? null,
+          }
+        : null,
+    };
+  });
+  const performanceReport = buildWebsitePerformanceReport(pagePerfRecords, perfSettings);
   const designSystem = generateUnifiedDesignSystem(pageProfiles, consistencySummary.inferredBaseline);
 
-  const discoveredList = Array.isArray(options.discoveredUrls) && options.discoveredUrls.length > 0
-    ? options.discoveredUrls
-    : targetUrls;
-  const inspectedSet = new Set(auditedPages.map((p) => p.url));
+  const inspectedSet = new Set();
+  for (const p of auditedPages) {
+    if (p.url) inspectedSet.add(p.url);
+    if (p.requestedUrl) inspectedSet.add(p.requestedUrl);
+    const normFinal = normalizeCrawlUrl(p.url, canonicalOrigin);
+    if (normFinal) inspectedSet.add(normFinal);
+  }
   const failedSet = new Set(failedPages.map((p) => p.url));
-  const notYetAnalysedUrls = discoveredList.filter((u) => !inspectedSet.has(u) && !failedSet.has(u));
+  const pendingSelectedUrls = targetUrls.filter((u) => {
+    const norm = normalizeCrawlUrl(u, canonicalOrigin) || u;
+    return !inspectedSet.has(u) && !inspectedSet.has(norm) && !failedSet.has(u) && !failedSet.has(norm);
+  });
+  const notYetAnalysedUrls = discoveredList.filter((u) => {
+    const norm = normalizeCrawlUrl(u, canonicalOrigin) || u;
+    return !inspectedSet.has(u) && !inspectedSet.has(norm) && !failedSet.has(u) && !failedSet.has(norm);
+  });
+  const totalDiscovered = Math.max(discoveredList.length, targetUrls.length);
+  const coveragePercent = targetUrls.length > 0
+    ? Math.round((auditedPages.length / targetUrls.length) * 100)
+    : (totalDiscovered > 0 ? Math.round((auditedPages.length / totalDiscovered) * 100) : 0);
   const coverage = {
-    totalDiscovered: Math.max(discoveredList.length, targetUrls.length),
+    totalDiscovered,
     totalSelected: targetUrls.length,
     analysedCount: auditedPages.length,
     failedCount: failedPages.length,
+    pendingSelectedCount: pendingSelectedUrls.length,
     notYetAnalysedCount: notYetAnalysedUrls.length,
-    notYetAnalysedUrls: notYetAnalysedUrls.slice(0, 30),
-    completeCoverage: failedPages.length === 0 && notYetAnalysedUrls.length === 0 && auditedPages.length > 0,
+    excludedCount: Number(options.excludedCount || 0) + selectionExcluded.length,
+    coveragePercent,
+    pendingSelectedUrls,
+    notYetAnalysedUrls,
+    limitReached: selectionLimitReached,
+    completeCoverage:
+      failedPages.length === 0 &&
+      pendingSelectedUrls.length === 0 &&
+      notYetAnalysedUrls.length === 0 &&
+      auditedPages.length > 0 &&
+      !selectionLimitReached,
   };
 
+  const reconciliation = {
+    discoveredCount: totalDiscovered,
+    eligibleCount: Math.max(targetUrls.length, totalDiscovered),
+    selectedInputCount: requestedUrls.length,
+    acceptedSelectedCount: targetUrls.length,
+    excludedFromSelectionCount: selectionExcluded.length,
+    excludedFromSelection: selectionExcluded.slice(0, 200),
+    analysedCount: auditedPages.length,
+    failedCount: failedPages.length,
+    pendingCount: pendingSelectedUrls.length,
+    pendingUrls: pendingSelectedUrls,
+    failedPages,
+    batchesCompleted: batchResults.length,
+    batchResults,
+    reconciled: auditedPages.length + failedPages.length + pendingSelectedUrls.length === targetUrls.length,
+  };
+
+  const byDomain = {
+    design: groupedIssues.filter((i) => i.issueDomain === 'design').length,
+    accessibility: groupedIssues.filter((i) => i.issueDomain === 'accessibility').length,
+    responsive: groupedIssues.filter((i) => i.issueDomain === 'responsive').length,
+    technical: groupedIssues.filter((i) => i.issueDomain === 'technical').length,
+  };
   const counts = {
     total: groupedIssues.length,
     uniqueIssues: groupedIssues.length,
@@ -1702,11 +2377,16 @@ export async function runDesignInspection(rawUrl, options = {}, signal) {
     responsive: groupedIssues.filter((i) => i.category === 'responsive').length,
     consistency: groupedIssues.filter((i) => i.category === 'consistency').length,
     functionality: groupedIssues.filter((i) => i.category === 'functionality').length,
-    technical: groupedIssues.filter((i) => i.issueDomain === 'technical').length,
+    technical: byDomain.technical,
+    byDomain,
+    reconciledDomains: byDomain.design + byDomain.accessibility + byDomain.responsive + byDomain.technical === groupedIssues.length,
+    overlapNote:
+      'Domain counts (Design + Accessibility + Responsive + Technical) are mutually exclusive and sum to Total Unique Issues. Category counts (Responsive / Consistency / Functionality) may overlap when an Accessibility contrast issue is also categorized under Consistency.',
   };
 
   return {
     id: `dsn_${crypto.randomUUID()}`,
+    auditMode: options.auditMode || null,
     targetUrl: parsed.href,
     origin: canonicalOrigin,
     auditedAt: new Date().toISOString(),
@@ -1715,7 +2395,9 @@ export async function runDesignInspection(rawUrl, options = {}, signal) {
       ? 'Viewport checks and screenshots use simulated headless Chrome device metrics (1440×900, 1280×800, 768×1024, 390×844, 360×800), not physical mobile hardware.'
       : `Browser-based viewport rendering was unavailable (${browserUnavailableReason}). Only static HTML/link checks were executed; browser scores were not fabricated.`,
     coverage,
+    reconciliation,
     scores,
+    performance: performanceReport,
     pageScores,
     pageProfiles,
     crossPageComparison: {
@@ -1725,6 +2407,12 @@ export async function runDesignInspection(rawUrl, options = {}, signal) {
       comparisons: crossPageComparison.comparisons,
     },
     designSystem,
+    techStack: detectedTechStack || {
+      primaryCms: 'Custom HTML/CSS/JS',
+      frameworks: [],
+      confidence: 'inferred',
+      implementationGuide: 'Apply the recommended scoped CSS rules in your stylesheet or component CSS.',
+    },
     counts,
     viewports: DESIGN_VIEWPORTS,
     pages: auditedPages,
@@ -1741,5 +2429,59 @@ export async function runDesignInspection(rawUrl, options = {}, signal) {
       : [
           `Multi-viewport rendering, screenshots, computed font/color/contrast inspection, and JS console error capture (${browserUnavailableReason || 'headless Chrome unavailable'})`,
         ],
+  };
+}
+
+const SCREENSHOT_CAPTURE_VIEWPORTS = DESIGN_VIEWPORTS.filter((vp) =>
+  ['desktop', 'tablet', 'mobile'].includes(vp.id)
+);
+
+/**
+ * On-demand single-page screenshot capture across Desktop (1440×900), Tablet (768×1024), and Mobile (390×844).
+ * Ensures selecting any audited or historical page displays its exact own screenshots without falling back to Home.
+ */
+export async function captureDesignPageScreenshots(rawUrl, signal, options = {}) {
+  const validateUrlImpl = options.validateUrlImpl || validateAndResolveUrl;
+  const inspectBrowserImpl = options.inspectWithBrowserImpl || inspectPageWithBrowser;
+
+  const { parsed } = await validateUrlImpl(rawUrl);
+  const browserRes = await inspectBrowserImpl(parsed.href, SCREENSHOT_CAPTURE_VIEWPORTS, signal, {
+    env: options.env,
+    validateUrlImpl,
+    screenshotViewportIds: ['desktop', 'tablet', 'mobile'],
+    captureOnly: true,
+    timeoutMs: Number(options.timeoutMs) || 28000,
+  });
+
+  const resolvedPageUrl = browserRes?.finalUrl || parsed.href;
+  const normalizedUrl = normalizeInspectorPageUrl(resolvedPageUrl);
+  const requestedNormalizedUrl = normalizeInspectorPageUrl(parsed.href);
+
+  const screenshots = (browserRes?.viewports || [])
+    .filter((vpRes) => Boolean(vpRes?.screenshotDataUrl))
+    .map((vpRes) => ({
+      pageUrl: resolvedPageUrl,
+      requestedUrl: parsed.href,
+      normalizedUrl,
+      requestedNormalizedUrl,
+      viewportId: vpRes.viewport.id,
+      viewportLabel: `${vpRes.viewport.label} (${vpRes.viewport.width}×${vpRes.viewport.height})`,
+      width: vpRes.viewport.width,
+      height: vpRes.viewport.height,
+      simulated: true,
+      dataUrl: vpRes.screenshotDataUrl,
+    }));
+
+  return {
+    available: Boolean(browserRes?.available) && screenshots.length > 0,
+    browserAvailable: Boolean(browserRes?.available),
+    simulated: true,
+    pageUrl: resolvedPageUrl,
+    requestedUrl: parsed.href,
+    normalizedUrl,
+    screenshots,
+    reason: screenshots.length > 0
+      ? null
+      : (browserRes?.reason || 'Headless Chrome could not capture screenshots for this page.'),
   };
 }

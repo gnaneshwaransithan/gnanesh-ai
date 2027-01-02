@@ -199,7 +199,7 @@ export default function Sidebar({
         >
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <Globe size={15} />
-            <span>Website Auditor</span>
+            <span>Website SEO Auditor</span>
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>
@@ -211,7 +211,7 @@ export default function Sidebar({
         >
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <LayoutGrid size={15} />
-            <span>Website Design Inspector</span>
+            <span>Website Design Auditor</span>
           </span>
           {!user && !hideLocks && <Lock size={13} color="var(--text-muted)" />}
         </button>

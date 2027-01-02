@@ -430,16 +430,36 @@ const DESIGN_INSPECT_EVAL_SCRIPT = `(() => {
   };
 
   const resolveBgInfo = (el) => {
+    const layers = [];
     let cur = el;
     let hasBgImage = false;
+    let foundOpaque = false;
     while (cur && cur.nodeType === 1) {
       const st = window.getComputedStyle(cur);
-      if (st.backgroundImage && st.backgroundImage !== 'none') hasBgImage = true;
+      const bgImg = st.backgroundImage;
       const parsed = parseRgb(st.backgroundColor);
-      if (parsed && parsed.a > 0.1) return { bg: parsed, hasBgImage };
+      if (bgImg && bgImg !== 'none') {
+        hasBgImage = true;
+      }
+      if (parsed && parsed.a > 0.01) {
+        layers.push(parsed);
+        if (parsed.a >= 0.99) {
+          foundOpaque = true;
+          break;
+        }
+      }
+      if (bgImg && bgImg !== 'none' && (!parsed || parsed.a < 0.99)) {
+        // Background image or gradient without opaque solid background above it
+        break;
+      }
       cur = cur.parentElement;
     }
-    return { bg: { r: 255, g: 255, b: 255, a: 1 }, hasBgImage };
+    let bg = { r: 255, g: 255, b: 255, a: 1 };
+    for (let i = layers.length - 1; i >= 0; i -= 1) {
+      bg = blendOver(layers[i], bg);
+    }
+    const bgResolved = foundOpaque && !hasBgImage;
+    return { bg, hasBgImage, bgResolved, hasExplicitBg: layers.length > 0 };
   };
 
   const overflowElements = [];
@@ -535,7 +555,7 @@ const DESIGN_INSPECT_EVAL_SCRIPT = `(() => {
       const fg = parseRgb(style.color);
       const effOp = getEffectiveOpacity(el);
       if (fg) fg.a = (fg.a ?? 1) * effOp;
-      const { bg, hasBgImage } = resolveBgInfo(el);
+      const { bg, hasBgImage, bgResolved, hasExplicitBg } = resolveBgInfo(el);
       const ratio = contrastRatio(fg, bg);
       const isLarge = fontSize >= 24 || (fontSize >= 18.66 && Number(style.fontWeight) >= 700);
       const minRequired = isLarge ? 3.0 : 4.5;
@@ -547,6 +567,7 @@ const DESIGN_INSPECT_EVAL_SCRIPT = `(() => {
           color: style.color,
           backgroundColor: 'rgb(' + bg.r + ', ' + bg.g + ', ' + bg.b + ')',
           hasBgImage,
+          bgResolved: Boolean(bgResolved && hasExplicitBg),
           fontSize: Math.round(fontSize * 10) / 10,
           fontWeight: style.fontWeight,
         });
@@ -957,6 +978,7 @@ export async function inspectPageWithBrowser(rawUrl, viewports = [], signal, opt
     const jsExceptions = [];
     const failedRequests = [];
     const reqUrlMap = new Map();
+    const resourceCacheMap = new Map();
 
     const send = (method, params = {}) =>
       new Promise((resolve, reject) => {
@@ -1008,10 +1030,14 @@ export async function inspectPageWithBrowser(rawUrl, viewports = [], signal, opt
 
       if (msg.method === 'Runtime.exceptionThrown') {
         const det = msg.params?.exceptionDetails;
+        const topFrame = det?.stackTrace?.callFrames?.[0];
         if (jsExceptions.length < 15) {
           jsExceptions.push({
             message: String(det?.exception?.description || det?.text || 'Uncaught JavaScript error').slice(0, 240),
-            lineNumber: det?.lineNumber ?? null,
+            lineNumber: det?.lineNumber ?? topFrame?.lineNumber ?? null,
+            columnNumber: det?.columnNumber ?? topFrame?.columnNumber ?? null,
+            url: det?.url || topFrame?.url || null,
+            functionName: topFrame?.functionName || null,
           });
         }
       } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
@@ -1026,6 +1052,13 @@ export async function inspectPageWithBrowser(rawUrl, viewports = [], signal, opt
       } else if (msg.method === 'Network.responseReceived') {
         const st = Number(msg.params?.response?.status || 0);
         const u = msg.params?.response?.url || reqUrlMap.get(msg.params?.requestId) || '';
+        const hdrs = msg.params?.response?.headers || {};
+        const cc = String(hdrs['cache-control'] || hdrs['Cache-Control'] || '').trim();
+        if (u && resourceCacheMap.size < 250) {
+          const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+          const hasLongCache = Boolean(maxAgeMatch && Number(maxAgeMatch[1]) >= 86400) && !/no-store|no-cache/i.test(cc);
+          resourceCacheMap.set(u, { cacheControlObserved: true, cacheControl: cc || null, hasLongCache });
+        }
         if (st >= 400 && failedRequests.length < 15) {
           failedRequests.push({ url: String(u).slice(0, 180), status: st, resourceType: msg.params?.type || 'Other' });
         }
@@ -1049,6 +1082,82 @@ export async function inspectPageWithBrowser(rawUrl, viewports = [], signal, opt
     await send('Network.enable');
     await send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
 
+    const captureOnly = Boolean(options.captureOnly);
+    const collectPerf = !captureOnly && options.collectPerformance !== false;
+    const perfSettings = options.performanceSettings || { device: 'both', loadType: 'cold', testRuns: 1, networkProfile: 'normal' };
+
+    if (collectPerf) {
+      await send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `(() => {
+          window.__gnaneshPerf = { lcp: null, lcpUrl: null, lcpTag: null, lcpLoading: null, lcpFetchPriority: null, clsEntries: [], clsSupported: false, fcp: null, inp: null };
+          try {
+            new PerformanceObserver((list) => {
+              const entries = list.getEntries();
+              const last = entries[entries.length - 1];
+              if (last && typeof last.startTime === 'number') {
+                window.__gnaneshPerf.lcp = last.startTime;
+                const el = last.element;
+                const u = last.url || (el && (el.currentSrc || el.src)) || '';
+                if (u) {
+                  window.__gnaneshPerf.lcpUrl = String(u).slice(0, 300);
+                  window.__gnaneshPerf.lcpTag = el && el.tagName ? String(el.tagName).toLowerCase() : null;
+                  window.__gnaneshPerf.lcpLoading = el && el.getAttribute ? (el.getAttribute('loading') || null) : null;
+                  window.__gnaneshPerf.lcpFetchPriority = el && el.getAttribute ? (el.getAttribute('fetchpriority') || null) : null;
+                }
+              }
+            }).observe({ type: 'largest-contentful-paint', buffered: true });
+          } catch {}
+          try {
+            window.__gnaneshPerf.clsSupported = true;
+            new PerformanceObserver((list) => {
+              for (const entry of list.getEntries()) {
+                if (!entry.hadRecentInput && typeof entry.value === 'number' && typeof entry.startTime === 'number') {
+                  window.__gnaneshPerf.clsEntries.push({ value: entry.value, startTime: entry.startTime });
+                }
+              }
+            }).observe({ type: 'layout-shift', buffered: true });
+          } catch { window.__gnaneshPerf.clsSupported = false; }
+          try {
+            new PerformanceObserver((list) => {
+              for (const entry of list.getEntries()) {
+                if (entry.name === 'first-contentful-paint') window.__gnaneshPerf.fcp = entry.startTime;
+              }
+            }).observe({ type: 'paint', buffered: true });
+          } catch {}
+          try {
+            new PerformanceObserver((list) => {
+              for (const entry of list.getEntries()) {
+                if (entry.interactionId && typeof entry.duration === 'number') {
+                  window.__gnaneshPerf.inp = window.__gnaneshPerf.inp === null
+                    ? entry.duration
+                    : Math.max(window.__gnaneshPerf.inp, entry.duration);
+                }
+              }
+            }).observe({ type: 'event', buffered: true, durationThreshold: 16 });
+          } catch {}
+        })();`,
+      });
+      if (perfSettings.loadType !== 'repeat') {
+        try {
+          await send('Network.setCacheDisabled', { cacheDisabled: true });
+        } catch {
+          // ignore if unsupported
+        }
+      }
+      if (perfSettings.networkProfile === 'slow4g') {
+        try {
+          await send('Network.emulateNetworkConditions', {
+            offline: false,
+            latency: 150,
+            downloadThroughput: 180000,
+            uploadThroughput: 84375,
+          });
+        } catch {
+          // ignore if unsupported
+        }
+      }
+    }
+
     const firstVp = viewports[0] || { id: 'desktop', width: 1440, height: 900, mobile: false };
     await send('Emulation.setDeviceMetricsOverride', {
       width: firstVp.width,
@@ -1058,7 +1167,225 @@ export async function inspectPageWithBrowser(rawUrl, viewports = [], signal, opt
     });
 
     await send('Page.navigate', { url: parsed.href });
-    await new Promise((r) => setTimeout(r, Math.min(1100, Math.max(300, deadline - Date.now() - 1200))));
+
+    const waitReadyAndSettle = async (maxWaitMs = 5000) => {
+      const loadWaitDeadline = Math.min(deadline - 1200, Date.now() + maxWaitMs);
+      while (Date.now() < loadWaitDeadline && !signal?.aborted) {
+        try {
+          const readyCheck = await send('Runtime.evaluate', {
+            expression: `(() => {
+              const nav = performance.getEntriesByType('navigation')[0];
+              return document.readyState === 'complete' && (!nav || nav.loadEventEnd > 0);
+            })()`,
+            returnByValue: true,
+          });
+          if (readyCheck?.result?.value === true) break;
+        } catch {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      if (!signal?.aborted && Date.now() < deadline - 700) {
+        try {
+          await send('Runtime.evaluate', {
+            expression: `(async () => {
+              try {
+                document.querySelectorAll('img[loading="lazy"]').forEach((img) => { img.loading = 'eager'; });
+                if (document.fonts && document.fonts.ready) {
+                  await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 900))]);
+                }
+                const imgs = Array.from(document.images || []).slice(0, 12);
+                await Promise.race([
+                  Promise.all(imgs.map((img) => img.complete ? null : new Promise((res) => { img.addEventListener('load', res, { once: true }); img.addEventListener('error', res, { once: true }); }))),
+                  new Promise((r) => setTimeout(r, 800)),
+                ]);
+              } catch {}
+              return true;
+            })()`,
+            awaitPromise: true,
+            returnByValue: true,
+          });
+        } catch {
+          // non-fatal settle helper
+        }
+      }
+    };
+
+    const collectCurrentPerfSnapshot = async (meta = {}) => {
+      try {
+        const res = await send('Runtime.evaluate', {
+          expression: `(() => {
+            const nav = performance.getEntriesByType('navigation')[0];
+            const paints = performance.getEntriesByType('paint') || [];
+            const fcpEntry = paints.find((p) => p.name === 'first-contentful-paint');
+            const gp = window.__gnaneshPerf || {};
+            const resources = (performance.getEntriesByType('resource') || []).slice(0, 180).map((r) => ({
+              name: r.name,
+              initiatorType: r.initiatorType,
+              transferSize: r.transferSize || 0,
+              encodedBodySize: r.encodedBodySize || 0,
+              duration: Math.round(r.duration || 0),
+              renderBlockingStatus: r.renderBlockingStatus || null,
+            }));
+            const imgs = Array.from(document.querySelectorAll('img'));
+            const missingDimensionImages = [];
+            const belowFoldUnlazyImages = [];
+            const vh = window.innerHeight || 900;
+            for (const img of imgs) {
+              const w = img.getAttribute('width');
+              const h = img.getAttribute('height');
+              const src = img.currentSrc || img.getAttribute('src') || '';
+              const rect = img.getBoundingClientRect ? img.getBoundingClientRect() : { width: 0, height: 0, top: 0 };
+              if (!w || !h) {
+                if (src && missingDimensionImages.length < 25) {
+                  missingDimensionImages.push({
+                    src: src.slice(0, 240),
+                    naturalWidth: Number(img.naturalWidth || 0),
+                    naturalHeight: Number(img.naturalHeight || 0),
+                    renderedWidth: Math.round(rect.width || 0),
+                    renderedHeight: Math.round(rect.height || 0),
+                  });
+                }
+              }
+              if (
+                src &&
+                rect.top > vh * 1.1 &&
+                rect.width > 20 &&
+                rect.height > 20 &&
+                img.getAttribute('loading') !== 'lazy' &&
+                src !== gp.lcpUrl &&
+                belowFoldUnlazyImages.length < 15
+              ) {
+                belowFoldUnlazyImages.push({
+                  src: src.slice(0, 240),
+                  renderedWidth: Math.round(rect.width || 0),
+                  renderedHeight: Math.round(rect.height || 0),
+                });
+              }
+            }
+            const preloadLinks = Array.from(document.querySelectorAll('link[rel="preload"][as="image"]'))
+              .map((l) => l.href || l.getAttribute('href') || '');
+            const lcpImage = gp.lcpUrl
+              ? {
+                  url: gp.lcpUrl,
+                  tag: gp.lcpTag || 'img',
+                  loading: gp.lcpLoading || null,
+                  fetchPriority: gp.lcpFetchPriority || null,
+                  isPreloaded: preloadLinks.some((href) => href && (href === gp.lcpUrl || gp.lcpUrl.includes(href))),
+                }
+              : null;
+            const htmlLower = document.documentElement ? document.documentElement.innerHTML.slice(0, 60000).toLowerCase() : '';
+            const genMeta = (document.querySelector('meta[name="generator"]')?.getAttribute('content') || '').toLowerCase();
+            const detectedStack = [];
+            if (genMeta.includes('wordpress') || htmlLower.includes('/wp-content/')) detectedStack.push('wordpress');
+            if (htmlLower.includes('elementor') || document.querySelector('.elementor')) detectedStack.push('elementor');
+            if (htmlLower.includes('/wp-content/themes/astra/')) detectedStack.push('astra');
+            if (htmlLower.includes('/wp-content/plugins/woocommerce/') || document.querySelector('.woocommerce')) detectedStack.push('woocommerce');
+            if (htmlLower.includes('cdn.shopify.com') || typeof window.Shopify !== 'undefined') detectedStack.push('shopify');
+            if (document.getElementById('__NEXT_DATA__') || htmlLower.includes('/_next/static/')) detectedStack.push('nextjs');
+            if (document.querySelector('[data-reactroot]') || document.getElementById('__NEXT_DATA__')) detectedStack.push('react');
+            const hasForm = Boolean(document.querySelector('form'));
+            const ttfbMs = nav && nav.responseStart > 0 ? Math.round(nav.responseStart - (nav.requestStart || 0)) : null;
+            const domContentLoadedMs = nav && nav.domContentLoadedEventEnd > 0 ? Math.round(nav.domContentLoadedEventEnd) : null;
+            const windowLoadMs = nav && nav.loadEventEnd > 0 ? Math.round(nav.loadEventEnd) : null;
+            const navDurationMs = nav && nav.duration > 0 ? Math.round(nav.duration) : null;
+            const loadTimeMs = windowLoadMs ?? navDurationMs;
+            const loadTimeMetricSource = windowLoadMs !== null ? 'window_load_event' : (navDurationMs !== null ? 'navigation_duration_fallback' : 'not_measured');
+            const fcpMs = typeof gp.fcp === 'number' ? Math.round(gp.fcp) : (fcpEntry ? Math.round(fcpEntry.startTime) : null);
+            const lcpMs = typeof gp.lcp === 'number' ? Math.round(gp.lcp) : null;
+            let cls = null;
+            let clsSessionWindows = 0;
+            const clsEntries = Array.isArray(gp.clsEntries) ? gp.clsEntries : [];
+            if (gp.clsSupported) {
+              let maxSessionValue = 0;
+              let sessionValue = 0;
+              let firstSessionTime = 0;
+              let prevSessionTime = 0;
+              for (const entry of clsEntries) {
+                if (
+                  sessionValue > 0 &&
+                  entry.startTime - prevSessionTime < 1000 &&
+                  entry.startTime - firstSessionTime < 5000
+                ) {
+                  sessionValue += entry.value;
+                } else {
+                  sessionValue = entry.value;
+                  firstSessionTime = entry.startTime;
+                  clsSessionWindows += 1;
+                }
+                prevSessionTime = entry.startTime;
+                if (sessionValue > maxSessionValue) maxSessionValue = sessionValue;
+              }
+              cls = Math.round(maxSessionValue * 1000) / 1000;
+            }
+            const inpMs = typeof gp.inp === 'number' ? Math.round(gp.inp) : null;
+            return {
+              navigationStart: 0,
+              ttfbMs: ttfbMs !== null && ttfbMs >= 0 ? ttfbMs : null,
+              domContentLoadedMs: domContentLoadedMs !== null && domContentLoadedMs >= 0 ? domContentLoadedMs : null,
+              windowLoadMs,
+              loadTimeMs: loadTimeMs !== null && loadTimeMs > 0 ? loadTimeMs : null,
+              loadTimeMetricSource,
+              fcpMs,
+              lcpMs,
+              cls,
+              clsMethod: gp.clsSupported ? 'session_window_max_5s_1s_gap' : 'not_supported',
+              clsEntriesCount: clsEntries.length,
+              clsSessionWindows,
+              inpMs,
+              resources,
+              domAssets: {
+                imagesMissingDimensions: missingDimensionImages.length,
+                missingDimensionImages,
+                belowFoldUnlazyImages,
+                lcpImage,
+                hasForm,
+                detectedStack,
+              },
+            };
+          })()`,
+          returnByValue: true,
+        });
+        const snap = res?.result?.value || null;
+        if (snap) {
+          snap.measurementMeta = {
+            cacheState: meta.cacheState || (perfSettings.loadType === 'repeat' ? 'repeat_cached' : 'cold_uncached'),
+            networkProfile: perfSettings.networkProfile || 'normal',
+            viewport: meta.viewport || '1440x900',
+            emulated: true,
+          };
+          if (snap.resources) {
+            snap.resources = snap.resources.map((r) => ({
+              ...r,
+              ...(resourceCacheMap.get(r.name) || {}),
+            }));
+          }
+        }
+        return snap;
+      } catch {
+        return null;
+      }
+    };
+
+    await waitReadyAndSettle(7500);
+
+    let desktopPerf = null;
+    if (collectPerf && perfSettings.device !== 'mobile') {
+      desktopPerf = await collectCurrentPerfSnapshot({
+        cacheState: perfSettings.loadType === 'repeat' ? 'repeat_cached' : 'cold_uncached',
+        viewport: '1440x900',
+      });
+    }
+
+    let resolvedFinalUrl = parsed.href;
+    try {
+      const locRes = await send('Runtime.evaluate', { expression: 'window.location.href', returnByValue: true });
+      if (locRes?.result?.value && /^https?:\/\//i.test(locRes.result.value)) {
+        resolvedFinalUrl = locRes.result.value;
+      }
+    } catch {
+      // keep parsed.href
+    }
 
     const viewportResults = [];
     for (const vp of viewports) {
@@ -1069,11 +1396,14 @@ export async function inspectPageWithBrowser(rawUrl, viewports = [], signal, opt
         deviceScaleFactor: vp.mobile ? 2 : 1,
         mobile: Boolean(vp.mobile),
       });
-      await new Promise((r) => setTimeout(r, 220));
-      const evalRes = await send('Runtime.evaluate', {
-        expression: DESIGN_INSPECT_EVAL_SCRIPT,
-        returnByValue: true,
-      });
+      await new Promise((r) => setTimeout(r, 260));
+      let evalRes = null;
+      if (!captureOnly) {
+        evalRes = await send('Runtime.evaluate', {
+          expression: DESIGN_INSPECT_EVAL_SCRIPT,
+          returnByValue: true,
+        });
+      }
       let screenshotDataUrl = null;
       if (screenshotSet.has(vp.id)) {
         try {
@@ -1091,14 +1421,63 @@ export async function inspectPageWithBrowser(rawUrl, viewports = [], signal, opt
       });
     }
 
+    // Collect Mobile and Repeat Load performance in the same browser session if requested & within deadline
+    let mobilePerf = null;
+    let repeatPerf = null;
+    if (collectPerf && !signal?.aborted && Date.now() < deadline - 2500) {
+      if (perfSettings.device === 'mobile' || perfSettings.device === 'both') {
+        try {
+          if (perfSettings.loadType !== 'repeat') {
+            await send('Network.setCacheDisabled', { cacheDisabled: true }).catch(() => {});
+            await send('Network.clearBrowserCache').catch(() => {});
+          }
+          await send('Emulation.setDeviceMetricsOverride', {
+            width: 390,
+            height: 844,
+            deviceScaleFactor: 2,
+            mobile: true,
+          });
+          await send('Page.reload', { ignoreCache: perfSettings.loadType !== 'repeat' });
+          await waitReadyAndSettle(5500);
+          mobilePerf = await collectCurrentPerfSnapshot({
+            cacheState: perfSettings.loadType === 'repeat' ? 'repeat_cached' : 'cold_uncached',
+            viewport: '390x844',
+          });
+        } catch {
+          // mobile perf optional if deadline hit
+        }
+      }
+      if ((perfSettings.loadType === 'repeat' || perfSettings.loadType === 'both') && Date.now() < deadline - 2000) {
+        try {
+          await send('Network.setCacheDisabled', { cacheDisabled: false }).catch(() => {});
+          await send('Page.reload', { ignoreCache: false });
+          await waitReadyAndSettle(2200);
+          repeatPerf = await collectCurrentPerfSnapshot({
+            cacheState: 'repeat_cached',
+            viewport: perfSettings.device === 'mobile' ? '390x844' : '1440x900',
+          });
+        } catch {
+          // repeat load optional
+        }
+      }
+    }
+
     return {
       available: true,
       simulated: true,
-      finalUrl: parsed.href,
+      finalUrl: resolvedFinalUrl,
       viewports: viewportResults,
       consoleErrors,
       jsExceptions,
       failedRequests,
+      performance: collectPerf
+        ? {
+            desktop: desktopPerf,
+            mobile: mobilePerf,
+            repeatLoad: repeatPerf,
+            settings: perfSettings,
+          }
+        : null,
     };
   } catch (err) {
     return {
